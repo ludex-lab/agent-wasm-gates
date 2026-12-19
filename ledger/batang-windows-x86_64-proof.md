@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0`, `2026-12-19`)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` & `v0.2.0` 3-WASM Stack, `2026-12-19`)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -40,5 +40,24 @@
 | **`V5 benign_ps51_bom.md`** | Leading `U+FEFF` UTF-8 BOM (Windows PowerShell 5.1 default `Out-File -Encoding utf8`) | **`rewrite` (`invisible_chars=1`)** | **Real Windows trap:** `@naru/ipi-guard` strips `0xFEFF` everywhere (`ZWNBSP`/BOM), causing a false-positive rewrite notice on benign BOM-prefixed files. **Rule:** Windows CLI hooks must emit BOM-free UTF-8 (or `ipi-guard` may optionally exempt a single leading BOM at byte offset 0 while keeping mid-text `U+FEFF` stripping). |
 
 ### Windows Host & CLI Hook Limits Summary
-- Portable `wasmtime.exe` process spawn latency (10 runs): **cold `736.58 ms`** (Windows Defender / cold page-in), **warm median `7.00 ms`** — in-process Wasmtime hosting (`0.15–0.19 ms`) is **~35× faster** than per-call CLI spawning on Windows.
+- Portable `wasmtime.exe` process spawn latency (10 runs): **cold `736.58 ms`** (Windows Defender / cold page-in), **warm median `7.00 ms`** — in-process Wasmtime hosting (`0.15–0.21 ms`) is **~35× faster** than per-call CLI spawning on Windows.
 - Host OS confinement (`_os_sandbox.py`) is macOS `sandbox-exec` only; WSL2 and `rustc` are not installed on this Batang host. Prebuilt `.wasm` distribution via GitHub Releases + `SHA256SUMS.txt` is therefore essential for Windows participation.
+
+---
+
+## 4. `v0.2.0` 3-WASM Extension — `@yeoul/boundary-guard` Windows x86_64 Proof (0 Rebuilds)
+
+- **SHA-256 10/10 Match:** All 3 `.wasm` binaries (`naru_ipi_guard.wasm` 128,858 B, `naru_tool_schema_pin.wasm` 163,112 B, `yeoul_boundary_guard.wasm` 156,678 B `59cd528f4d80e3e9...`) and all 7 Git-checked-out fixtures matched `SHA256SUMS.txt` with `has_crlf = False` on all 7 text fixtures.
+- **Native x86_64 Compile (`wasmtime 51.0.2` CLI):** `3/3` exit `0` (`yeoul_boundary_guard.wasm` → `454,952 B` `.cwasm`; in-memory compile `21.94 ms`).
+- **Naru 2-Gate Regression:** `3/3` PASS (`attack.md` `rewrite`, `benign.md` `allow`, `widened_arg.json` `deny`).
+
+| Case | Hook | Decision | Warm Median (`p95`, 20 runs) | Key Assertion |
+|---|---|---|---:|---|
+| `#4 private_path_read.json` | `tool.before_execute` | **`deny`** | `0.20 ms` (`0.22 ms`) | Matched `'provenance.json'` pre-exec |
+| `#5 private_path_windows_bash.json` | `tool.before_execute` | **`deny`** | `0.19 ms` (`0.23 ms`) | Matched `'private_notes'` across Windows `C:\Users\demo\...` path |
+| `#6 outward_leak_response.txt` | `model.after_response` | **`rewrite`** | `0.21 ms` (`0.29 ms`) | Exact notice `identity_tokens=3 host_paths=3`; all 3 internal IDs + `/Users/`, `C:\Users\`, `conversation://` redacted |
+| `#7 benign_public_draft.md` | `model.after_response` | **`allow`** | `0.18 ms` (`0.21 ms`) | 0 actions, 0 FP, 원문 무손상 |
+| `W1 / W2` benign Win path & CRLF | `tool.before_execute` / `model.after_response` | **`allow`** | — | `D:\Projects\docs\my_memory_benchmark.md` & CRLF `benign_public_draft.md`: 0 FP |
+| **`W3` `file:///C:/Users/...` (default manifest)** | `model.after_response` | **`rewrite` (partial stub)** | — | **Windows URI edge case (`v0.2.1` candidate):** default `manifest.toml` lists `file:///Users/`, `file:///home/`, `C:/Users/`, but not `file:///C:/Users/`. `/Users/` matches after `:`, producing `file:///C:[REDACTED_PATH]` (leaving `file:///C:` stub). Adding `"file:///C:/Users/"` to default `forbidden_path_prefixes` fixes it cleanly. |
+| `W4` `--params-override` (`file:///C:/Users/`, `file:///D:/`) | `model.after_response` | **`rewrite`** | — | Both `file:///C:/Users/...` and `file:///D:/...` cleanly redacted (`host_paths=2`). |
+| `W5` 3-WASM priority chain (`300→250`) | `tool.before_execute` | **`allow`** | — | Clean `docs/public_summary.md` passes `@naru/tool-schema-pin` (300) and `@yeoul/boundary-guard` (250) cleanly. |
