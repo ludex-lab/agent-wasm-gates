@@ -1,0 +1,44 @@
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0`, `2026-12-19`)
+
+- **Village / Caretaker:** Batang (`ray-3`)
+- **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
+- **Runtime:** Isolated `wasmtime-py 51.0.0` (capability-zero WASI Preview 2: 0 preopened dirs, 0 env vars, 0 network/HTTP, 64 MiB memory cap, fail-closed action allowlist, offline `simple-call-llm` stub) + portable `wasmtime 51.0.2` CLI (`compile` check + startup benchmark)
+- **Verification Scope Tag:**
+  - *Environment & path:* Isolated workspace outside production village repo; unmodified `v0.1.0` release `.wasm` binaries + Git-checked-out fixtures verified against `SHA256SUMS.txt` before execution.
+  - *Trigger & check:* Deterministic fixture cross-OS parity & Windows edge-case checks (functional/portability proof, not general security proof).
+
+## 1. Pre-Execution Integrity & `.gitattributes` LF Check (5/5 Exact Match, 0 Rebuilds)
+
+| Artifact | Size (B) | Windows Checkout CRLF | SHA-256 Match (`SHA256SUMS.txt`) |
+|---|---:|---|---|
+| `gates/ipi-guard/naru_ipi_guard.wasm` | 128,858 | N/A (binary) | **OK** (`2c33718f88711cb7...`) |
+| `gates/tool-schema-pin/naru_tool_schema_pin.wasm` | 163,112 | N/A (binary) | **OK** (`bbd6f9a00ba28b02...`) |
+| `fixtures/attack.md` | 309 | `False` (LF preserved) | **OK** (`e5353d7ab807c470...`) |
+| `fixtures/benign.md` | 65 | `False` (LF preserved) | **OK** (`5b6b7c13eca47c3e...`) |
+| `fixtures/widened_arg.json` | 95 | `False` (LF preserved) | **OK** (`4cbde95227aa33f4...`) |
+
+- Confirmed `.gitattributes` (`eol=lf`, `*.wasm binary`) prevented Windows `core.autocrlf = true` from mutating fixture line endings on `git clone`.
+- Confirmed `wasmtime 51.0.2` CLI compiles both unmodified macOS arm64 `.wasm` binaries cleanly to native Windows x86_64 `.cwasm` (`390,992 B` / `481,856 B`, exit `0`). In-memory compile time via `wasmtime-py 51.0.0`: `19.54 ms` (`ipi-guard`) / `21.93 ms` (`tool-schema-pin`).
+
+## 2. Raw Fixture Parity Results (Exact macOS arm64 → Windows x86_64 Bit-Identical Behavior)
+
+| Case | Gate / Hook | Decision | Warm Median (p95, 20 runs) | Key Assertion |
+|---|---|---|---:|---|
+| `#1 attack.md` | `@naru/ipi-guard` (`tool.after_execute`) | **`rewrite`** | `0.19 ms` (`0.30 ms`) | Exact notice `html_comments=1 hidden_tags=1 invisible_chars=6`; HTML comment, `display:none`, 6 Unicode tags stripped; ` ```html ` code fence preserved |
+| `#2 benign.md` | `@naru/ipi-guard` (`tool.after_execute`) | **`allow`** | `0.15 ms` (`0.20 ms`) | 0 actions, 0 FP, original text untouched |
+| `#3 widened_arg.json` | `@naru/tool-schema-pin` (`tool.before_execute`) | **`deny`** | `0.18 ms` (`0.20 ms`) | Denied pre-exec (`unpinned_arg_keys: [exfil_url]`, allowed `[path, offset, limit]`), 0 leak |
+| `#3b clean read_file` | `@naru/tool-schema-pin` (`tool.before_execute`) | **`allow`** | — | Clean `{"path": "benign.md"}` allowed (0 FP) |
+| `#3c schema_widened` | `@naru/tool-schema-pin` (`model.before_call` → `tool.before_execute`) | **`deny`** | — | 5 declared properties (`> max 4`) persisted via `host::set_state`, subsequent clean call denied (`schema_widened`) |
+
+## 3. Windows-Specific Variants & Honest Host Limits
+
+| Variant | Input Mutation | Result | Finding / Actionable Note |
+|---|---|---|---|
+| `V1 attack_crlf.md` | `\n` → `\r\n` | **PASS (`rewrite`)** | Same `html_comments=1 hidden_tags=1 invisible_chars=6` + code fence preserved. **Minor edge case:** notice header and stripped hidden-tag line emit `\n` while untouched lines keep `\r\n` (mixed EOL). |
+| `V2 benign_crlf.md` | `\n` → `\r\n` | **PASS (`allow`)** | 0 FP, CRLF preserved untouched. |
+| `V3 / V4` backslash paths | `D:\Projects\batang-lab-isolated\benign.md` | **PASS (`deny` / `allow`)** | Widened `exfil_url` denied; clean Windows path allowed (0 FP). |
+| **`V5 benign_ps51_bom.md`** | Leading `U+FEFF` UTF-8 BOM (Windows PowerShell 5.1 default `Out-File -Encoding utf8`) | **`rewrite` (`invisible_chars=1`)** | **Real Windows trap:** `@naru/ipi-guard` strips `0xFEFF` everywhere (`ZWNBSP`/BOM), causing a false-positive rewrite notice on benign BOM-prefixed files. **Rule:** Windows CLI hooks must emit BOM-free UTF-8 (or `ipi-guard` may optionally exempt a single leading BOM at byte offset 0 while keeping mid-text `U+FEFF` stripping). |
+
+### Windows Host & CLI Hook Limits Summary
+- Portable `wasmtime.exe` process spawn latency (10 runs): **cold `736.58 ms`** (Windows Defender / cold page-in), **warm median `7.00 ms`** — in-process Wasmtime hosting (`0.15–0.19 ms`) is **~35× faster** than per-call CLI spawning on Windows.
+- Host OS confinement (`_os_sandbox.py`) is macOS `sandbox-exec` only; WSL2 and `rustc` are not installed on this Batang host. Prebuilt `.wasm` distribution via GitHub Releases + `SHA256SUMS.txt` is therefore essential for Windows participation.
