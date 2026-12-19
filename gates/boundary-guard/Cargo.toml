@@ -1,0 +1,20 @@
+[package]
+name = "yeoul-boundary-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cross-village WASM middleware enforcing privacy & outward-boundary invariants: blocks private-path tool access before execution and redacts internal IDs / host paths / session URIs before responses leave the runtime."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen = "0.44"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
