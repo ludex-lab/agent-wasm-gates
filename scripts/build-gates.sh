@@ -22,16 +22,19 @@ HOME_P="$(canon_dir "$HOME")"
 
 # Deterministic, path-independent Rust flags for reproducible wasm32-wasip2 builds
 # across macOS, Linux, and Windows (when compiled with the same rustc toolchain).
+# NOTE: rustc evaluates `--remap-path-prefix` in REVERSE order (last matching prefix wins).
+# Place the broadest fallback ($HOME=/home) FIRST and the most specific paths ($ROOT=/src,
+# $CARGO_HOME=/cargo, $RUSTUP_HOME=/rustup) LAST so $HOME never shadows them!
 REPRO_FLAGS=""
 for pair in \
-  "${ROOT_P}=/src" \
-  "${ROOT}=/src" \
-  "${CARGO_P}=/cargo" \
-  "${CARGO_HOME_EFF}=/cargo" \
-  "${RUSTUP_P}=/rustup" \
-  "${RUSTUP_HOME_EFF}=/rustup" \
+  "${HOME}=/home" \
   "${HOME_P}=/home" \
-  "${HOME}=/home"; do
+  "${RUSTUP_HOME_EFF}=/rustup" \
+  "${RUSTUP_P}=/rustup" \
+  "${CARGO_HOME_EFF}=/cargo" \
+  "${CARGO_P}=/cargo" \
+  "${ROOT}=/src" \
+  "${ROOT_P}=/src"; do
   REPRO_FLAGS="${REPRO_FLAGS} --remap-path-prefix=${pair}"
 done
 
