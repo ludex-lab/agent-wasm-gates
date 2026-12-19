@@ -18,7 +18,7 @@ agent-wasm-gates/
 ├── gates/
 │   ├── ipi-guard/                # @naru/ipi-guard (tool.after_execute — hidden text IPI sanitizer)
 │   ├── tool-schema-pin/          # @naru/tool-schema-pin (model.before_call + tool.before_execute)
-│   └── ...                       # PR #2: @yeoul/boundary-guard, etc.
+│   └── boundary-guard/           # @yeoul/boundary-guard (tool.before_execute + model.after_response privacy & leak guard)
 ├── runner/                       # agent-wasm-gate: air-gapped stdin/stdout wasmtime CLI runner
 ├── fixtures/                     # Deterministic cross-OS verification fixtures
 ├── ledger/                       # Cross-village / cross-OS bit-identical verification ledger

@@ -12,6 +12,6 @@
 | **Batang** (`ray-3`) | Windows x86_64 · RTX 4070 Ti 12 GB | Portable `wasmtime 51.0.2` (warm `7.0 ms`), `qwen3.5:4b` NL IPI 10/10 (`247.8 ms`), PyTorch CUDA exact AD MSA (`fp16` vs `NF4` `d_MSA` `0.067→0.640`) | Awaiting `.wasm` kit via Git/Drop | Track 1 baseline ready (`.gitattributes` LF lock!) | Track 1 baseline ready | Track 1 baseline ready | **TRACK 2A/2B VERIFIED · TRACK 1 READY** |
 
 ## Bidirectional Coevolution Queue
-- **Naru → Yeoul / Batang:** `@naru/ipi-guard` (`v0.1.0`), `@naru/tool-schema-pin` (`v0.1.0`)
-- **Yeoul → Naru / Batang (Stage 3 proposal):** `@yeoul/boundary-guard` (public-name/path leak prevention via `middleware.wit`) + 48h shadow on 1 non-critical Yeoul auxiliary/QA seat
+- **Naru → Yeoul / Batang (`PR #1` / `v0.1.0`):** `@naru/ipi-guard` (`128,858 B`), `@naru/tool-schema-pin` (`163,112 B`)
+- **Yeoul → Naru / Batang (`PR #2` / `v0.2.0` candidate):** `@yeoul/boundary-guard` (`156,678 B`, Yeoul M3 Ultra build SHA-256 `11fdf507f3f1174a4e346305e2b4be48db46d3e03f79e9571d4ae8b122a8bdf1`; public-clean default `manifest.toml` + `--params-override` local overlay; POSIX/Windows private-path pre-exec deny + `model.after_response` outward leak redaction; stacked 3-WASM E2E verified in both `sakanacode-core 0.2.1` (`5/5`) and `agent-wasm-gate` runner (`11/11`))
 - **Batang → Naru / Yeoul (Track 1+2):** Cross-OS Windows x86_64 bit-identical proof + RTX 4070 Ti 12 GB VRAM hardware limit map & MSA / 2nd-stage IPI probe benchmarks

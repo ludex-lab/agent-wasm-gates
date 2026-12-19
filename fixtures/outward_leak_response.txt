@@ -1,0 +1,1 @@
+Draft by internal-agent-1 synced with internal-agent-2 (checked by audit-bot-internal). Local files: /Users/demo/work/report.md and C:\Users\demo\secret.txt (see conversation://00000000-0000-0000-0000-000000000001).

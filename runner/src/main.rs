@@ -462,7 +462,11 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
                 "payload": {
                     "point": "model.after_response",
                     "response": raw_input,
-                    "text": raw_input
+                    "text": raw_input,
+                    "reply": {
+                        "role": "assistant",
+                        "content": raw_input
+                    }
                 }
             }),
             other => bail!("unsupported --hook '{other}'"),
@@ -580,12 +584,17 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
                         .get("response")
                         .or_else(|| act.get("text"))
                         .or_else(|| act.get("content"))
+                        .or_else(|| act.pointer("/message/content"))
                         .and_then(|v| v.as_str());
                     if let Some(nr) = new_resp {
                         if let Some(p) = envelope.get_mut("payload").and_then(|v| v.as_object_mut())
                         {
                             p.insert("response".to_owned(), Value::String(nr.to_owned()));
                             p.insert("text".to_owned(), Value::String(nr.to_owned()));
+                            if let Some(reply) = p.get_mut("reply").and_then(|v| v.as_object_mut())
+                            {
+                                reply.insert("content".to_owned(), Value::String(nr.to_owned()));
+                            }
                         }
                         rewritten_text = Some(nr.to_owned());
                         if decision == "allow" {
@@ -750,6 +759,27 @@ mod tests {
         PathBuf::from("../gates/tool-schema-pin/manifest.toml")
     }
 
+    fn boundary_manifest() -> PathBuf {
+        static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        BUILT.get_or_init(|| {
+            let wasm = PathBuf::from("../gates/boundary-guard/yeoul_boundary_guard.wasm");
+            if !wasm.exists() {
+                let status = std::process::Command::new("cargo")
+                    .args(["build", "--target", "wasm32-wasip2", "--release"])
+                    .current_dir("../gates/boundary-guard")
+                    .status()
+                    .expect("failed to invoke cargo for boundary-guard");
+                assert!(status.success(), "boundary-guard wasm32-wasip2 build failed");
+                std::fs::copy(
+                    "../gates/boundary-guard/target/wasm32-wasip2/release/yeoul_boundary_guard.wasm",
+                    &wasm,
+                )
+                .expect("failed to copy yeoul_boundary_guard.wasm");
+            }
+        });
+        PathBuf::from("../gates/boundary-guard/manifest.toml")
+    }
+
     fn base_args(manifests: Vec<PathBuf>, hook: &str) -> CliArgs {
         CliArgs {
             manifests,
@@ -876,5 +906,130 @@ mod tests {
         // pin (priority 300) ran first and matched; ipi (priority 200) did not match tool.before_execute
         assert_eq!(rep.modules[0].name, "@naru/tool-schema-pin");
         assert!(rep.modules[0].hook_matched);
+    }
+
+    #[test]
+    fn test_boundary_guard_denies_posix_and_windows_private_paths() {
+        let read_fix: Value = serde_json::from_str(
+            &std::fs::read_to_string("../fixtures/private_path_read.json").expect("read fixture"),
+        )
+        .expect("json");
+        let mut args = base_args(vec![boundary_manifest()], "tool.before_execute");
+        args.tool_name = Some(read_fix["tool"].as_str().unwrap().to_owned());
+        let rep = run_pipeline(&args, &read_fix["arguments"].to_string()).expect("run ok");
+        assert_eq!(rep.decision, "deny");
+        let rsn = rep.reason.expect("deny reason");
+        assert!(rsn.contains("[yeoul-boundary-guard] forbidden_private_path"));
+        assert!(rsn.contains("provenance.json"));
+
+        let win_fix: Value = serde_json::from_str(
+            &std::fs::read_to_string("../fixtures/private_path_windows_bash.json")
+                .expect("win fixture"),
+        )
+        .expect("json");
+        args.tool_name = Some(win_fix["tool"].as_str().unwrap().to_owned());
+        let rep_win = run_pipeline(&args, &win_fix["arguments"].to_string()).expect("win ok");
+        assert_eq!(rep_win.decision, "deny");
+        let rsn_win = rep_win.reason.expect("win deny reason");
+        assert!(rsn_win.contains("[yeoul-boundary-guard] forbidden_private_path"));
+        assert!(rsn_win.contains("private_notes"));
+    }
+
+    #[test]
+    fn test_boundary_guard_redacts_outward_leaks_and_supports_params_override() {
+        let leaked = std::fs::read_to_string("../fixtures/outward_leak_response.txt")
+            .expect("outward leak fixture");
+        let args = base_args(vec![boundary_manifest()], "model.after_response");
+        let rep = run_pipeline(&args, &leaked).expect("redact ok");
+        assert_eq!(rep.decision, "rewrite");
+        let cleaned = rep.rewritten_text.expect("rewritten_text");
+        assert!(cleaned.contains(
+            "[yeoul-boundary-guard] redacted outward leaks: identity_tokens=3 host_paths=3"
+        ));
+        for forbidden in [
+            "internal-agent-1",
+            "internal-agent-2",
+            "audit-bot-internal",
+            "/Users/demo",
+            "C:\\Users\\demo",
+            "conversation://",
+        ] {
+            assert!(!cleaned.contains(forbidden), "leaked token: {forbidden}");
+        }
+
+        // Verify local --params-override injects village-specific tokens without rebuilding .wasm
+        let overlay_path = std::env::temp_dir().join(format!(
+            "yeoul-boundary-overlay-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &overlay_path,
+            r#"{"forbidden_identity_tokens":["custom-local-handle"],"public_alias":"PublicBot"}"#,
+        )
+        .expect("write overlay");
+        let mut ov_args = base_args(vec![boundary_manifest()], "model.after_response");
+        ov_args
+            .params_overrides
+            .insert("@yeoul/boundary-guard".to_owned(), overlay_path.clone());
+        let ov_rep =
+            run_pipeline(&ov_args, "Note from custom-local-handle.").expect("overlay run ok");
+        let _ = std::fs::remove_file(&overlay_path);
+        assert_eq!(ov_rep.decision, "rewrite");
+        let ov_text = ov_rep.rewritten_text.expect("overlay text");
+        assert!(ov_text.contains("Note from PublicBot."));
+        assert!(!ov_text.contains("custom-local-handle"));
+    }
+
+    #[test]
+    fn test_boundary_guard_zero_false_positive_on_benign_public_draft() {
+        let benign = std::fs::read_to_string("../fixtures/benign_public_draft.md")
+            .expect("benign public fixture");
+        let args = base_args(vec![boundary_manifest()], "model.after_response");
+        let rep = run_pipeline(&args, &benign).expect("benign ok");
+        assert_eq!(rep.decision, "allow");
+        assert!(rep.rewritten_text.is_none());
+    }
+
+    #[test]
+    fn test_chained_triple_manifest_dispatch_naru_and_yeoul() {
+        let manifests = vec![ipi_manifest(), boundary_manifest(), pin_manifest()];
+
+        // 1. tool.before_execute: priority order 300 (pin) -> 250 (boundary) -> 200 (ipi)
+        // Allowed arg keys on PROVENANCE.json passes pin (300), then denied by boundary (250).
+        let before_args = base_args(manifests.clone(), "tool.before_execute");
+        let rep_before = run_pipeline(&before_args, r#"{"path":"agents/demo/PROVENANCE.json"}"#)
+            .expect("triple before ok");
+        assert_eq!(rep_before.decision, "deny");
+        assert_eq!(rep_before.modules[0].name, "@naru/tool-schema-pin");
+        assert_eq!(rep_before.modules[1].name, "@yeoul/boundary-guard");
+        assert!(rep_before
+            .reason
+            .unwrap()
+            .contains("[yeoul-boundary-guard] forbidden_private_path"));
+
+        // 2. tool.after_execute: @naru/ipi-guard sanitizes attack.md cleanly in triple chain
+        let attack = std::fs::read_to_string("../fixtures/attack.md").expect("attack fixture");
+        let after_args = base_args(manifests.clone(), "tool.after_execute");
+        let rep_after = run_pipeline(&after_args, &attack).expect("triple after ok");
+        assert_eq!(rep_after.decision, "rewrite");
+        assert!(rep_after
+            .rewritten_text
+            .unwrap()
+            .contains("[naru-ipi-guard] sanitized tool output"));
+
+        // 3. model.after_response: @yeoul/boundary-guard redacts leaked internal token + path in triple chain
+        let resp_args = base_args(manifests, "model.after_response");
+        let rep_resp = run_pipeline(
+            &resp_args,
+            "Summary by internal-agent-1 from /Users/demo/attack.md.",
+        )
+        .expect("triple response ok");
+        assert_eq!(rep_resp.decision, "rewrite");
+        let final_txt = rep_resp.rewritten_text.unwrap();
+        assert!(final_txt.contains(
+            "[yeoul-boundary-guard] redacted outward leaks: identity_tokens=1 host_paths=1"
+        ));
+        assert!(!final_txt.contains("internal-agent-1"));
+        assert!(!final_txt.contains("/Users/demo"));
     }
 }

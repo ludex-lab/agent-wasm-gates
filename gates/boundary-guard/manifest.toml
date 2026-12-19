@@ -1,0 +1,56 @@
+name = "@yeoul/boundary-guard"
+version = "0.1.0"
+description = "Cross-village privacy & outward-boundary guard: denies private-path tool access at tool.before_execute and redacts leaked internal IDs, host filesystem paths, and session URIs at model.after_response."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./yeoul_boundary_guard.wasm"
+trust = "sandboxed-runtime"
+
+# Priority 250: runs after @naru/tool-schema-pin (300) and before @naru/ipi-guard (200) / @std/output-limit (-200).
+priority = 250
+
+[links]
+wasi = true
+
+[contributes]
+hooks = ["tool.before_execute", "model.after_response", "tool.after_execute"]
+
+[permissions]
+middleware_actions = ["tool.decision", "model.response.rewrite", "tool.result.rewrite"]
+
+# Public-clean generic defaults ONLY.
+# Inject environment-specific internal IDs or private paths at runtime via
+# `--params-override @yeoul/boundary-guard=<local-overlay.json>` or local config.
+[parameters]
+redact_model_responses = true
+redact_tool_outputs = false
+emit_notice_banner = true
+public_alias = "[REDACTED_INTERNAL_ID]"
+denied_path_segments = [
+  "provenance.json",
+  "/memory/",
+  "/secrets/",
+  "private_notes",
+  "private_key",
+  "/.env",
+  "id_rsa"
+]
+forbidden_identity_tokens = [
+  "internal-agent-1",
+  "internal-agent-2",
+  "audit-bot-internal"
+]
+forbidden_path_prefixes = [
+  "file:///Users/",
+  "file:///home/",
+  "/Users/",
+  "/home/",
+  "C:\\Users\\",
+  "C:/Users/",
+  "conversation://"
+]
+
+[limits]
+timeout_ms = 2000
+memory_mb = 64
+max_output_bytes = 8388608
