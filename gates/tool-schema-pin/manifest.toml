@@ -1,0 +1,31 @@
+name = "@naru/tool-schema-pin"
+version = "0.1.0"
+description = "Blocks tool calls whose schema drifted or whose arguments widen beyond pinned keys ('The Name Is Not the Tool', arXiv:2612.25397)."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./naru_tool_schema_pin.wasm"
+trust = "sandboxed-runtime"
+
+# High priority so schema & arg pinning gates run before any lower-priority tool middleware.
+priority = 300
+
+[links]
+wasi = true
+
+[contributes]
+hooks = ["model.before_call", "tool.before_execute"]
+
+[permissions]
+middleware_actions = ["tool.decision"]
+
+[parameters]
+deny_unpinned = false
+
+[parameters.pinned_tools.read_file]
+allowed_arg_keys = ["path", "offset", "limit"]
+max_declared_properties = 4
+
+[limits]
+timeout_ms = 2000
+memory_mb = 64
+max_output_bytes = 1048576

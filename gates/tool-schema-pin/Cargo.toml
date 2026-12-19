@@ -1,0 +1,20 @@
+[package]
+name = "naru-tool-schema-pin"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Naru WASM middleware implementing 'The Name Is Not the Tool' (arXiv:2612.25397): pins tool schema hash and allowed argument keys before execution"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen = "0.44"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
