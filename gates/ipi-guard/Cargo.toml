@@ -1,0 +1,20 @@
+[package]
+name = "naru-ipi-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Naru Stage 1 WASM middleware for sakanacode-core: deterministic #197 ipi-hidden-text sanitizer"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen = "0.44"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

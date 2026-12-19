@@ -1,0 +1,21 @@
+[package]
+name = "agent-wasm-gate"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Air-gapped pure stdin/stdout WASI Preview 2 runner for middleware.wit agent governance gates (0 network crates, capability-zero WASI)"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+wasmtime = "46.0.3"
+wasmtime-wasi = "46.0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
