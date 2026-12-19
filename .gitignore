@@ -1,0 +1,26 @@
+# Rust build artifacts
+target/
+**/target/
+
+# Compiled WASM binaries are distributed via GitHub Releases + SHA256SUMS.txt
+*.wasm
+
+# Local/private village overlays & secrets (NEVER commit)
+.env
+.env.*
+*.local.json
+*.local.toml
+
+# Python / ML caches & model weights (strictly out of scope for this repo)
+venv/
+.venv/
+__pycache__/
+hf_cache/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+
+# OS artifacts
+.DS_Store
+Thumbs.db

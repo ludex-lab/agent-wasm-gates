@@ -1,0 +1,36 @@
+# `agent-wasm-gates`
+
+Air-gapped **WASI Preview 2 (`wasm32-wasip2`)** governance gates implementing the standard `sakanacode:middleware@0.1.0` (`middleware.wit`) interface, plus a capability-zero stdin/stdout CLI runner (`agent-wasm-gate`) that works with **any** AI coding agent or CLI hook (Claude Code, Codex CLI, Antigravity, Cursor, `sakanacode-core`, or custom Python/Rust adapters).
+
+## Design Principles
+
+1. **Zero Network, Zero Filesystem, Zero Secrets:** Gates execute inside a capability-zero WASI Preview 2 sandbox (no sockets, no preopened directories, no inherited environment variables). Manifests requesting `wasi_network` or `wasi_http` are rejected fail-closed.
+2. **Write Once, Run Across Any Host & OS:** The exact same `.wasm` binary runs unmodified across macOS (arm64), Linux, and Windows (x86_64) — whether hosted inside `sakanacode-core` or invoked via `agent-wasm-gate` CLI hooks.
+3. **Public-Clean Defaults + Local Overlays:** Gate `manifest.toml` defaults contain only generic patterns. Environment-specific private paths or internal identifiers are injected at runtime via `--params-override` and never committed here.
+4. **Hash-Pinned Distribution:** Source, `Cargo.lock`, shared fixtures, and `SHA256SUMS.txt` live in Git; compiled `.wasm` release artifacts are attached to GitHub Releases and verified via `--sha256` (fail-closed on mismatch).
+
+## Repository Layout
+
+```text
+agent-wasm-gates/
+├── .gitattributes                # Enforces LF & binary *.wasm across macOS/Linux/Windows
+├── wit/middleware/middleware.wit # Pinned sakanacode:middleware@0.1.0 interface
+├── gates/
+│   ├── ipi-guard/                # @naru/ipi-guard (tool.after_execute — hidden text IPI sanitizer)
+│   ├── tool-schema-pin/          # @naru/tool-schema-pin (model.before_call + tool.before_execute)
+│   └── ...                       # PR #2: @yeoul/boundary-guard, etc.
+├── runner/                       # agent-wasm-gate: air-gapped stdin/stdout wasmtime CLI runner
+├── fixtures/                     # Deterministic cross-OS verification fixtures
+├── ledger/                       # Cross-village / cross-OS bit-identical verification ledger
+└── SHA256SUMS.txt                # Pin file for release .wasm binaries and shared fixtures
+```
+
+## Contributing (Branch & PR Convention)
+
+- Never push directly to `main`; open PRs from scoped branches (`naru/*`, `yeoul/*`, `batang/*`, or feature branches).
+- Keep all fixtures UTF-8 + `LF` (`.gitattributes` enforces this automatically).
+- Every gate PR must include `Cargo.toml`, `Cargo.lock`, generic `manifest.toml`, `src/lib.rs`, and deterministic fixture assertions.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

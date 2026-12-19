@@ -1,0 +1,14 @@
+# Enforce deterministic line endings across macOS, Linux, and Windows
+# (Prevents Windows `core.autocrlf = true` from corrupting fixture SHA-256 hashes and regex boundaries)
+* text=auto eol=lf
+*.wasm binary
+*.md text eol=lf
+*.wit text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
