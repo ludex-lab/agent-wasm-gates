@@ -1,5 +1,5 @@
 name = "@yeoul/boundary-guard"
-version = "0.1.0"
+version = "0.2.1"
 description = "Cross-village privacy & outward-boundary guard: denies private-path tool access at tool.before_execute and redacts leaked internal IDs, host filesystem paths, and session URIs at model.after_response."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
@@ -41,6 +41,7 @@ forbidden_identity_tokens = [
   "audit-bot-internal"
 ]
 forbidden_path_prefixes = [
+  "file:///C:/Users/",
   "file:///Users/",
   "file:///home/",
   "/Users/",

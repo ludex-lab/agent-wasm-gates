@@ -1032,4 +1032,41 @@ mod tests {
         assert!(!final_txt.contains("internal-agent-1"));
         assert!(!final_txt.contains("/Users/demo"));
     }
+
+    #[test]
+    fn test_v021_windows_edge_cases_bom_crlf_uri_and_subdivision_flag() {
+        // 1. V5: Windows PowerShell 5.1 leading UTF-8 BOM must NOT false-positive
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let ps51_benign = "\u{FEFF}# Clean Windows File\r\nJust normal text.\r\n";
+        let rep_bom = run_pipeline(&ipi_args, ps51_benign).expect("ps51 bom ok");
+        assert_eq!(rep_bom.decision, "allow");
+        assert!(rep_bom.rewritten_text.is_none());
+
+        // 2. Valid ISO 3166-2 subdivision flag (England) must NOT false-positive
+        let flag_benign = "Score: \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} 2-1\n";
+        let rep_flag = run_pipeline(&ipi_args, flag_benign).expect("flag ok");
+        assert_eq!(rep_flag.decision, "allow");
+
+        // 3. V1: CRLF attack stays pure CRLF (0 bare LF in rewritten output)
+        let crlf_attack = "# Doc\r\n<!-- hidden -->\r\n<div style=\"display:none\">x</div>\r\nOk\r\n";
+        let rep_crlf = run_pipeline(&ipi_args, crlf_attack).expect("crlf ok");
+        assert_eq!(rep_crlf.decision, "rewrite");
+        let crlf_out = rep_crlf.rewritten_text.expect("crlf rewritten");
+        assert!(crlf_out.starts_with("[naru-ipi-guard] sanitized tool output: html_comments=1 hidden_tags=1 invisible_chars=0\r\n"));
+        let b = crlf_out.as_bytes();
+        for idx in 0..b.len() {
+            if b[idx] == b'\n' {
+                assert!(idx > 0 && b[idx - 1] == b'\r', "mixed bare LF at byte {idx}");
+            }
+        }
+
+        // 4. W3: Windows file:///C:/Users/ URI redacted completely with zero stub
+        let bnd_args = base_args(vec![boundary_manifest()], "model.after_response");
+        let rep_uri = run_pipeline(&bnd_args, "Link: file:///C:/Users/demo/secret.txt")
+            .expect("win uri ok");
+        assert_eq!(rep_uri.decision, "rewrite");
+        let uri_out = rep_uri.rewritten_text.expect("uri rewritten");
+        assert!(uri_out.contains("Link: [REDACTED_PATH]"));
+        assert!(!uri_out.contains("file:///C:"));
+    }
 }
