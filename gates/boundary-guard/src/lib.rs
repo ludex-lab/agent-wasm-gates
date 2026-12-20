@@ -454,6 +454,7 @@ mod tests {
                 "audit-bot-internal".to_owned(),
             ],
             forbidden_path_prefixes: vec![
+                "file:///C:/Users/".to_owned(),
                 "file:///Users/".to_owned(),
                 "/Users/".to_owned(),
                 "C:\\Users\\".to_owned(),
@@ -512,6 +513,16 @@ mod tests {
         assert!(!rep.cleaned.contains("/Users/demo"));
         assert!(!rep.cleaned.contains("C:\\Users\\demo"));
         assert!(!rep.cleaned.contains("conversation://"));
+    }
+
+    #[test]
+    fn redacts_windows_file_uri_without_leaving_stub() {
+        let p = generic_test_params();
+        let text = "Artifact: file:///C:/Users/demo/secret.txt (see also file:///Users/demo/a.md)";
+        let rep = redact_text(text, &p);
+        assert_eq!(rep.host_paths_redacted, 2);
+        assert_eq!(rep.cleaned, "Artifact: [REDACTED_PATH] (see also [REDACTED_PATH])");
+        assert!(!rep.cleaned.contains("file:///C:"));
     }
 
     #[test]
