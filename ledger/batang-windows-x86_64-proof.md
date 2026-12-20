@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` & `v0.2.0` 3-WASM Stack, `2026-12-19`)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0`, `v0.2.0` & `v0.2.1` Reproducible 3-WASM Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -61,3 +61,18 @@
 | **`W3` `file:///C:/Users/...` (default manifest)** | `model.after_response` | **`rewrite` (partial stub)** | — | **Windows URI edge case (`v0.2.1` candidate):** default `manifest.toml` lists `file:///Users/`, `file:///home/`, `C:/Users/`, but not `file:///C:/Users/`. `/Users/` matches after `:`, producing `file:///C:[REDACTED_PATH]` (leaving `file:///C:` stub). Adding `"file:///C:/Users/"` to default `forbidden_path_prefixes` fixes it cleanly. |
 | `W4` `--params-override` (`file:///C:/Users/`, `file:///D:/`) | `model.after_response` | **`rewrite`** | — | Both `file:///C:/Users/...` and `file:///D:/...` cleanly redacted (`host_paths=2`). |
 | `W5` 3-WASM priority chain (`300→250`) | `tool.before_execute` | **`allow`** | — | Clean `docs/public_summary.md` passes `@naru/tool-schema-pin` (300) and `@yeoul/boundary-guard` (250) cleanly. |
+
+---
+
+## 5. `v0.2.1` Windows Polish & Reproducible Build Proof (`2026-12-20`, 0 Rebuilds)
+
+- **SHA-256 10/10 Match:** All 3 reproducible `v0.2.1` release binaries (`naru_ipi_guard.wasm` 130,741 B `b4eaa465...`, `naru_tool_schema_pin.wasm` 162,952 B `bce98de1...`, `yeoul_boundary_guard.wasm` 156,518 B `505ed141...`) and all 7 Git-cloned fixtures matched `SHA256SUMS.txt` (`has_crlf = False` 7/7).
+- **Portable `wasmtime 51.0.2` CLI `compile`:** `3/3` exit `0` (`395,088 B` / `481,856 B` / `454,952 B`).
+- **Raw 7-Fixture Parity (`F1–F7`, 20-run warm median / `p95`):** `F1 attack.md` `0.18 ms` (`0.21 ms`), `F2 benign.md` `0.14 ms` (`0.15 ms`), `F3 widened_arg` `0.19 ms` (`0.34 ms`), `F4 private_path_read` `0.18 ms` (`0.24 ms`), `F5 private_path_windows_bash` `0.16 ms` (`0.17 ms`), `F6 outward_leak_response` `0.19 ms` (`0.20 ms`), `F7 benign_public_draft` `0.17 ms` (`0.22 ms`).
+
+| `v0.2.1` Fix Check (Paired) | Input | Result | Verified |
+|---|---|---|---|
+| `V5a / V5b / V5c` PowerShell 5.1 BOM | Leading `U+FEFF` benign / embedded `U+FEFF` / `allow_leading_bom=false` | `allow` (0 FP) / `rewrite` (`invisible_chars=1`) / `rewrite` (`invisible_chars=1`) | **FIXED & VERIFIED** |
+| `V1` CRLF EOL consistency | `attack_crlf.md` (`\r\n`) | `rewrite` (`1/1/6`, fence kept, **`has_bare_lf = False`** incl. notice banner) | **FIXED & VERIFIED** |
+| `W3` Windows `file:///C:/Users/` URI | Default `v0.2.1` `manifest.toml` on `file:///C:/Users/demo/secret.txt` | `rewrite` (`host_paths=2`, **0 `file:///C:` stub**) | **FIXED & VERIFIED** |
+| `S1a / S1b` Subdivision flags vs smuggling | Valid 🏴󠁧󠁢󠁥󠁮󠁧󠁿/🏴󠁧󠁢󠁳󠁣󠁴󠁿/🏴󠁧󠁢󠁷󠁬󠁳󠁿 vs 7-tag smuggle after `U+1F3F4` | `allow` (0 FP) / `rewrite` (`invisible_chars=8`, stripped) | **VERIFIED** |
