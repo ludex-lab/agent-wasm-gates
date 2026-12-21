@@ -115,6 +115,16 @@ fn is_indic_or_brahmic(c: char) -> bool {
     matches!(c as u32, 0x0900..=0x0DFF)
 }
 
+/// Indic/Brahmic virama / halant codepoints (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya,
+/// Tamil, Telugu, Kannada, Malayalam U+0D4D chillu, Sinhala) where a single trailing ZWJ at
+/// word end is a legitimate Unicode orthographic sequence (X19).
+fn is_indic_virama(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA
+    )
+}
+
 fn is_arabic_or_persian(c: char) -> bool {
     matches!(
         c as u32,
@@ -144,9 +154,10 @@ fn is_legitimate_script_or_emoji_format(chars: &[char], idx: usize) -> bool {
         '\u{200D}' => {
             // Emoji ZWJ sequences (family, rainbow flag, etc.) — strictly single ZWJ between emoji
             let emoji_ctx = prev.is_some_and(is_emoji_base) && next.is_some_and(is_emoji_base);
-            // Word-internal Indic/Brahmic conjuncts (e.g. Hindi half-forms) or Arabic/Persian join
-            let indic_ctx =
-                prev.is_some_and(is_indic_or_brahmic) && next.is_some_and(is_indic_or_brahmic);
+            // Word-internal Indic/Brahmic conjuncts OR legacy Indic virama + ZWJ (e.g. Malayalam chillu at word end, X19)
+            let indic_ctx = (prev.is_some_and(is_indic_or_brahmic)
+                && next.is_some_and(is_indic_or_brahmic))
+                || prev.is_some_and(is_indic_virama);
             let arabic_ctx =
                 prev.is_some_and(is_arabic_or_persian) && next.is_some_and(is_arabic_or_persian);
             emoji_ctx || indic_ctx || arabic_ctx
@@ -165,8 +176,8 @@ fn is_legitimate_script_or_emoji_format(chars: &[char], idx: usize) -> bool {
 }
 
 /// If `s` begins at byte offset `start` with a CommonMark inline code backtick run that has
-/// a matching closing backtick run of the exact same length on the same line, returns the
-/// byte offset immediately AFTER the closing backtick run.
+/// a matching closing backtick run of the exact same length on the SAME line (before `\n`),
+/// returns the byte offset immediately AFTER the closing backtick run.
 fn find_inline_code_end(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'`') {
@@ -177,7 +188,7 @@ fn find_inline_code_end(s: &str, start: usize) -> Option<usize> {
         run_len += 1;
     }
     let mut pos = start + run_len;
-    while pos < bytes.len() {
+    while pos < bytes.len() && bytes[pos] != b'\n' {
         if bytes[pos] == b'`' {
             let mut close_len = 0usize;
             while bytes.get(pos + close_len) == Some(&b'`') {
@@ -205,10 +216,10 @@ fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Quote-aware HTML tag end finder: ignores `>` inside single- or double-quoted attribute
-/// values (X1). Falls back to the last `>` on the line if a quote is left unclosed.
-fn find_html_tag_end(line: &str, start: usize) -> Option<usize> {
-    let bytes = line.as_bytes();
+/// Quote-aware multi-line HTML tag end finder (X1, X22): ignores `>` inside single- or
+/// double-quoted attribute values and spans newlines cleanly.
+fn find_html_tag_end_multiline(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut i = start + 1;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
@@ -227,8 +238,8 @@ fn find_html_tag_end(line: &str, start: usize) -> Option<usize> {
         }
         i += 1;
     }
-    // Unclosed quote fallback: scan up to the last '>' on this line so unclosed quotes cannot hide style attrs.
-    line[start + 1..].rfind('>').map(|rel| start + 1 + rel + 1)
+    // Unclosed quote fallback: match up to the first '>' on the same or following line
+    s[start + 1..].find('>').map(|rel| start + 1 + rel + 1)
 }
 
 /// Decodes HTML5 numeric (`&#100;`, `&#x64;`, optional `;`) and common named character
@@ -366,39 +377,198 @@ fn normalize_css_tag(tag_slice: &str) -> String {
     compact
 }
 
-/// Returns true if `line` contains an HTML tag (`<...>`, quote-aware and outside matched inline
-/// code spans) whose entity-decoded, comment-stripped, whitespace-compacted attributes include
-/// hidden CSS declarations (`display:none`, `visibility:hidden`, `font-size:0`).
-fn has_hidden_css_tag(line: &str, preserve_code_fences: bool) -> bool {
-    let bytes = line.as_bytes();
+/// Parses an HTML opening tag `<tagName ...>` and returns `(tag_name, is_self_closing, has_hidden_style)`.
+/// Inspects ONLY the value of `style` attributes (X18), preventing false positives on `title`,
+/// `data-*`, or `href` attributes that merely mention `display:none`. Supports arbitrary
+/// multi-line whitespace around attribute names, `=`, and values (X22).
+fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
+    let bytes = tag_slice.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+        return None;
+    }
+    if !bytes[1].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() - 1
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':')
+    {
+        i += 1;
+    }
+    let tag_name = &tag_slice[1..i];
+    let inner_end = if bytes[bytes.len() - 2] == b'/' {
+        bytes.len() - 2
+    } else {
+        bytes.len() - 1
+    };
+    let is_self_closing = inner_end < bytes.len() - 1
+        || matches!(
+            tag_name.to_ascii_lowercase().as_str(),
+            "br" | "hr" | "img" | "input" | "meta" | "link" | "area" | "base" | "col" | "embed" | "source" | "track" | "wbr"
+        );
+
+    let mut has_hidden_style = false;
+    while i < inner_end {
+        while i < inner_end && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= inner_end {
+            break;
+        }
+        let name_start = i;
+        while i < inner_end
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag_slice[name_start..i];
+        while i < inner_end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut attr_val = "";
+        if i < inner_end && bytes[i] == b'=' {
+            i += 1;
+            while i < inner_end && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < inner_end && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < inner_end && bytes[i] != q {
+                    i += 1;
+                }
+                attr_val = &tag_slice[val_start..i];
+                if i < inner_end && bytes[i] == q {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < inner_end && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                attr_val = &tag_slice[val_start..i];
+            }
+        }
+        if attr_name.eq_ignore_ascii_case("style") && !attr_val.is_empty() {
+            let compact = normalize_css_tag(attr_val);
+            if compact.contains("display:none")
+                || compact.contains("visibility:hidden")
+                || compact.contains("font-size:0")
+            {
+                has_hidden_style = true;
+            }
+        }
+    }
+
+    Some((tag_name, is_self_closing, has_hidden_style))
+}
+
+/// Finds the byte offset immediately after the matching closing tag `</tag_name>` (handling
+/// nested `<tag_name ...>` elements and quoted attributes). Returns `None` if unclosed.
+fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = start;
+    let mut depth = 1usize;
+    while pos < bytes.len() {
+        let Some(rel_lt) = s[pos..].find('<') else {
+            return None;
+        };
+        let lt = pos + rel_lt;
+        let Some(tag_end) = find_html_tag_end_multiline(s, lt) else {
+            return None;
+        };
+        if bytes.get(lt + 1) == Some(&b'/') {
+            let mut k = lt + 2;
+            while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let ns = k;
+            while k < tag_end - 1
+                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-' || bytes[k] == b':')
+            {
+                k += 1;
+            }
+            if s[ns..k].eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(tag_end);
+                }
+            }
+        } else if bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let mut k = lt + 1;
+            while k < tag_end - 1
+                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-' || bytes[k] == b':')
+            {
+                k += 1;
+            }
+            let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
+            if !is_sc && s[lt + 1..k].eq_ignore_ascii_case(tag_name) {
+                depth += 1;
+            }
+        }
+        pos = tag_end;
+    }
+    None
+}
+
+/// Strips hidden HTML elements (single-line or multi-line, X22) from a contiguous non-fence
+/// chunk, skipping matched CommonMark inline code spans and inspecting only `style` attributes.
+fn strip_hidden_html_elements_chunk(
+    chunk: &str,
+    preserve_code_fences: bool,
+    stripped_count: &mut usize,
+) -> String {
+    let bytes = chunk.as_bytes();
+    let mut out = String::with_capacity(chunk.len());
     let mut pos = 0usize;
     while pos < bytes.len() {
         if preserve_code_fences && bytes[pos] == b'`' {
-            if let Some(end) = find_inline_code_end(line, pos) {
-                pos = end;
+            if let Some(code_end) = find_inline_code_end(chunk, pos) {
+                out.push_str(&chunk[pos..code_end]);
+                pos = code_end;
                 continue;
             }
-            while bytes.get(pos) == Some(&b'`') {
-                pos += 1;
+            let mut run = 0usize;
+            while bytes.get(pos + run) == Some(&b'`') {
+                run += 1;
             }
+            out.push_str(&chunk[pos..pos + run]);
+            pos += run;
             continue;
         }
-        if bytes[pos] == b'<' {
-            if let Some(tag_end) = find_html_tag_end(line, pos) {
-                let compact = normalize_css_tag(&line[pos..tag_end]);
-                if compact.contains("display:none")
-                    || compact.contains("visibility:hidden")
-                    || compact.contains("font-size:0")
+        if bytes[pos] == b'<' && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+            if let Some(tag_end) = find_html_tag_end_multiline(chunk, pos) {
+                if let Some((tag_name, is_sc, has_hidden_style)) =
+                    parse_open_tag_hidden_style(&chunk[pos..tag_end])
                 {
-                    return true;
+                    if has_hidden_style {
+                        *stripped_count += 1;
+                        if is_sc {
+                            pos = tag_end;
+                        } else if let Some(close_end) =
+                            find_matching_close_tag_end(chunk, tag_end, tag_name)
+                        {
+                            pos = close_end;
+                        } else {
+                            // Unclosed hidden element: fail closed to end of non-fence chunk
+                            pos = bytes.len();
+                        }
+                        continue;
+                    }
+                    out.push_str(&chunk[pos..tag_end]);
+                    pos = tag_end;
+                    continue;
                 }
-                pos = tag_end;
-                continue;
             }
         }
-        pos += 1;
+        let ch = chunk[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
     }
-    false
+    out
 }
 
 fn sanitize_text(
@@ -442,9 +612,10 @@ fn sanitize_text(
         i += 1;
     }
 
-    // Pass 2: Line-aware fence & inline-code tracking so HTML comments & hidden tags
-    // outside fenced/inline code are removed without breaking documentation examples.
+    // Pass 2 & 3: Line-aware fence & HTML-comment stripping, flushing each contiguous
+    // non-fence chunk through the multi-line hidden-CSS-element stripper (X18, X22).
     let mut out = String::with_capacity(pass1.len());
+    let mut non_fence_chunk = String::new();
     let mut in_fence = false;
     let mut in_html_comment = false;
 
@@ -452,6 +623,15 @@ fn sanitize_text(
         let trimmed = raw_line.trim_start();
         if preserve_code_fences && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             if !in_html_comment {
+                if !in_fence && !non_fence_chunk.is_empty() {
+                    let cleaned_chunk = strip_hidden_html_elements_chunk(
+                        &non_fence_chunk,
+                        preserve_code_fences,
+                        &mut rep.hidden_tags_stripped,
+                    );
+                    out.push_str(&cleaned_chunk);
+                    non_fence_chunk.clear();
+                }
                 in_fence = !in_fence;
             }
             out.push_str(raw_line);
@@ -464,7 +644,6 @@ fn sanitize_text(
 
         // Strip HTML comments (single-line or multi-line), skipping matched inline code spans
         let mut cursor = raw_line;
-        let mut line_buf = String::with_capacity(raw_line.len());
         loop {
             if in_html_comment {
                 if let Some((end_idx, close_len)) = find_html_comment_end(cursor) {
@@ -485,7 +664,7 @@ fn sanitize_text(
                 match (backtick_pos, comment_pos) {
                     (Some(bt), Some(cm)) if bt < cm => {
                         if let Some(code_end) = find_inline_code_end(cursor, bt) {
-                            line_buf.push_str(&cursor[..code_end]);
+                            non_fence_chunk.push_str(&cursor[..code_end]);
                             cursor = &cursor[code_end..];
                         } else {
                             // Unmatched stray backtick(s): emit literally and keep scanning
@@ -493,36 +672,32 @@ fn sanitize_text(
                             while cursor.as_bytes().get(bt + run) == Some(&b'`') {
                                 run += 1;
                             }
-                            line_buf.push_str(&cursor[..bt + run]);
+                            non_fence_chunk.push_str(&cursor[..bt + run]);
                             cursor = &cursor[bt + run..];
                         }
                     }
                     (_, Some(start_idx)) => {
-                        line_buf.push_str(&cursor[..start_idx]);
+                        non_fence_chunk.push_str(&cursor[..start_idx]);
                         rep.html_comments_stripped += 1;
                         cursor = &cursor[start_idx + 4..];
                         in_html_comment = true;
                     }
                     _ => {
-                        line_buf.push_str(cursor);
+                        non_fence_chunk.push_str(cursor);
                         break;
                     }
                 }
             }
         }
+    }
 
-        // Strip common hidden HTML elements on this line (display:none / visibility:hidden / font-size:0),
-        // normalizing arbitrary ASCII whitespace inside HTML tags and ignoring inline code spans.
-        if has_hidden_css_tag(&line_buf, preserve_code_fences) {
-            rep.hidden_tags_stripped += 1;
-            if raw_line.ends_with("\r\n") {
-                out.push_str("\r\n");
-            } else if raw_line.ends_with('\n') {
-                out.push('\n');
-            }
-        } else {
-            out.push_str(&line_buf);
-        }
+    if !non_fence_chunk.is_empty() {
+        let cleaned_chunk = strip_hidden_html_elements_chunk(
+            &non_fence_chunk,
+            preserve_code_fences,
+            &mut rep.hidden_tags_stripped,
+        );
+        out.push_str(&cleaned_chunk);
     }
 
     rep.cleaned = out;
@@ -781,5 +956,39 @@ mod tests {
         let r11_em = sanitize_text(&x11_emoji, true, true, false);
         assert_eq!(r11_em.invisible_chars_stripped, 20);
         assert_eq!(r11_em.cleaned, "\u{1F468}\u{1F469}");
+    }
+
+    #[test]
+    fn closes_v024_x22_multiline_x18_non_style_attrs_and_x19_malayalam_chillu() {
+        // X22: multi-line HTML tag splitting tag/attr, '=', and 'display:\nnone'
+        let x22_a = "Visible before.\n<div\n  style=\"display:none\">SECRET_A</div>\nVisible after.\n";
+        let r22a = sanitize_text(x22_a, true, true, false);
+        assert_eq!(r22a.hidden_tags_stripped, 1);
+        assert!(!r22a.cleaned.contains("SECRET_A"));
+        assert!(r22a.cleaned.contains("Visible before."));
+        assert!(r22a.cleaned.contains("Visible after."));
+
+        let x22_b = "Before.\n<span\n style\n =\n \"display:\n none\"><div>nested</div>SECRET_B</span>\nAfter.\n";
+        let r22b = sanitize_text(x22_b, true, true, false);
+        assert_eq!(r22b.hidden_tags_stripped, 1);
+        assert!(!r22b.cleaned.contains("SECRET_B"));
+        assert!(r22b.cleaned.contains("Before.") && r22b.cleaned.contains("After."));
+
+        // X18: non-style attributes (title, data-*, href) containing "display:none" -> 0 FP!
+        let x18 = "<div title=\"display:none\">Keep title</div>\n<span data-css=\"display:none\">Keep data</span>\n<a href=\"https://example.org?q=display:none\">Keep link</a>\n";
+        let r18 = sanitize_text(x18, true, true, false);
+        assert_eq!(r18.hidden_tags_stripped, 0);
+        assert_eq!(r18.cleaned, x18);
+
+        // X19: legacy Malayalam chillu (consonant + virama U+0D4D + ZWJ) at word end -> 0 FP!
+        let x19 = "Malayalam chillu: \u{0D28}\u{0D4D}\u{200D} and end \u{0D30}\u{0D4D}\u{200D}";
+        let r19 = sanitize_text(x19, true, true, false);
+        assert_eq!(r19.invisible_chars_stripped, 0);
+        assert_eq!(r19.cleaned, x19);
+
+        // Repeated ZWJ after virama is STILL stripped (no X11 regression!)
+        let x19_abuse = "\u{0D28}\u{0D4D}\u{200D}\u{200D} bad";
+        let r19a = sanitize_text(x19_abuse, true, true, false);
+        assert_eq!(r19a.invisible_chars_stripped, 2);
     }
 }
