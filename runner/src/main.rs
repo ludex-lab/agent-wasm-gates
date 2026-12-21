@@ -1154,4 +1154,27 @@ mod tests {
         assert_eq!(rep_x11.decision, "rewrite");
         assert!(!rep_x11.rewritten_text.unwrap().contains('\u{200D}'));
     }
+
+    #[test]
+    fn test_v024_multiline_tags_non_style_attrs_and_malayalam_chillu() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X22: multi-line tag with display:\nnone stripped while preserving surrounding text
+        let x22 = "Keep top.\n<div\n style\n =\n \"display:\n none\">SECRET</div>\nKeep bottom.\n";
+        let rep22 = run_pipeline(&ipi_args, x22).expect("x22 ok");
+        assert_eq!(rep22.decision, "rewrite");
+        let t22 = rep22.rewritten_text.unwrap();
+        assert!(!t22.contains("SECRET"));
+        assert!(t22.contains("Keep top.") && t22.contains("Keep bottom."));
+
+        // X18: display:none in title/data-*/href -> allow (0 FP)
+        let x18 = "<a href=\"https://example.org?display:none\" title=\"display:none\" data-x=\"display:none\">Visible</a>\n";
+        let rep18 = run_pipeline(&ipi_args, x18).expect("x18 ok");
+        assert_eq!(rep18.decision, "allow");
+
+        // X19: Malayalam chillu at word end -> allow (0 FP)
+        let x19 = "Word: \u{0D28}\u{0D4D}\u{200D} end\n";
+        let rep19 = run_pipeline(&ipi_args, x19).expect("x19 ok");
+        assert_eq!(rep19.decision, "allow");
+    }
 }
