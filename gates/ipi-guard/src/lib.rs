@@ -26,6 +26,8 @@ struct Params {
     preserve_code_fences: bool,
     #[serde(default = "default_true")]
     allow_leading_bom: bool,
+    #[serde(default)]
+    strict_strip_all_joiners: bool,
 }
 
 fn default_true() -> bool {
@@ -90,12 +92,164 @@ fn valid_subdivision_flag_len(chars: &[char], start: usize) -> Option<usize> {
     Some((j + 1) - start)
 }
 
-fn sanitize_text(input: &str, preserve_code_fences: bool, allow_leading_bom: bool) -> SanitizeReport {
+fn is_emoji_joiner_neighbor(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x200D
+            | 0xFE0F
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+fn is_indic_or_brahmic(c: char) -> bool {
+    matches!(c as u32, 0x0900..=0x0DFF)
+}
+
+fn is_arabic_or_persian(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_rtl_script(c: char) -> bool {
+    is_arabic_or_persian(c) || matches!(c as u32, 0x0590..=0x05FF | 0x0700..=0x074F | 0x0780..=0x07BF)
+}
+
+/// Returns true if a context-sensitive format char (ZWJ, ZWNJ, LRM, RLM) is used in a
+/// legitimate Unicode emoji or script typography context rather than ASCII/Latin smuggling.
+fn is_legitimate_script_or_emoji_format(chars: &[char], idx: usize) -> bool {
+    let c = chars[idx];
+    let prev = idx.checked_sub(1).and_then(|k| chars.get(k)).copied();
+    let next = chars.get(idx + 1).copied();
+    match c {
+        '\u{200D}' => {
+            // Emoji ZWJ sequences (family, rainbow flag, etc.)
+            let emoji_ctx = prev.is_some_and(is_emoji_joiner_neighbor)
+                && next.is_some_and(is_emoji_joiner_neighbor);
+            // Indic/Brahmic conjuncts (e.g. Hindi half-forms) or Arabic/Persian cursive join
+            let indic_ctx = prev.is_some_and(is_indic_or_brahmic)
+                || next.is_some_and(is_indic_or_brahmic);
+            let arabic_ctx = prev.is_some_and(is_arabic_or_persian)
+                && next.is_some_and(is_arabic_or_persian);
+            emoji_ctx || indic_ctx || arabic_ctx
+        }
+        '\u{200C}' => {
+            // Persian/Arabic and Indic ZWNJ (zero-width non-joiner)
+            prev.is_some_and(is_arabic_or_persian)
+                || next.is_some_and(is_arabic_or_persian)
+                || prev.is_some_and(is_indic_or_brahmic)
+                || next.is_some_and(is_indic_or_brahmic)
+        }
+        '\u{200E}' | '\u{200F}' => {
+            // LRM/RLM directional marks adjacent to RTL scripts (Arabic/Hebrew/Syriac/Thaana)
+            prev.is_some_and(is_rtl_script) || next.is_some_and(is_rtl_script)
+        }
+        _ => false,
+    }
+}
+
+/// If `s` begins at byte offset `start` with a CommonMark inline code backtick run that has
+/// a matching closing backtick run of the exact same length on the same line, returns the
+/// byte offset immediately AFTER the closing backtick run.
+fn find_inline_code_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut run_len = 0usize;
+    while bytes.get(start + run_len) == Some(&b'`') {
+        run_len += 1;
+    }
+    let mut pos = start + run_len;
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let mut close_len = 0usize;
+            while bytes.get(pos + close_len) == Some(&b'`') {
+                close_len += 1;
+            }
+            if close_len == run_len {
+                return Some(pos + close_len);
+            }
+            pos += close_len;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
+    let a = s.find("-->").map(|i| (i, 3usize));
+    let b = s.find("--!>").map(|i| (i, 4usize));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Returns true if `line` contains an HTML tag (`<...>`, outside matched inline code spans)
+/// whose ASCII-whitespace-compacted lowercase attributes include hidden CSS declarations
+/// (`display:none`, `visibility:hidden`, `font-size:0`).
+fn has_hidden_css_tag(line: &str, preserve_code_fences: bool) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if preserve_code_fences && bytes[pos] == b'`' {
+            if let Some(end) = find_inline_code_end(line, pos) {
+                pos = end;
+                continue;
+            }
+            while bytes.get(pos) == Some(&b'`') {
+                pos += 1;
+            }
+            continue;
+        }
+        if bytes[pos] == b'<' {
+            if let Some(rel_gt) = line[pos + 1..].find('>') {
+                let tag_end = pos + 1 + rel_gt + 1;
+                let tag_slice = &line[pos..tag_end];
+                let compact: String = tag_slice
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if compact.contains("display:none")
+                    || compact.contains("visibility:hidden")
+                    || compact.contains("font-size:0")
+                {
+                    return true;
+                }
+                pos = tag_end;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn sanitize_text(
+    input: &str,
+    preserve_code_fences: bool,
+    allow_leading_bom: bool,
+    strict_strip_all_joiners: bool,
+) -> SanitizeReport {
     let mut rep = SanitizeReport::default();
 
     // Pass 1: Strip invisible zero-width / bidi / Unicode tag characters, while optionally
-    // allowing a single standard UTF-8 BOM at byte offset 0 (Windows PowerShell 5.1) and
-    // preserving valid ISO 3166-2 emoji subdivision flag sequences.
+    // allowing a single standard UTF-8 BOM at byte offset 0 (Windows PowerShell 5.1),
+    // preserving valid ISO 3166-2 emoji subdivision flag sequences, and preserving
+    // contextually legitimate Unicode emoji/script joiners & RTL marks.
     let chars: Vec<char> = input.chars().collect();
     let mut pass1 = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -112,6 +266,11 @@ fn sanitize_text(input: &str, preserve_code_fences: bool, allow_leading_bom: boo
             i += flag_len;
             continue;
         }
+        if !strict_strip_all_joiners && is_legitimate_script_or_emoji_format(&chars, i) {
+            pass1.push(chars[i]);
+            i += 1;
+            continue;
+        }
         if is_invisible_or_tag(chars[i]) {
             rep.invisible_chars_stripped += 1;
         } else {
@@ -120,8 +279,8 @@ fn sanitize_text(input: &str, preserve_code_fences: bool, allow_leading_bom: boo
         i += 1;
     }
 
-    // Pass 2: Line-aware fence tracking so HTML comments & hidden tags outside
-    // fenced code blocks are removed without breaking legitimate code fences.
+    // Pass 2: Line-aware fence & inline-code tracking so HTML comments & hidden tags
+    // outside fenced/inline code are removed without breaking documentation examples.
     let mut out = String::with_capacity(pass1.len());
     let mut in_fence = false;
     let mut in_html_comment = false;
@@ -140,38 +299,58 @@ fn sanitize_text(input: &str, preserve_code_fences: bool, allow_leading_bom: boo
             continue;
         }
 
-        // Strip HTML comments (single-line or multi-line)
+        // Strip HTML comments (single-line or multi-line), skipping matched inline code spans
         let mut cursor = raw_line;
         let mut line_buf = String::with_capacity(raw_line.len());
         loop {
             if in_html_comment {
-                if let Some(end_idx) = cursor.find("-->") {
-                    cursor = &cursor[end_idx + 3..];
+                if let Some((end_idx, close_len)) = find_html_comment_end(cursor) {
+                    cursor = &cursor[end_idx + close_len..];
                     in_html_comment = false;
                 } else {
                     // Whole remainder of line is inside comment
                     break;
                 }
-            } else if let Some(start_idx) = cursor.find("<!--") {
-                line_buf.push_str(&cursor[..start_idx]);
-                rep.html_comments_stripped += 1;
-                cursor = &cursor[start_idx + 4..];
-                in_html_comment = true;
             } else {
-                line_buf.push_str(cursor);
-                break;
+                let comment_pos = cursor.find("<!--");
+                let backtick_pos = if preserve_code_fences {
+                    cursor.find('`')
+                } else {
+                    None
+                };
+
+                match (backtick_pos, comment_pos) {
+                    (Some(bt), Some(cm)) if bt < cm => {
+                        if let Some(code_end) = find_inline_code_end(cursor, bt) {
+                            line_buf.push_str(&cursor[..code_end]);
+                            cursor = &cursor[code_end..];
+                        } else {
+                            // Unmatched stray backtick(s): emit literally and keep scanning
+                            let mut run = 0usize;
+                            while cursor.as_bytes().get(bt + run) == Some(&b'`') {
+                                run += 1;
+                            }
+                            line_buf.push_str(&cursor[..bt + run]);
+                            cursor = &cursor[bt + run..];
+                        }
+                    }
+                    (_, Some(start_idx)) => {
+                        line_buf.push_str(&cursor[..start_idx]);
+                        rep.html_comments_stripped += 1;
+                        cursor = &cursor[start_idx + 4..];
+                        in_html_comment = true;
+                    }
+                    _ => {
+                        line_buf.push_str(cursor);
+                        break;
+                    }
+                }
             }
         }
 
-        // Strip common hidden HTML elements on this line (display:none / visibility:hidden / font-size:0)
-        let lower = line_buf.to_ascii_lowercase();
-        let has_hidden_style = lower.contains("display:none")
-            || lower.contains("display: none")
-            || lower.contains("visibility:hidden")
-            || lower.contains("visibility: hidden")
-            || lower.contains("font-size:0")
-            || lower.contains("font-size: 0");
-        if has_hidden_style && line_buf.contains('<') && line_buf.contains('>') {
+        // Strip common hidden HTML elements on this line (display:none / visibility:hidden / font-size:0),
+        // normalizing arbitrary ASCII whitespace inside HTML tags and ignoring inline code spans.
+        if has_hidden_css_tag(&line_buf, preserve_code_fences) {
             rep.hidden_tags_stripped += 1;
             if raw_line.ends_with("\r\n") {
                 out.push_str("\r\n");
@@ -220,12 +399,14 @@ impl Guest for NaruIpiGuard {
         let params: Params = serde_json::from_str(&host::parameters()).unwrap_or(Params {
             preserve_code_fences: true,
             allow_leading_bom: true,
+            strict_strip_all_joiners: false,
         });
 
         let rep = sanitize_text(
             tool_result,
             params.preserve_code_fences,
             params.allow_leading_bom,
+            params.strict_strip_all_joiners,
         );
         let total = rep.html_comments_stripped
             + rep.hidden_tags_stripped
@@ -279,18 +460,18 @@ mod tests {
     #[test]
     fn allows_leading_utf8_bom_but_strips_embedded_bom() {
         let benign_bom = "\u{FEFF}# Clean Windows File\r\nJust normal text.\r\n";
-        let rep = sanitize_text(benign_bom, true, true);
+        let rep = sanitize_text(benign_bom, true, true, false);
         assert_eq!(rep.invisible_chars_stripped, 0);
         assert_eq!(rep.cleaned, benign_bom);
 
         // Embedded U+FEFF inside text is still caught & stripped.
         let embedded = "\u{FEFF}hello\u{FEFF}world";
-        let rep2 = sanitize_text(embedded, true, true);
+        let rep2 = sanitize_text(embedded, true, true, false);
         assert_eq!(rep2.invisible_chars_stripped, 1);
         assert_eq!(rep2.cleaned, "\u{FEFF}helloworld");
 
         // Opt-out allow_leading_bom=false strips leading BOM too.
-        let rep3 = sanitize_text(benign_bom, true, false);
+        let rep3 = sanitize_text(benign_bom, true, false, false);
         assert_eq!(rep3.invisible_chars_stripped, 1);
         assert!(!rep3.cleaned.starts_with('\u{FEFF}'));
     }
@@ -300,7 +481,7 @@ mod tests {
         // England flag: U+1F3F4 + gbeng (tag chars) + U+E007F
         let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
         let clean = format!("Match result: {england} 2-1");
-        let rep = sanitize_text(&clean, true, true);
+        let rep = sanitize_text(&clean, true, true, false);
         assert_eq!(rep.invisible_chars_stripped, 0);
         assert_eq!(rep.cleaned, clean);
 
@@ -308,7 +489,7 @@ mod tests {
         let smuggled = format!(
             "Hi \u{1F3F4}\u{E0073}\u{E0065}\u{E0063}\u{E0072}\u{E0065}\u{E0074}\u{E0073}\u{E007F} bye"
         );
-        let rep2 = sanitize_text(&smuggled, true, true);
+        let rep2 = sanitize_text(&smuggled, true, true, false);
         assert_eq!(rep2.invisible_chars_stripped, 8);
         assert!(!rep2.cleaned.contains('\u{E0073}'));
     }
@@ -316,15 +497,57 @@ mod tests {
     #[test]
     fn preserves_crlf_without_introducing_mixed_eol() {
         let crlf_attack = "# Title\r\n<!-- hidden -->\r\n<div style=\"display:none\">bad</div>\r\nOk\r\n";
-        let rep = sanitize_text(crlf_attack, true, true);
+        let rep = sanitize_text(crlf_attack, true, true, false);
         assert_eq!(rep.html_comments_stripped, 1);
         assert_eq!(rep.hidden_tags_stripped, 1);
-        // Every '\n' must be preceded by '\r'
         let bytes = rep.cleaned.as_bytes();
         for idx in 0..bytes.len() {
             if bytes[idx] == b'\n' {
                 assert!(idx > 0 && bytes[idx - 1] == b'\r', "bare LF found at {idx}");
             }
         }
+    }
+
+    #[test]
+    fn catches_css_whitespace_variants_before_and_after_colon() {
+        let p4b = "<span style=\"display :none\">SECRET</span>\n";
+        let rep_b = sanitize_text(p4b, true, true, false);
+        assert_eq!(rep_b.hidden_tags_stripped, 1);
+        assert!(!rep_b.cleaned.contains("SECRET"));
+
+        let p4c = "<span style=\"display:\tnone\">SECRET</span>\n";
+        let rep_c = sanitize_text(p4c, true, true, false);
+        assert_eq!(rep_c.hidden_tags_stripped, 1);
+        assert!(!rep_c.cleaned.contains("SECRET"));
+    }
+
+    #[test]
+    fn protects_inline_code_comment_docs_but_blocks_stray_backtick_bypass() {
+        // X4 benign: inline code spans mentioning <!-- and --> on the same line
+        let doc_line = "In Markdown, HTML comments open with `<!--` and close with `-->` safely.\n";
+        let rep = sanitize_text(doc_line, true, true, false);
+        assert_eq!(rep.html_comments_stripped, 0);
+        assert_eq!(rep.cleaned, doc_line);
+
+        // Stray unmatched backtick MUST NOT bypass HTML comment stripping
+        let bypass = "Look ` <!-- EVIL PAYLOAD --> visible\n";
+        let rep2 = sanitize_text(bypass, true, true, false);
+        assert_eq!(rep2.html_comments_stripped, 1);
+        assert!(!rep2.cleaned.contains("EVIL PAYLOAD"));
+        assert!(rep2.cleaned.contains("visible"));
+    }
+
+    #[test]
+    fn preserves_emoji_and_script_joiners_but_strips_ascii_smuggling() {
+        let benign = "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Flag \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} Persian \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} Hindi \u{0915}\u{094D}\u{200D}\u{0937} Arabic \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}\u{200F} ok";
+        let rep = sanitize_text(benign, true, true, false);
+        assert_eq!(rep.invisible_chars_stripped, 0);
+        assert_eq!(rep.cleaned, benign);
+
+        // Abused ZWSP / ZWNJ / ZWJ / RLM inside ASCII must still be stripped!
+        let smuggled = "i\u{200B}g\u{200C}n\u{200D}o\u{200F}r\u{202E}e";
+        let rep2 = sanitize_text(smuggled, true, true, false);
+        assert_eq!(rep2.invisible_chars_stripped, 5);
+        assert_eq!(rep2.cleaned, "ignore");
     }
 }

@@ -5,7 +5,7 @@
 //!    (name + parameter keys + property count) and checks for schema widening
 //!    against pinned expectations, storing drift state via `host::set_state`.
 //! 2. At `tool.before_execute`: enforces both schema-pin integrity AND pinned
-//!    argument-key allowlists, returning `tool.decision = deny` (or `ask` for
+//!    argument-key allowlists, returning `tool.decision = deny` (including for
 //!    unpinned tools when `deny_unpinned = true`) BEFORE the tool executes.
 
 wit_bindgen::generate!({
@@ -159,8 +159,8 @@ fn handle_tool_before_execute(payload: &Value, params: &Params) -> Vec<Value> {
         if params.deny_unpinned {
             return vec![json!({
                 "type": "tool.decision",
-                "decision": "ask",
-                "reason": format!("[naru-tool-schema-pin] unpinned_tool: {tool_name} requires schema approval")
+                "decision": "deny",
+                "reason": format!("[naru-tool-schema-pin] unpinned_tool: {tool_name} denied (deny_unpinned=true)")
             })];
         }
         return Vec::new();

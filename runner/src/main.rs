@@ -435,15 +435,21 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
                     "tool_result": raw_input
                 }
             }),
-            "tool.before_execute" | "tool_before_execute" => json!({
-                "invocation_id": args.invocation_id,
-                "hook": "tool.before_execute",
-                "payload": {
-                    "point": "tool.before_execute",
-                    "tool_name": args.tool_name.as_deref().unwrap_or("read_file"),
-                    "tool_input": raw_input.trim()
-                }
-            }),
+            "tool.before_execute" | "tool_before_execute" => {
+                let trimmed = raw_input.trim();
+                let _: Value = serde_json::from_str(trimmed).context(
+                    "--hook tool.before_execute expects valid JSON tool arguments on stdin",
+                )?;
+                json!({
+                    "invocation_id": args.invocation_id,
+                    "hook": "tool.before_execute",
+                    "payload": {
+                        "point": "tool.before_execute",
+                        "tool_name": args.tool_name.as_deref().unwrap_or("read_file"),
+                        "tool_input": trimmed
+                    }
+                })
+            }
             "model.before_call" | "model_before_call" => {
                 let tools: Value = serde_json::from_str(raw_input)
                     .context("--hook model.before_call expects a JSON array of tools on stdin")?;
@@ -1068,5 +1074,48 @@ mod tests {
         let uri_out = rep_uri.rewritten_text.expect("uri rewritten");
         assert!(uri_out.contains("Link: [REDACTED_PATH]"));
         assert!(!uri_out.contains("file:///C:"));
+    }
+
+    #[test]
+    fn test_v022_planted_case_hardening_css_inline_code_scripts_and_r1_t9() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // P4b & P4c: CSS whitespace before colon & tab after colon
+        for payload in [
+            "<span style=\"display :none\">SECRET</span>\n",
+            "<span style=\"display:\tnone\">SECRET</span>\n",
+        ] {
+            let rep = run_pipeline(&ipi_args, payload).expect("css ws ok");
+            assert_eq!(rep.decision, "rewrite");
+            assert!(!rep.rewritten_text.unwrap().contains("SECRET"));
+        }
+
+        // X4: inline code documenting <!-- and --> must preserve visible text (0 FP)
+        let x4 = "HTML comments open with `<!--` and close with `-->` in markdown.\n";
+        let rep_x4 = run_pipeline(&ipi_args, x4).expect("x4 ok");
+        assert_eq!(rep_x4.decision, "allow");
+        assert!(rep_x4.rewritten_text.is_none());
+
+        // B2b / B3a / B3b / B10: legitimate emoji ZWJ & Persian/Hindi/Arabic scripts -> allow (0 FP)
+        let intl = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{0915}\u{094D}\u{200D}\u{0937} \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}\u{200F}\n";
+        let rep_intl = run_pipeline(&ipi_args, intl).expect("intl ok");
+        assert_eq!(rep_intl.decision, "allow");
+
+        // R1: malformed JSON on --hook tool.before_execute fails closed with runner error
+        let pin_args = base_args(vec![pin_manifest()], "tool.before_execute");
+        let r1_err = run_pipeline(&pin_args, "not json {").unwrap_err();
+        assert!(r1_err.to_string().contains("valid JSON"));
+
+        // T9: deny_unpinned=true returns deny (not ask) for unpinned tool
+        let overlay = std::env::temp_dir().join(format!("pin-t9-{}.json", std::process::id()));
+        std::fs::write(&overlay, r#"{"deny_unpinned":true}"#).expect("write overlay");
+        let mut t9_args = base_args(vec![pin_manifest()], "tool.before_execute");
+        t9_args.tool_name = Some("list_dir".to_owned());
+        t9_args
+            .params_overrides
+            .insert("@naru/tool-schema-pin".to_owned(), overlay.clone());
+        let rep_t9 = run_pipeline(&t9_args, r#"{"command":"ls"}"#).expect("t9 ok");
+        let _ = std::fs::remove_file(&overlay);
+        assert_eq!(rep_t9.decision, "deny");
     }
 }

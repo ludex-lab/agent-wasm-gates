@@ -1,5 +1,5 @@
 name = "@naru/tool-schema-pin"
-version = "0.1.0"
+version = "0.2.2"
 description = "Blocks tool calls whose schema drifted or whose arguments widen beyond pinned keys ('The Name Is Not the Tool', arXiv:2612.25397)."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
