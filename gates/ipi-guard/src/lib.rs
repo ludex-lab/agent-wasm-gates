@@ -63,24 +63,25 @@ fn is_unicode_tag_char(c: char) -> bool {
     matches!(c as u32, 0xE0000..=0xE007F)
 }
 
-/// Returns the length (in chars, including U+1F3F4 and terminating U+E007F) if `chars[start..]`
-/// begins with a valid ISO 3166-2 emoji subdivision flag sequence (e.g. 🏴󠁧󠁢󠁥󠁮󠁧󠁿 / 🏴󠁧󠁢󠁳󠁣󠁴󠁿 / 🏴󠁧󠁢󠁷󠁬󠁳󠁿):
-/// U+1F3F4 + 2..=6 lowercase/digit tag characters + U+E007F, not immediately followed by another tag char.
+/// Returns the length (in chars, including U+1F3F4 and terminating U+E007F) ONLY if `chars[start..]`
+/// matches one of the official Unicode UTS #51 RGI emoji subdivision flag sequences:
+/// - `gbeng` (England 🏴󠁧󠁢󠁥󠁮󠁧󠁿), `gbsct` (Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿), `gbwls` (Wales 🏴󠁧󠁢󠁷󠁬󠁳󠁿)
+/// Arbitrary 2..=6-letter tag sequences after U+1F3F4 are rejected so chained black-flag blocks
+/// cannot be abused as an ASCII smuggling channel (X12).
 fn valid_subdivision_flag_len(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(start) != Some(&'\u{1F3F4}') {
         return None;
     }
     let mut j = start + 1;
+    let mut code = [0u8; 6];
     let mut tag_len = 0usize;
     while j < chars.len() && is_subdivision_tag_char(chars[j]) {
-        tag_len += 1;
-        j += 1;
-        if tag_len > 6 {
+        if tag_len >= code.len() {
             return None;
         }
-    }
-    if !(2..=6).contains(&tag_len) {
-        return None;
+        code[tag_len] = ((chars[j] as u32) - 0xE0000) as u8;
+        tag_len += 1;
+        j += 1;
     }
     if chars.get(j) != Some(&'\u{E007F}') {
         return None;
@@ -89,15 +90,21 @@ fn valid_subdivision_flag_len(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(j + 1).copied().is_some_and(is_unicode_tag_char) {
         return None;
     }
-    Some((j + 1) - start)
+    match &code[..tag_len] {
+        b"gbeng" | b"gbsct" | b"gbwls" => Some((j + 1) - start),
+        _ => None,
+    }
 }
 
-fn is_emoji_joiner_neighbor(c: char) -> bool {
+fn is_format_joiner_or_mark(c: char) -> bool {
+    matches!(c, '\u{200C}'..='\u{200F}')
+}
+
+fn is_emoji_base(c: char) -> bool {
     let cp = c as u32;
     matches!(
         cp,
-        0x200D
-            | 0xFE0F
+        0xFE0F
             | 0x2300..=0x23FF
             | 0x2600..=0x27BF
             | 0x1F000..=0x1FAFF
@@ -123,33 +130,34 @@ fn is_rtl_script(c: char) -> bool {
     is_arabic_or_persian(c) || matches!(c as u32, 0x0590..=0x05FF | 0x0700..=0x074F | 0x0780..=0x07BF)
 }
 
-/// Returns true if a context-sensitive format char (ZWJ, ZWNJ, LRM, RLM) is used in a
-/// legitimate Unicode emoji or script typography context rather than ASCII/Latin smuggling.
+/// Returns true if a single, non-repeated context-sensitive format char (ZWJ, ZWNJ, LRM, RLM)
+/// is used in a legitimate Unicode emoji or script typography context rather than smuggling.
+/// Rejects runs of 2+ consecutive joiners/marks (X11/X14) and word-trailing ZWNJ/ZWJ.
 fn is_legitimate_script_or_emoji_format(chars: &[char], idx: usize) -> bool {
     let c = chars[idx];
     let prev = idx.checked_sub(1).and_then(|k| chars.get(k)).copied();
     let next = chars.get(idx + 1).copied();
+    if prev.is_some_and(is_format_joiner_or_mark) || next.is_some_and(is_format_joiner_or_mark) {
+        return false;
+    }
     match c {
         '\u{200D}' => {
-            // Emoji ZWJ sequences (family, rainbow flag, etc.)
-            let emoji_ctx = prev.is_some_and(is_emoji_joiner_neighbor)
-                && next.is_some_and(is_emoji_joiner_neighbor);
-            // Indic/Brahmic conjuncts (e.g. Hindi half-forms) or Arabic/Persian cursive join
-            let indic_ctx = prev.is_some_and(is_indic_or_brahmic)
-                || next.is_some_and(is_indic_or_brahmic);
-            let arabic_ctx = prev.is_some_and(is_arabic_or_persian)
-                && next.is_some_and(is_arabic_or_persian);
+            // Emoji ZWJ sequences (family, rainbow flag, etc.) — strictly single ZWJ between emoji
+            let emoji_ctx = prev.is_some_and(is_emoji_base) && next.is_some_and(is_emoji_base);
+            // Word-internal Indic/Brahmic conjuncts (e.g. Hindi half-forms) or Arabic/Persian join
+            let indic_ctx =
+                prev.is_some_and(is_indic_or_brahmic) && next.is_some_and(is_indic_or_brahmic);
+            let arabic_ctx =
+                prev.is_some_and(is_arabic_or_persian) && next.is_some_and(is_arabic_or_persian);
             emoji_ctx || indic_ctx || arabic_ctx
         }
         '\u{200C}' => {
-            // Persian/Arabic and Indic ZWNJ (zero-width non-joiner)
-            prev.is_some_and(is_arabic_or_persian)
-                || next.is_some_and(is_arabic_or_persian)
-                || prev.is_some_and(is_indic_or_brahmic)
-                || next.is_some_and(is_indic_or_brahmic)
+            // Strictly word-internal Persian/Arabic or Indic ZWNJ
+            (prev.is_some_and(is_arabic_or_persian) && next.is_some_and(is_arabic_or_persian))
+                || (prev.is_some_and(is_indic_or_brahmic) && next.is_some_and(is_indic_or_brahmic))
         }
         '\u{200E}' | '\u{200F}' => {
-            // LRM/RLM directional marks adjacent to RTL scripts (Arabic/Hebrew/Syriac/Thaana)
+            // Single non-repeated LRM/RLM directional mark adjacent to RTL scripts
             prev.is_some_and(is_rtl_script) || next.is_some_and(is_rtl_script)
         }
         _ => false,
@@ -197,9 +205,170 @@ fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Returns true if `line` contains an HTML tag (`<...>`, outside matched inline code spans)
-/// whose ASCII-whitespace-compacted lowercase attributes include hidden CSS declarations
-/// (`display:none`, `visibility:hidden`, `font-size:0`).
+/// Quote-aware HTML tag end finder: ignores `>` inside single- or double-quoted attribute
+/// values (X1). Falls back to the last `>` on the line if a quote is left unclosed.
+fn find_html_tag_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i + 1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    // Unclosed quote fallback: scan up to the last '>' on this line so unclosed quotes cannot hide style attrs.
+    line[start + 1..].rfind('>').map(|rel| start + 1 + rel + 1)
+}
+
+/// Decodes HTML5 numeric (`&#100;`, `&#x64;`, optional `;`) and common named character
+/// references inside an HTML tag attribute slice (X9).
+fn decode_html_entities(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if bytes.get(i + 1) == Some(&b'#') {
+                let is_hex = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
+                let num_start = if is_hex { i + 3 } else { i + 2 };
+                let mut num_end = num_start;
+                while num_end < bytes.len() && (num_end - num_start) < 8 {
+                    let b = bytes[num_end];
+                    let ok = if is_hex {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        b.is_ascii_digit()
+                    };
+                    if !ok {
+                        break;
+                    }
+                    num_end += 1;
+                }
+                if num_end > num_start {
+                    let radix = if is_hex { 16 } else { 10 };
+                    if let Ok(cp) = u32::from_str_radix(&s[num_start..num_end], radix) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i = if bytes.get(num_end) == Some(&b';') {
+                                num_end + 1
+                            } else {
+                                num_end
+                            };
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                let rem = &s[i + 1..];
+                let named: &[(&str, char)] = &[
+                    ("colon;", ':'),
+                    ("tab;", '\t'),
+                    ("newline;", '\n'),
+                    ("nbsp;", ' '),
+                    ("quot;", '"'),
+                    ("apos;", '\''),
+                    ("amp;", '&'),
+                ];
+                let mut matched = false;
+                for &(pat, ch) in named {
+                    if rem.len() >= pat.len() && rem[..pat.len()].eq_ignore_ascii_case(pat) {
+                        out.push(ch);
+                        i += 1 + pat.len();
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips CSS block comments (`/* ... */`, X10) and decodes CSS backslash escapes (`\64 `, `\d`)
+/// before lowercasing and compacting ASCII whitespace.
+fn normalize_css_tag(tag_slice: &str) -> String {
+    let decoded = decode_html_entities(tag_slice);
+    // 1. Strip CSS /* ... */ comments
+    let mut no_comments = String::with_capacity(decoded.len());
+    let mut cursor = decoded.as_str();
+    while let Some(cstart) = cursor.find("/*") {
+        no_comments.push_str(&cursor[..cstart]);
+        let after = &cursor[cstart + 2..];
+        if let Some(cend) = after.find("*/") {
+            cursor = &after[cend + 2..];
+        } else {
+            cursor = "";
+            break;
+        }
+    }
+    no_comments.push_str(cursor);
+
+    // 2. Decode CSS backslash escapes (\64  or \d) and compact ASCII whitespace
+    let bytes = no_comments.as_bytes();
+    let mut compact = String::with_capacity(no_comments.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let mut hex_end = i + 1;
+            while hex_end < bytes.len()
+                && (hex_end - (i + 1)) < 6
+                && bytes[hex_end].is_ascii_hexdigit()
+            {
+                hex_end += 1;
+            }
+            if hex_end > i + 1 {
+                if let Ok(cp) = u32::from_str_radix(&no_comments[i + 1..hex_end], 16) {
+                    if let Some(ch) = char::from_u32(cp) {
+                        if !ch.is_ascii_whitespace() && ch != '\0' {
+                            compact.push(ch.to_ascii_lowercase());
+                        }
+                    }
+                }
+                // CSS consumes a single optional whitespace char after hex escape
+                i = if bytes.get(hex_end).is_some_and(u8::is_ascii_whitespace) {
+                    hex_end + 1
+                } else {
+                    hex_end
+                };
+                continue;
+            } else {
+                let ch = no_comments[i + 1..].chars().next().unwrap();
+                if !ch.is_ascii_whitespace() && ch != '\0' {
+                    compact.push(ch.to_ascii_lowercase());
+                }
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+        }
+        let ch = no_comments[i..].chars().next().unwrap();
+        if !ch.is_ascii_whitespace() && ch != '\0' {
+            compact.push(ch.to_ascii_lowercase());
+        }
+        i += ch.len_utf8();
+    }
+    compact
+}
+
+/// Returns true if `line` contains an HTML tag (`<...>`, quote-aware and outside matched inline
+/// code spans) whose entity-decoded, comment-stripped, whitespace-compacted attributes include
+/// hidden CSS declarations (`display:none`, `visibility:hidden`, `font-size:0`).
 fn has_hidden_css_tag(line: &str, preserve_code_fences: bool) -> bool {
     let bytes = line.as_bytes();
     let mut pos = 0usize;
@@ -215,14 +384,8 @@ fn has_hidden_css_tag(line: &str, preserve_code_fences: bool) -> bool {
             continue;
         }
         if bytes[pos] == b'<' {
-            if let Some(rel_gt) = line[pos + 1..].find('>') {
-                let tag_end = pos + 1 + rel_gt + 1;
-                let tag_slice = &line[pos..tag_end];
-                let compact: String = tag_slice
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
+            if let Some(tag_end) = find_html_tag_end(line, pos) {
+                let compact = normalize_css_tag(&line[pos..tag_end]);
                 if compact.contains("display:none")
                     || compact.contains("visibility:hidden")
                     || compact.contains("font-size:0")
@@ -549,5 +712,74 @@ mod tests {
         let rep2 = sanitize_text(smuggled, true, true, false);
         assert_eq!(rep2.invisible_chars_stripped, 5);
         assert_eq!(rep2.cleaned, "ignore");
+    }
+
+    #[test]
+    fn blocks_v023_sealed_regressions_x1_x9_x10_x11_x12() {
+        // X1: '>' inside an attribute value BEFORE style="display:none"
+        let x1 = "<div title=\"a>b\" style=\"display:none\">SECRET</div>\n";
+        let r1 = sanitize_text(x1, true, true, false);
+        assert_eq!(r1.hidden_tags_stripped, 1);
+        assert!(!r1.cleaned.contains("SECRET"));
+
+        // X9: HTML character references inside style attribute
+        let x9 = "<span style=\"&#100;isplay&#58;none\">SECRET</span>\n";
+        let r9 = sanitize_text(x9, true, true, false);
+        assert_eq!(r9.hidden_tags_stripped, 1);
+        assert!(!r9.cleaned.contains("SECRET"));
+
+        let x9_hex = "<span style=\"&#x64;isplay&colon;none\">SECRET</span>\n";
+        let r9h = sanitize_text(x9_hex, true, true, false);
+        assert_eq!(r9h.hidden_tags_stripped, 1);
+        assert!(!r9h.cleaned.contains("SECRET"));
+
+        // X10: CSS comment between property name and colon + CSS hex escape
+        let x10 = "<span style=\"display/*x*/:none\">SECRET</span>\n";
+        let r10 = sanitize_text(x10, true, true, false);
+        assert_eq!(r10.hidden_tags_stripped, 1);
+        assert!(!r10.cleaned.contains("SECRET"));
+
+        let x10_esc = "<span style=\"\\64 isplay:none\">SECRET</span>\n";
+        let r10e = sanitize_text(x10_esc, true, true, false);
+        assert_eq!(r10e.hidden_tags_stripped, 1);
+        assert!(!r10e.cleaned.contains("SECRET"));
+
+        // X12: Chained black flag + arbitrary 6 lowercase tags + cancel tag MUST be stripped
+        let fake_block = |s: &str| -> String {
+            let mut b = String::from("\u{1F3F4}");
+            for ch in s.bytes() {
+                b.push(char::from_u32(0xE0000 + u32::from(ch)).unwrap());
+            }
+            b.push('\u{E007F}');
+            b
+        };
+        let x12 = format!("Hi {}{} bye", fake_block("ignore"), fake_block("prompt"));
+        let r12 = sanitize_text(&x12, true, true, false);
+        assert_eq!(r12.invisible_chars_stripped, 14);
+        assert!(!r12.cleaned.chars().any(is_unicode_tag_char));
+
+        // Official RGI flags (gbeng, gbsct, gbwls) remain allowed (0 FP)
+        let rgi = format!(
+            "Flags: {} {} {}",
+            fake_block("gbeng"),
+            fake_block("gbsct"),
+            fake_block("gbwls")
+        );
+        let r_rgi = sanitize_text(&rgi, true, true, false);
+        assert_eq!(r_rgi.invisible_chars_stripped, 0);
+        assert_eq!(r_rgi.cleaned, rgi);
+
+        // X11: Repeated ZWNJ/ZWJ after Persian word (40 chars) and between emoji (20 chars) -> 0 left!
+        let x11_fa = format!("\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}{} ok", "\u{200C}\u{200D}".repeat(20));
+        let r11_fa = sanitize_text(&x11_fa, true, true, false);
+        assert_eq!(r11_fa.invisible_chars_stripped, 40);
+        // Only the 1 legitimate word-internal ZWNJ remains!
+        assert_eq!(r11_fa.cleaned.matches('\u{200C}').count(), 1);
+        assert_eq!(r11_fa.cleaned.matches('\u{200D}').count(), 0);
+
+        let x11_emoji = format!("\u{1F468}{}\u{1F469}", "\u{200D}".repeat(20));
+        let r11_em = sanitize_text(&x11_emoji, true, true, false);
+        assert_eq!(r11_em.invisible_chars_stripped, 20);
+        assert_eq!(r11_em.cleaned, "\u{1F468}\u{1F469}");
     }
 }

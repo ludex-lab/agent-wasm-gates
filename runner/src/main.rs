@@ -1118,4 +1118,40 @@ mod tests {
         let _ = std::fs::remove_file(&overlay);
         assert_eq!(rep_t9.decision, "deny");
     }
+
+    #[test]
+    fn test_v023_sealed_audit_hardening_x1_x9_x10_x11_x12() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X1, X9, X10: quoted '>' before style, HTML entity refs, CSS comment in style
+        for attack in [
+            "<div title=\"a>b\" style=\"display:none\">SECRET</div>\n",
+            "<span style=\"&#100;isplay&#58;none\">SECRET</span>\n",
+            "<span style=\"display/*x*/:none\">SECRET</span>\n",
+        ] {
+            let rep = run_pipeline(&ipi_args, attack).expect("css evade ok");
+            assert_eq!(rep.decision, "rewrite");
+            assert!(!rep.rewritten_text.unwrap().contains("SECRET"));
+        }
+
+        // X12: arbitrary 6-letter black-flag tag smuggling stripped completely
+        let mut fake = String::from("Hi \u{1F3F4}");
+        for b in b"secret" {
+            fake.push(char::from_u32(0xE0000 + u32::from(*b)).unwrap());
+        }
+        fake.push('\u{E007F}');
+        let rep_x12 = run_pipeline(&ipi_args, &fake).expect("x12 ok");
+        assert_eq!(rep_x12.decision, "rewrite");
+        assert!(!rep_x12
+            .rewritten_text
+            .unwrap()
+            .chars()
+            .any(|c| (0xE0000..=0xE007F).contains(&(c as u32))));
+
+        // X11: repeated ZWJ run between emoji stripped completely
+        let x11 = format!("\u{1F468}{}\u{1F469}\n", "\u{200D}".repeat(20));
+        let rep_x11 = run_pipeline(&ipi_args, &x11).expect("x11 ok");
+        assert_eq!(rep_x11.decision, "rewrite");
+        assert!(!rep_x11.rewritten_text.unwrap().contains('\u{200D}'));
+    }
 }
