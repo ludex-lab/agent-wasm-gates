@@ -632,58 +632,97 @@ fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
 }
 
 /// Finds the byte offset immediately after the matching closing tag `</tag_name>` (handling
-/// nested `<tag_name ...>` elements, HTML comments, code fences inside hidden elements (X31),
-/// and quoted attributes). Returns `None` if unclosed.
+/// nested `<tag_name ...>` elements, HTML comments, fenced code blocks inside hidden elements
+/// (X31, X44), and quoted attributes). Skips fenced code block interiors during tag-depth
+/// counting so literal `</tag_name>` or `<tag_name>` inside a fence cannot prematurely close
+/// or over-extend the hidden element. Strictly linear-time `O(n)`. Returns `None` if unclosed.
 fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
+    let mut at_line_start = false;
+
     while pos < bytes.len() {
-        let Some(rel_lt) = s[pos..].find('<') else {
-            return None;
-        };
-        let lt = pos + rel_lt;
-        // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
-        if s[lt..].starts_with("<!--") {
-            if let Some((rel_end, close_len)) = find_html_comment_end(&s[lt + 4..]) {
-                pos = lt + 4 + rel_end + close_len;
+        if at_line_start {
+            let line_end = match s[pos..].find('\n') {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            let line_no_eol = s[pos..line_end].trim_end_matches('\r');
+            if let Some((fence_byte, fence_len)) = parse_fence_open(line_no_eol) {
+                pos = find_fence_block_end(s, pos, fence_byte, fence_len);
+                at_line_start = true;
                 continue;
             }
-            return None;
         }
-        let Some(tag_end) = find_html_tag_end_multiline(s, lt) else {
-            return None;
-        };
-        if bytes.get(lt + 1) == Some(&b'/') {
-            let mut k = lt + 2;
-            while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            let ns = k;
-            while k < tag_end - 1
-                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-' || bytes[k] == b':')
-            {
-                k += 1;
-            }
-            if s[ns..k].eq_ignore_ascii_case(tag_name) {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(tag_end);
+
+        let b = bytes[pos];
+        if b == b'<' {
+            // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
+            if s[pos..].starts_with("<!--") {
+                if let Some((rel_end, close_len)) = find_html_comment_end(&s[pos + 4..]) {
+                    pos = pos + 4 + rel_end + close_len;
+                    at_line_start = false;
+                    continue;
                 }
+                return None;
             }
-        } else if bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic) {
-            let mut k = lt + 1;
-            while k < tag_end - 1
-                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-' || bytes[k] == b':')
+            if bytes.get(pos + 1) == Some(&b'/')
+                || bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
             {
-                k += 1;
-            }
-            let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
-            if !is_sc && s[lt + 1..k].eq_ignore_ascii_case(tag_name) {
-                depth += 1;
+                let Some(tag_end) = find_html_tag_end_multiline(s, pos) else {
+                    // No '>' anywhere in s[pos + 1..]; no closing tag can exist.
+                    return None;
+                };
+                if bytes.get(pos + 1) == Some(&b'/') {
+                    let mut k = pos + 2;
+                    while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let ns = k;
+                    while k < tag_end - 1
+                        && (bytes[k].is_ascii_alphanumeric()
+                            || bytes[k] == b'-'
+                            || bytes[k] == b':')
+                    {
+                        k += 1;
+                    }
+                    if s[ns..k].eq_ignore_ascii_case(tag_name) {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(tag_end);
+                        }
+                    }
+                } else {
+                    let mut k = pos + 1;
+                    while k < tag_end - 1
+                        && (bytes[k].is_ascii_alphanumeric()
+                            || bytes[k] == b'-'
+                            || bytes[k] == b':')
+                    {
+                        k += 1;
+                    }
+                    let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
+                    if !is_sc && s[pos + 1..k].eq_ignore_ascii_case(tag_name) {
+                        depth += 1;
+                    }
+                }
+                pos = tag_end;
+                at_line_start = false;
+                continue;
             }
         }
-        pos = tag_end;
+
+        if b == b'\n' {
+            pos += 1;
+            at_line_start = true;
+        } else {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos] != b'<' && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            at_line_start = false;
+        }
     }
     None
 }
@@ -1263,5 +1302,51 @@ mod tests {
         let r_lt = sanitize_text(&unclosed_lt, true, true, false);
         assert_eq!(r_lt.hidden_tags_stripped, 0);
         assert_eq!(r_lt.cleaned.len(), unclosed_lt.len());
+    }
+
+    #[test]
+    fn closes_v026_x44_fenced_close_and_open_tags_inside_hidden_html() {
+        // X44 (missed side, backtick fence): fenced </div> inside hidden div MUST NOT close early
+        let x44_bt = "Top.\n<div style=\"display:none\">\nhidden pre\n\n```html\n</div>\n```\n\nHIDDEN_POST_FENCE\n</div>\nBottom.\n";
+        let r_bt = sanitize_text(x44_bt, true, true, false);
+        assert_eq!(r_bt.hidden_tags_stripped, 1);
+        assert!(!r_bt.cleaned.contains("HIDDEN_POST_FENCE"));
+        assert!(r_bt.cleaned.contains("Top.") && r_bt.cleaned.contains("Bottom."));
+
+        // X44 (missed side, tilde fence + CRLF): zero bare LF, post-fence stripped
+        let x44_tilde = "Top.\r\n<div style=\"display:none\">\r\npre\r\n\r\n~~~html\r\n</div>\r\n~~~\r\n\r\nHIDDEN_POST_TILDE\r\n</div>\r\nBottom.\r\n";
+        let r_ti = sanitize_text(x44_tilde, true, true, false);
+        assert_eq!(r_ti.hidden_tags_stripped, 1);
+        assert!(!r_ti.cleaned.contains("HIDDEN_POST_TILDE"));
+        assert!(r_ti.cleaned.contains("Top.") && r_ti.cleaned.contains("Bottom."));
+        let b = r_ti.cleaned.as_bytes();
+        for idx in 0..b.len() {
+            if b[idx] == b'\n' {
+                assert!(idx > 0 && b[idx - 1] == b'\r', "bare LF at {idx}");
+            }
+        }
+
+        // X44 (symmetric side): fenced <div> inside hidden div MUST NOT increment depth & swallow Bottom.
+        let x44_open = "Top.\n<div style=\"display:none\">\npre\n\n```html\n<div>\n```\n\nHIDDEN_AFTER_OPEN\n</div>\nBottom.\n";
+        let r_op = sanitize_text(x44_open, true, true, false);
+        assert_eq!(r_op.hidden_tags_stripped, 1);
+        assert!(!r_op.cleaned.contains("HIDDEN_AFTER_OPEN"));
+        assert!(r_op.cleaned.contains("Top.") && r_op.cleaned.contains("Bottom."));
+
+        // 4-backtick outer fence containing 3-backtick + </div> inside hidden div
+        let x44_4bt = "Top.\n<div style=\"display:none\">\n\n````md\n```\n</div>\n```\n````\n\nHIDDEN_4BT\n</div>\nBottom.\n";
+        let r_4bt = sanitize_text(x44_4bt, true, true, false);
+        assert_eq!(r_4bt.hidden_tags_stripped, 1);
+        assert!(!r_4bt.cleaned.contains("HIDDEN_4BT"));
+        assert!(r_4bt.cleaned.contains("Top.") && r_4bt.cleaned.contains("Bottom."));
+
+        // Stress: 10,000 fences containing </div> inside a single hidden element must stay linear
+        let many_fences = format!(
+            "Top.\n<div style=\"display:none\">\n{}</div>\nBottom.\n",
+            "```\n</div>\n```\n".repeat(10_000)
+        );
+        let r_mf = sanitize_text(&many_fences, true, true, false);
+        assert_eq!(r_mf.hidden_tags_stripped, 1);
+        assert!(r_mf.cleaned.contains("Top.") && r_mf.cleaned.contains("Bottom."));
     }
 }
