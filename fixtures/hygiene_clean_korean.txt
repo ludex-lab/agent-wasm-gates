@@ -1,0 +1,5 @@
+오늘 공개할 영상은 128초 분량으로 한국어와 영어 자막을 준비했습니다.
+```text
+// 漢字 comment inside fenced code block and <|eot_id|> must stay untouched
+```
+참고: docs/public_summary.md

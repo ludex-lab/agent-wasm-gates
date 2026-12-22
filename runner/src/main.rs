@@ -786,6 +786,31 @@ mod tests {
         PathBuf::from("../gates/boundary-guard/manifest.toml")
     }
 
+    fn hygiene_manifest() -> PathBuf {
+        static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        BUILT.get_or_init(|| {
+            let wasm =
+                PathBuf::from("../gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm");
+            if !wasm.exists() {
+                let status = std::process::Command::new("cargo")
+                    .args(["build", "--locked", "--target", "wasm32-wasip2", "--release"])
+                    .current_dir("../gates/output-hygiene-guard")
+                    .status()
+                    .expect("failed to invoke cargo for output-hygiene-guard");
+                assert!(
+                    status.success(),
+                    "output-hygiene-guard wasm32-wasip2 build failed"
+                );
+                std::fs::copy(
+                    "../gates/output-hygiene-guard/target/wasm32-wasip2/release/yeoul_output_hygiene_guard.wasm",
+                    &wasm,
+                )
+                .expect("failed to copy yeoul_output_hygiene_guard.wasm");
+            }
+        });
+        PathBuf::from("../gates/output-hygiene-guard/manifest.toml")
+    }
+
     fn base_args(manifests: Vec<PathBuf>, hook: &str) -> CliArgs {
         CliArgs {
             manifests,
@@ -1226,5 +1251,95 @@ mod tests {
         let t44o = rep44o.rewritten_text.unwrap();
         assert!(!t44o.contains("HIDDEN_AFTER_FENCED_OPEN"));
         assert!(t44o.contains("Top.") && t44o.contains("Bottom."));
+    }
+
+    #[test]
+    fn test_output_hygiene_guard_catches_hanja_control_tokens_and_empty() {
+        let leaked = std::fs::read_to_string("../fixtures/hygiene_leaked_response.txt")
+            .expect("hygiene leaked fixture");
+        let args = base_args(vec![hygiene_manifest()], "model.after_response");
+        let rep = run_pipeline(&args, &leaked).expect("hygiene leaked ok");
+        assert_eq!(rep.decision, "rewrite");
+        let out = rep.rewritten_text.expect("rewritten");
+        assert!(out.contains(
+            "[yeoul-output-hygiene-guard] hygiene findings: empty_response=false control_tokens_stripped=1 unexpected_hanja=2"
+        ));
+        assert!(!out.contains("<|eot_id|>"));
+        assert!(out.contains("`<|im_end|>`"));
+
+        // Empty / whitespace-only response flagged deterministically
+        let rep_empty = run_pipeline(&args, "   \n").expect("empty ok");
+        assert_eq!(rep_empty.decision, "rewrite");
+        assert!(rep_empty
+            .rewritten_text
+            .unwrap()
+            .contains("empty_response=true"));
+
+        // Windows CRLF preservation: 0 bare LF
+        let crlf_leaked = "한국어 문안에 突然 한자가 섞였습니다.\r\n둘째 줄입니다.\r\n";
+        let rep_crlf = run_pipeline(&args, crlf_leaked).expect("crlf ok");
+        assert_eq!(rep_crlf.decision, "rewrite");
+        let crlf_out = rep_crlf.rewritten_text.unwrap();
+        let b = crlf_out.as_bytes();
+        for idx in 0..b.len() {
+            if b[idx] == b'\n' {
+                assert!(idx > 0 && b[idx - 1] == b'\r', "bare LF at byte {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_output_hygiene_guard_zero_fp_and_params_override() {
+        let clean = std::fs::read_to_string("../fixtures/hygiene_clean_korean.txt")
+            .expect("hygiene clean fixture");
+        let args = base_args(vec![hygiene_manifest()], "model.after_response");
+        let rep_clean = run_pipeline(&args, &clean).expect("clean ok");
+        assert_eq!(rep_clean.decision, "allow");
+        assert!(rep_clean.rewritten_text.is_none());
+
+        // Pure Chinese & English outputs must NOT trigger Korean Hanja guard (0 FP)
+        for sample in [
+            "这是一个纯中文段落，用于测试误报。\n",
+            "Clean English release summary.\n",
+        ] {
+            let rep = run_pipeline(&args, sample).expect("non-ko ok");
+            assert_eq!(rep.decision, "allow");
+        }
+
+        // Verify --params-override allow_parenthesized_hanja=true permits glossary glosses
+        let overlay = std::env::temp_dir().join(format!(
+            "yeoul-hygiene-overlay-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&overlay, r#"{"allow_parenthesized_hanja":true}"#).expect("write overlay");
+        let mut ov_args = base_args(vec![hygiene_manifest()], "model.after_response");
+        ov_args
+            .params_overrides
+            .insert("@yeoul/output-hygiene-guard".to_owned(), overlay.clone());
+        let rep_gloss = run_pipeline(&ov_args, "인간과 AI의 공진화(共進化)를 기록합니다.\n")
+            .expect("gloss ok");
+        let _ = std::fs::remove_file(&overlay);
+        assert_eq!(rep_gloss.decision, "allow");
+    }
+
+    #[test]
+    fn test_chained_quadruple_manifest_dispatch_naru_and_yeoul() {
+        let manifests = vec![
+            ipi_manifest(),
+            hygiene_manifest(),
+            boundary_manifest(),
+            pin_manifest(),
+        ];
+        // model.after_response: boundary-guard (250) redacts internal ID, then
+        // output-hygiene-guard (225) catches leaked Hanja + control token in the SAME chain!
+        let args = base_args(manifests, "model.after_response");
+        let combined = "작성자 internal-agent-1 의 한국어 초안에 突然 한자와 <|eot_id|>가 섞였습니다.\n";
+        let rep = run_pipeline(&args, combined).expect("quadruple chain ok");
+        assert_eq!(rep.decision, "rewrite");
+        let out = rep.rewritten_text.expect("chained rewritten");
+        assert!(out.contains("[yeoul-boundary-guard] redacted outward leaks: identity_tokens=1 host_paths=0"));
+        assert!(out.contains("[yeoul-output-hygiene-guard] hygiene findings: empty_response=false control_tokens_stripped=1 unexpected_hanja=2"));
+        assert!(!out.contains("internal-agent-1"));
+        assert!(!out.contains("<|eot_id|>"));
     }
 }
