@@ -15,7 +15,7 @@ copy_clean_tree() {
   local dst="$1"
   cp -R "$ROOT/wit" "$ROOT/scripts" "$ROOT/fixtures" "$dst/"
   mkdir -p "$dst/gates"
-  for gate in ipi-guard tool-schema-pin boundary-guard; do
+  for gate in ipi-guard tool-schema-pin boundary-guard output-hygiene-guard; do
     mkdir -p "$dst/gates/$gate"
     cp "$ROOT/gates/$gate/Cargo.toml" "$ROOT/gates/$gate/Cargo.lock" "$ROOT/gates/$gate/manifest.toml" "$dst/gates/$gate/"
     cp -R "$ROOT/gates/$gate/src" "$dst/gates/$gate/"
@@ -42,7 +42,8 @@ FAIL=0
 for rel in \
   "gates/ipi-guard/naru_ipi_guard.wasm" \
   "gates/tool-schema-pin/naru_tool_schema_pin.wasm" \
-  "gates/boundary-guard/yeoul_boundary_guard.wasm"; do
+  "gates/boundary-guard/yeoul_boundary_guard.wasm" \
+  "gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm"; do
   HA="$(sha256_of "$DIR_A/$rel")"
   HB="$(sha256_of "$DIR_B/$rel")"
   if [ "$HA" = "$HB" ]; then

@@ -802,120 +802,29 @@ fn sanitize_text(
         i += 1;
     }
 
-    // Pass 2A: Spec-compliant CommonMark 0.31 fenced & inline code range extraction via
-    // `pulldown-cmark`, stripping multi-line hidden-CSS HTML elements (X18–X60) while skipping
-    // protected code ranges and HTML comments (which Pass 2B strips and counts cleanly).
-    let code_ranges_a = collect_commonmark_code_ranges(&pass1);
-    let mut pass2a = String::with_capacity(pass1.len());
-    {
-        let bytes = pass1.as_bytes();
-        let mut pos = 0usize;
-        let mut no_more_gt = false;
+    // Pass 2: Spec-compliant CommonMark 0.31 fenced & inline code range extraction via
+    // `pulldown-cmark` computed ONCE on the original `pass1` text (never re-parsed after
+    // stripping hidden HTML elements, preventing post-strip mutation-induced fences like X67).
+    let code_ranges = collect_commonmark_code_ranges(&pass1);
+    let bytes = pass1.as_bytes();
+    let mut out = String::with_capacity(pass1.len());
+    let mut pos = 0usize;
+    let mut no_more_gt = false;
 
-        while pos < bytes.len() {
-            if preserve_code_fences {
-                if let Some(code_end) = code_range_end_at(&code_ranges_a, pos) {
-                    pass2a.push_str(&pass1[pos..code_end]);
-                    pos = code_end;
-                    continue;
-                }
+    while pos < bytes.len() {
+        if preserve_code_fences {
+            if let Some(code_end) = code_range_end_at(&code_ranges, pos) {
+                out.push_str(&pass1[pos..code_end]);
+                pos = code_end;
+                continue;
             }
-
-            if bytes[pos] == b'<' {
-                // Skip HTML comments intact during Pass 2A so `<div style="display:none">`
-                // inside `<!-- ... -->` never opens a hidden element; Pass 2B strips them.
-                if pass1[pos..].starts_with("<!--") {
-                    if let Some(comment_end) =
-                        find_html_comment_end_skipping_code(&pass1, pos + 4, &code_ranges_a)
-                    {
-                        pass2a.push_str(&pass1[pos..comment_end]);
-                        pos = comment_end;
-                    } else {
-                        pass2a.push_str(&pass1[pos..]);
-                        pos = bytes.len();
-                    }
-                    continue;
-                }
-                if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
-                    if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
-                        if let Some((tag_name, is_sc, has_hidden_style)) =
-                            parse_open_tag_hidden_style(&pass1[pos..tag_end])
-                        {
-                            if has_hidden_style {
-                                rep.hidden_tags_stripped += 1;
-                                if is_sc {
-                                    pos = tag_end;
-                                } else if let Some(close_end) = find_matching_close_tag_end(
-                                    &pass1,
-                                    tag_end,
-                                    tag_name,
-                                    &code_ranges_a,
-                                ) {
-                                    pos = close_end;
-                                } else {
-                                    // Unclosed hidden element: fail closed to EOF
-                                    pos = bytes.len();
-                                }
-                                continue;
-                            }
-                            pass2a.push_str(&pass1[pos..tag_end]);
-                            pos = tag_end;
-                            continue;
-                        }
-                    } else {
-                        // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
-                        no_more_gt = true;
-                    }
-                }
-            }
-
-            let step = pass1[pos..].chars().next().unwrap().len_utf8();
-            let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
-            let next_code = if preserve_code_fences {
-                let idx = code_ranges_a.partition_point(|r| r.end <= pos);
-                code_ranges_a.get(idx).map(|r| r.start)
-            } else {
-                None
-            };
-            let next_stop = match (next_lt, next_code) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => bytes.len(),
-            };
-            let end = next_stop.max(pos + step);
-            pass2a.push_str(&pass1[pos..end]);
-            pos = end;
         }
-    }
 
-    // Pass 2B: Strip HTML comments (`<!-- ... -->` / `--!>`) respecting CommonMark code ranges.
-    // If Pass 2A removed a hidden HTML element, recompute CommonMark code ranges on `pass2a` so
-    // a subsequent fenced code block no longer falls inside the removed HTML block's tail
-    // (preserving `fixtures/attack.md` and CRLF fence fixtures without a blank line after `</div>`).
-    let code_ranges_b = if rep.hidden_tags_stripped > 0 {
-        collect_commonmark_code_ranges(&pass2a)
-    } else {
-        code_ranges_a
-    };
-    let mut out = String::with_capacity(pass2a.len());
-    {
-        let bytes = pass2a.as_bytes();
-        let mut pos = 0usize;
-
-        while pos < bytes.len() {
-            if preserve_code_fences {
-                if let Some(code_end) = code_range_end_at(&code_ranges_b, pos) {
-                    out.push_str(&pass2a[pos..code_end]);
-                    pos = code_end;
-                    continue;
-                }
-            }
-
-            if bytes[pos] == b'<' && pass2a[pos..].starts_with("<!--") {
+        if bytes[pos] == b'<' {
+            if pass1[pos..].starts_with("<!--") {
                 rep.html_comments_stripped += 1;
                 if let Some(comment_end) =
-                    find_html_comment_end_skipping_code(&pass2a, pos + 4, &code_ranges_b)
+                    find_html_comment_end_skipping_code(&pass1, pos + 4, &code_ranges)
                 {
                     pos = comment_end;
                 } else {
@@ -924,25 +833,56 @@ fn sanitize_text(
                 }
                 continue;
             }
-
-            let step = pass2a[pos..].chars().next().unwrap().len_utf8();
-            let next_lt = pass2a[pos + step..].find('<').map(|rel| pos + step + rel);
-            let next_code = if preserve_code_fences {
-                let idx = code_ranges_b.partition_point(|r| r.end <= pos);
-                code_ranges_b.get(idx).map(|r| r.start)
-            } else {
-                None
-            };
-            let next_stop = match (next_lt, next_code) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => bytes.len(),
-            };
-            let end = next_stop.max(pos + step);
-            out.push_str(&pass2a[pos..end]);
-            pos = end;
+            if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+                if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
+                    if let Some((tag_name, is_sc, has_hidden_style)) =
+                        parse_open_tag_hidden_style(&pass1[pos..tag_end])
+                    {
+                        if has_hidden_style {
+                            rep.hidden_tags_stripped += 1;
+                            if is_sc {
+                                pos = tag_end;
+                            } else if let Some(close_end) = find_matching_close_tag_end(
+                                &pass1,
+                                tag_end,
+                                tag_name,
+                                &code_ranges,
+                            ) {
+                                pos = close_end;
+                            } else {
+                                // Unclosed hidden element: fail closed to EOF
+                                pos = bytes.len();
+                            }
+                            continue;
+                        }
+                        out.push_str(&pass1[pos..tag_end]);
+                        pos = tag_end;
+                        continue;
+                    }
+                } else {
+                    // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
+                    no_more_gt = true;
+                }
+            }
         }
+
+        let step = pass1[pos..].chars().next().unwrap().len_utf8();
+        let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
+        let next_code = if preserve_code_fences {
+            let idx = code_ranges.partition_point(|r| r.end <= pos);
+            code_ranges.get(idx).map(|r| r.start)
+        } else {
+            None
+        };
+        let next_stop = match (next_lt, next_code) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => bytes.len(),
+        };
+        let end = next_stop.max(pos + step);
+        out.push_str(&pass1[pos..end]);
+        pos = end;
     }
 
     rep.cleaned = out;
@@ -1487,5 +1427,38 @@ mod tests {
         assert_eq!(r_hic.hidden_tags_stripped, 0);
         assert_eq!(r_hic.html_comments_stripped, 1);
         assert!(r_hic.cleaned.contains("Visible must survive."));
+    }
+
+    #[test]
+    fn closes_v030_x67_no_post_strip_mutation_fence() {
+        // X67a: same-line backtick fence right after </div> -> HTML block in original CommonMark -> comment MUST be stripped!
+        let x67a = "<div style=\"display:none\">x</div>```\n<!-- SECRET_X67A -->\n```\nVisible.\n";
+        let ra = sanitize_text(x67a, true, true, false);
+        assert_eq!(ra.hidden_tags_stripped, 1);
+        assert_eq!(ra.html_comments_stripped, 1);
+        assert!(!ra.cleaned.contains("SECRET_X67A"));
+        assert!(ra.cleaned.contains("Visible."));
+
+        // X67b: same-line tilde fence right after </div> -> MUST strip comment
+        let x67b = "<div style=\"display:none\">x</div>~~~\n<!-- SECRET_X67B -->\n~~~\nVisible.\n";
+        let rb = sanitize_text(x67b, true, true, false);
+        assert_eq!(rb.hidden_tags_stripped, 1);
+        assert_eq!(rb.html_comments_stripped, 1);
+        assert!(!rb.cleaned.contains("SECRET_X67B"));
+
+        // X67c: hidden div on previous line with NO blank line before ``` -> HTML block in CommonMark -> MUST strip comment!
+        let x67c = "<div style=\"display:none\">x</div>\n```html\n<!-- SECRET_X67C -->\n```\nVisible.\n";
+        let rc = sanitize_text(x67c, true, true, false);
+        assert_eq!(rc.hidden_tags_stripped, 1);
+        assert_eq!(rc.html_comments_stripped, 1);
+        assert!(!rc.cleaned.contains("SECRET_X67C"));
+
+        // X67 control: blank line between </div> and ```html -> genuine CommonMark code fence -> MUST preserve comment!
+        let ctrl = "<div style=\"display:none\">x</div>\n\n```html\n<!-- KEEP_GENUINE_FENCE -->\n```\nVisible.\n";
+        let rctrl = sanitize_text(ctrl, true, true, false);
+        assert_eq!(rctrl.hidden_tags_stripped, 1);
+        assert_eq!(rctrl.html_comments_stripped, 0);
+        assert!(rctrl.cleaned.contains("<!-- KEEP_GENUINE_FENCE -->"));
+        assert!(rctrl.cleaned.contains("Visible."));
     }
 }

@@ -18,7 +18,8 @@ agent-wasm-gates/
 ├── gates/
 │   ├── ipi-guard/                # @naru/ipi-guard (tool.after_execute — hidden text IPI sanitizer)
 │   ├── tool-schema-pin/          # @naru/tool-schema-pin (model.before_call + tool.before_execute)
-│   └── boundary-guard/           # @yeoul/boundary-guard (tool.before_execute + model.after_response privacy & leak guard)
+│   ├── boundary-guard/           # @yeoul/boundary-guard (tool.before_execute + model.after_response privacy & leak guard)
+│   └── output-hygiene-guard/     # @yeoul/output-hygiene-guard (model.after_response — empty/control-token/Korean Hanja hygiene)
 ├── runner/                       # agent-wasm-gate: air-gapped stdin/stdout wasmtime CLI runner
 ├── fixtures/                     # Deterministic cross-OS verification fixtures
 ├── ledger/                       # Cross-village / cross-OS bit-identical verification ledger
@@ -34,7 +35,8 @@ agent-wasm-gates/
 ## Known Limitations (`@naru/ipi-guard`)
 
 - **Unclosed hidden opening tags fail closed to EOF:** If a document contains an unclosed hidden HTML opening tag (e.g., `<div style="display:none">` with no matching `</div>`), stripping continues to the end of the document (matching browser rendering). When promoting from shadow to enforcing mode, host runners should log the retained-length ratio in receipts so accidental whole-document stripping is visible.
-- **4-space indented code blocks:** `preserve_code_fences = true` protects CommonMark fenced code blocks (```` ``` ```` / `~~~`) and matched single-line inline code spans; 4-space indented code blocks are intentionally outside the manifest preservation contract.
+- **4-space indented code blocks:** `preserve_code_fences = true` protects CommonMark fenced code blocks (```` ``` ```` / `~~~`) and inline code spans (`pulldown-cmark`); 4-space/tab indented code blocks are intentionally outside the manifest preservation contract (so indented ```` ``` ```` cannot spoof an unclosed fence).
+- **Backslash-escaped HTML tags & cross-paragraph prose comments:** Visible prose containing backslash-escaped HTML tags (e.g., `\<div style="display:none">...`) or unquoted literal `<!--` and `-->` markers split across separate paragraphs outside code spans may be stripped as HTML; wrap literal HTML examples in inline code or fenced code blocks.
 
 ## License
 

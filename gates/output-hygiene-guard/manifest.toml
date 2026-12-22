@@ -1,0 +1,45 @@
+name = "@yeoul/output-hygiene-guard"
+version = "0.1.0"
+description = "Deterministic model output hygiene guard: flags empty non-tool responses, strips leaked internal control/thinking tokens outside code blocks, and detects unexpected CJK Hanja leakage in Korean prose."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./yeoul_output_hygiene_guard.wasm"
+trust = "sandboxed-runtime"
+
+# Priority 225: runs after @yeoul/boundary-guard (250) and before @naru/ipi-guard (200).
+priority = 225
+
+[links]
+wasi = true
+
+[contributes]
+hooks = ["model.after_response"]
+
+[permissions]
+middleware_actions = ["model.response.rewrite"]
+
+[parameters]
+flag_empty_response = true
+strip_control_tokens = true
+block_hanja_in_hangul = true
+strip_unexpected_hanja = false
+allow_parenthesized_hanja = false
+min_hangul_chars_for_hanja_guard = 3
+emit_notice_banner = true
+control_token_patterns = [
+  "<|im_start|>",
+  "<|im_end|>",
+  "<|eot_id|>",
+  "<|start_header_id|>",
+  "<|end_header_id|>",
+  "<|endoftext|>",
+  "<|thought|>",
+  "<|/thought|>",
+  "<|channel|>",
+  "<|message|>"
+]
+
+[limits]
+timeout_ms = 2000
+memory_mb = 64
+max_output_bytes = 8388608
