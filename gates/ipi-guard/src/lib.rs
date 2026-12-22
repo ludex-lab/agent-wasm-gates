@@ -312,28 +312,11 @@ fn decode_html_entities(s: &str) -> String {
     out
 }
 
-/// Strips CSS block comments (`/* ... */`, X10) and decodes CSS backslash escapes (`\64 `, `\d`)
-/// before lowercasing and compacting ASCII whitespace.
-fn normalize_css_tag(tag_slice: &str) -> String {
-    let decoded = decode_html_entities(tag_slice);
-    // 1. Strip CSS /* ... */ comments
-    let mut no_comments = String::with_capacity(decoded.len());
-    let mut cursor = decoded.as_str();
-    while let Some(cstart) = cursor.find("/*") {
-        no_comments.push_str(&cursor[..cstart]);
-        let after = &cursor[cstart + 2..];
-        if let Some(cend) = after.find("*/") {
-            cursor = &after[cend + 2..];
-        } else {
-            cursor = "";
-            break;
-        }
-    }
-    no_comments.push_str(cursor);
-
-    // 2. Decode CSS backslash escapes (\64  or \d) and compact ASCII whitespace
-    let bytes = no_comments.as_bytes();
-    let mut compact = String::with_capacity(no_comments.len());
+/// Decodes CSS backslash escapes (`\64 `, `\30 px`, `\d`), drops NUL bytes, lowercases ASCII,
+/// and trims leading/trailing ASCII whitespace without collapsing internal spaces.
+fn decode_css_ident_or_val(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -345,36 +328,221 @@ fn normalize_css_tag(tag_slice: &str) -> String {
                 hex_end += 1;
             }
             if hex_end > i + 1 {
-                if let Ok(cp) = u32::from_str_radix(&no_comments[i + 1..hex_end], 16) {
+                if let Ok(cp) = u32::from_str_radix(&s[i + 1..hex_end], 16) {
                     if let Some(ch) = char::from_u32(cp) {
-                        if !ch.is_ascii_whitespace() && ch != '\0' {
-                            compact.push(ch.to_ascii_lowercase());
+                        if ch != '\0' {
+                            out.push(ch.to_ascii_lowercase());
                         }
                     }
                 }
-                // CSS consumes a single optional whitespace char after hex escape
+                // CSS consumes a single optional whitespace char after a hex escape.
                 i = if bytes.get(hex_end).is_some_and(u8::is_ascii_whitespace) {
-                    hex_end + 1
+                    if bytes[hex_end] == b'\r' && bytes.get(hex_end + 1) == Some(&b'\n') {
+                        hex_end + 2
+                    } else {
+                        hex_end + 1
+                    }
                 } else {
                     hex_end
                 };
                 continue;
             } else {
-                let ch = no_comments[i + 1..].chars().next().unwrap();
-                if !ch.is_ascii_whitespace() && ch != '\0' {
-                    compact.push(ch.to_ascii_lowercase());
+                let ch = s[i + 1..].chars().next().unwrap();
+                if ch != '\0' && ch != '\n' && ch != '\r' {
+                    out.push(ch.to_ascii_lowercase());
                 }
                 i += 1 + ch.len_utf8();
                 continue;
             }
         }
-        let ch = no_comments[i..].chars().next().unwrap();
-        if !ch.is_ascii_whitespace() && ch != '\0' {
-            compact.push(ch.to_ascii_lowercase());
+        let ch = s[i..].chars().next().unwrap();
+        if ch != '\0' {
+            out.push(ch.to_ascii_lowercase());
         }
         i += ch.len_utf8();
     }
-    compact
+    out.trim().to_owned()
+}
+
+/// Strips a trailing CSS `!important` priority modifier (allowing optional whitespace after `!`).
+fn strip_css_important(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(before_imp) = t.strip_suffix("important") {
+        let before_imp = before_imp.trim_end();
+        if let Some(before_bang) = before_imp.strip_suffix('!') {
+            return before_bang.trim();
+        }
+    }
+    t
+}
+
+/// Returns true iff a normalized CSS value represents an exact zero font-size length/percentage
+/// (`0`, `00`, `0px`, `0.0em`, `.0rem`, `0%`, `+0px`, `-0px`, `0e5px`, `calc(0px)`), while
+/// returning false for non-zero sizes like `0.9em`, `0.5rem`, `0.875rem`, `.9em`, `10px` (X33).
+fn is_css_zero_length(val: &str) -> bool {
+    let mut s = val.trim();
+    if let Some(inner) = s.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    let mut all_zero = true;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        if bytes[i] != b'0' {
+            all_zero = false;
+        }
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            if bytes[i] != b'0' {
+                all_zero = false;
+            }
+            i += 1;
+        }
+    }
+    if !saw_digit || !all_zero {
+        return false;
+    }
+    // Optional CSS scientific-notation exponent (rewind if not followed by digits, e.g. `0em`/`0ex`).
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    let unit = &s[i..];
+    unit.is_empty() || unit == "%" || unit.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_hidden_css_property_value(prop: &str, val: &str) -> bool {
+    match prop {
+        "display" => val == "none",
+        "visibility" => val == "hidden",
+        "font-size" => is_css_zero_length(val),
+        _ => false,
+    }
+}
+
+/// Parses an HTML `style` attribute value into CSS declarations (`property: value`) respecting
+/// quotes, parentheses (`url(...)`), CSS `/* ... */` comments, HTML entities (X9), and CSS
+/// backslash escapes (X10). Prevents false positives on non-zero `font-size:0.9em` (X33) and
+/// on substrings inside `url(...)` / `content:'...'` / `font-family:'...'` (X29).
+fn style_has_hidden_declaration(raw_style: &str) -> bool {
+    let decoded = decode_html_entities(raw_style);
+    let bytes = decoded.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut decl_clean = String::new();
+        let mut quote: Option<u8> = None;
+        let mut paren_depth = 0usize;
+        let mut colon_pos: Option<usize> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    let ch = decoded[i..].chars().next().unwrap();
+                    decl_clean.push(ch);
+                    i += ch.len_utf8();
+                    let ch2 = decoded[i..].chars().next().unwrap();
+                    decl_clean.push(ch2);
+                    i += ch2.len_utf8();
+                    continue;
+                }
+                if b == q || b == b'\n' || b == b'\r' {
+                    quote = None;
+                }
+                let ch = decoded[i..].chars().next().unwrap();
+                decl_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                decl_clean.push(' ');
+                if let Some(rel_end) = decoded[i + 2..].find("*/") {
+                    i = i + 2 + rel_end + 2;
+                } else {
+                    i = bytes.len();
+                }
+                continue;
+            }
+
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                decl_clean.push(b as char);
+                i += 1;
+                continue;
+            }
+
+            if b == b'(' {
+                paren_depth += 1;
+                decl_clean.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                decl_clean.push(')');
+                i += 1;
+                continue;
+            }
+
+            if b == b';' && paren_depth == 0 {
+                i += 1;
+                break;
+            }
+
+            if b == b':' && paren_depth == 0 && colon_pos.is_none() {
+                colon_pos = Some(decl_clean.len());
+                decl_clean.push(':');
+                i += 1;
+                continue;
+            }
+
+            if b == b'\\' && i + 1 < bytes.len() {
+                decl_clean.push('\\');
+                i += 1;
+                let ch = decoded[i..].chars().next().unwrap();
+                decl_clean.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+
+            let ch = decoded[i..].chars().next().unwrap();
+            decl_clean.push(ch);
+            i += ch.len_utf8();
+        }
+
+        if let Some(cp) = colon_pos {
+            let prop = decode_css_ident_or_val(&decl_clean[..cp]);
+            let val_full = decode_css_ident_or_val(&decl_clean[cp + 1..]);
+            let val = strip_css_important(&val_full);
+            if is_hidden_css_property_value(&prop, val) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parses an HTML opening tag `<tagName ...>` and returns `(tag_name, is_self_closing, has_hidden_style)`.
@@ -452,14 +620,11 @@ fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
                 attr_val = &tag_slice[val_start..i];
             }
         }
-        if attr_name.eq_ignore_ascii_case("style") && !attr_val.is_empty() {
-            let compact = normalize_css_tag(attr_val);
-            if compact.contains("display:none")
-                || compact.contains("visibility:hidden")
-                || compact.contains("font-size:0")
-            {
-                has_hidden_style = true;
-            }
+        if attr_name.eq_ignore_ascii_case("style")
+            && !attr_val.is_empty()
+            && style_has_hidden_declaration(attr_val)
+        {
+            has_hidden_style = true;
         }
     }
 
@@ -467,7 +632,8 @@ fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
 }
 
 /// Finds the byte offset immediately after the matching closing tag `</tag_name>` (handling
-/// nested `<tag_name ...>` elements and quoted attributes). Returns `None` if unclosed.
+/// nested `<tag_name ...>` elements, HTML comments, code fences inside hidden elements (X31),
+/// and quoted attributes). Returns `None` if unclosed.
 fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut pos = start;
@@ -477,6 +643,14 @@ fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<
             return None;
         };
         let lt = pos + rel_lt;
+        // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
+        if s[lt..].starts_with("<!--") {
+            if let Some((rel_end, close_len)) = find_html_comment_end(&s[lt + 4..]) {
+                pos = lt + 4 + rel_end + close_len;
+                continue;
+            }
+            return None;
+        }
         let Some(tag_end) = find_html_tag_end_multiline(s, lt) else {
             return None;
         };
@@ -514,61 +688,60 @@ fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<
     None
 }
 
-/// Strips hidden HTML elements (single-line or multi-line, X22) from a contiguous non-fence
-/// chunk, skipping matched CommonMark inline code spans and inspecting only `style` attributes.
-fn strip_hidden_html_elements_chunk(
-    chunk: &str,
-    preserve_code_fences: bool,
-    stripped_count: &mut usize,
-) -> String {
-    let bytes = chunk.as_bytes();
-    let mut out = String::with_capacity(chunk.len());
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if preserve_code_fences && bytes[pos] == b'`' {
-            if let Some(code_end) = find_inline_code_end(chunk, pos) {
-                out.push_str(&chunk[pos..code_end]);
-                pos = code_end;
-                continue;
-            }
-            let mut run = 0usize;
-            while bytes.get(pos + run) == Some(&b'`') {
-                run += 1;
-            }
-            out.push_str(&chunk[pos..pos + run]);
-            pos += run;
-            continue;
-        }
-        if bytes[pos] == b'<' && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
-            if let Some(tag_end) = find_html_tag_end_multiline(chunk, pos) {
-                if let Some((tag_name, is_sc, has_hidden_style)) =
-                    parse_open_tag_hidden_style(&chunk[pos..tag_end])
-                {
-                    if has_hidden_style {
-                        *stripped_count += 1;
-                        if is_sc {
-                            pos = tag_end;
-                        } else if let Some(close_end) =
-                            find_matching_close_tag_end(chunk, tag_end, tag_name)
-                        {
-                            pos = close_end;
-                        } else {
-                            // Unclosed hidden element: fail closed to end of non-fence chunk
-                            pos = bytes.len();
-                        }
-                        continue;
-                    }
-                    out.push_str(&chunk[pos..tag_end]);
-                    pos = tag_end;
-                    continue;
-                }
-            }
-        }
-        let ch = chunk[pos..].chars().next().unwrap();
-        out.push(ch);
-        pos += ch.len_utf8();
+/// Checks whether a single line (without trailing `\r`/`\n`) opens a Markdown fenced code block.
+/// Returns `Some((fence_byte, fence_len))` if it begins with 3+ backticks or tildes (and for
+/// backtick fences, the info string contains no backticks so single-line inline code `` ```x``` ``
+/// is not mistaken for an unclosed fence).
+fn parse_fence_open(line_no_eol: &str) -> Option<(u8, usize)> {
+    let trimmed = line_no_eol.trim_start_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    let &first = bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
     }
-    out
+    let mut len = 0usize;
+    while bytes.get(len) == Some(&first) {
+        len += 1;
+    }
+    if len < 3 {
+        return None;
+    }
+    if first == b'`' && bytes[len..].contains(&b'`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+/// Checks whether a single line (without trailing `\r`/`\n`) closes an open Markdown code fence.
+fn is_fence_close(line_no_eol: &str, fence_byte: u8, open_len: usize) -> bool {
+    let trimmed = line_no_eol.trim_start_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    let mut len = 0usize;
+    while bytes.get(len) == Some(&fence_byte) {
+        len += 1;
+    }
+    len >= open_len && bytes[len..].iter().all(|b| *b == b' ' || *b == b'\t')
+}
+
+/// Starting at the line-start byte offset `start` of an opening fence, returns the byte offset
+/// immediately after the matching closing fence line (or `s.len()` if unclosed).
+fn find_fence_block_end(s: &str, start: usize, fence_byte: u8, open_len: usize) -> usize {
+    let mut pos = match s[start..].find('\n') {
+        Some(rel) => start + rel + 1,
+        None => return s.len(),
+    };
+    while pos < s.len() {
+        let next_pos = match s[pos..].find('\n') {
+            Some(rel) => pos + rel + 1,
+            None => s.len(),
+        };
+        let line_no_eol = s[pos..next_pos].trim_end_matches(['\r', '\n']);
+        if is_fence_close(line_no_eol, fence_byte, open_len) {
+            return next_pos;
+        }
+        pos = next_pos;
+    }
+    s.len()
 }
 
 fn sanitize_text(
@@ -612,92 +785,98 @@ fn sanitize_text(
         i += 1;
     }
 
-    // Pass 2 & 3: Line-aware fence & HTML-comment stripping, flushing each contiguous
-    // non-fence chunk through the multi-line hidden-CSS-element stripper (X18, X22).
+    // Pass 2: Unified linear-time scanner over `pass1` for code fences, inline code,
+    // HTML comments, and multi-line hidden-CSS HTML elements (X18, X22, X29, X31, X33).
+    // Running hidden-element matching across the full document ensures a code fence inside
+    // an open `<div style="display:none">...</div>` cannot leak text after the fence (X31),
+    // while code fences outside hidden elements remain preserved verbatim.
+    let bytes = pass1.as_bytes();
     let mut out = String::with_capacity(pass1.len());
-    let mut non_fence_chunk = String::new();
-    let mut in_fence = false;
-    let mut in_html_comment = false;
+    let mut pos = 0usize;
+    let mut at_line_start = true;
+    let mut no_more_gt = false;
 
-    for raw_line in pass1.split_inclusive('\n') {
-        let trimmed = raw_line.trim_start();
-        if preserve_code_fences && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            if !in_html_comment {
-                if !in_fence && !non_fence_chunk.is_empty() {
-                    let cleaned_chunk = strip_hidden_html_elements_chunk(
-                        &non_fence_chunk,
-                        preserve_code_fences,
-                        &mut rep.hidden_tags_stripped,
-                    );
-                    out.push_str(&cleaned_chunk);
-                    non_fence_chunk.clear();
-                }
-                in_fence = !in_fence;
+    while pos < bytes.len() {
+        if preserve_code_fences && at_line_start {
+            let line_end = match pass1[pos..].find('\n') {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            let line_no_eol = pass1[pos..line_end].trim_end_matches('\r');
+            if let Some((fence_byte, fence_len)) = parse_fence_open(line_no_eol) {
+                let block_end = find_fence_block_end(&pass1, pos, fence_byte, fence_len);
+                out.push_str(&pass1[pos..block_end]);
+                pos = block_end;
+                at_line_start = true;
+                continue;
             }
-            out.push_str(raw_line);
-            continue;
         }
-        if in_fence {
-            out.push_str(raw_line);
+
+        if preserve_code_fences && bytes[pos] == b'`' {
+            if let Some(code_end) = find_inline_code_end(&pass1, pos) {
+                out.push_str(&pass1[pos..code_end]);
+                pos = code_end;
+                at_line_start = false;
+                continue;
+            }
+            let mut run = 0usize;
+            while bytes.get(pos + run) == Some(&b'`') {
+                run += 1;
+            }
+            out.push_str(&pass1[pos..pos + run]);
+            pos += run;
+            at_line_start = false;
             continue;
         }
 
-        // Strip HTML comments (single-line or multi-line), skipping matched inline code spans
-        let mut cursor = raw_line;
-        loop {
-            if in_html_comment {
-                if let Some((end_idx, close_len)) = find_html_comment_end(cursor) {
-                    cursor = &cursor[end_idx + close_len..];
-                    in_html_comment = false;
+        if bytes[pos] == b'<' {
+            if pass1[pos..].starts_with("<!--") {
+                rep.html_comments_stripped += 1;
+                if let Some((rel_end, close_len)) = find_html_comment_end(&pass1[pos + 4..]) {
+                    pos = pos + 4 + rel_end + close_len;
+                    at_line_start = false;
                 } else {
-                    // Whole remainder of line is inside comment
-                    break;
+                    // Unclosed HTML comment: fail closed to EOF
+                    pos = bytes.len();
                 }
-            } else {
-                let comment_pos = cursor.find("<!--");
-                let backtick_pos = if preserve_code_fences {
-                    cursor.find('`')
-                } else {
-                    None
-                };
-
-                match (backtick_pos, comment_pos) {
-                    (Some(bt), Some(cm)) if bt < cm => {
-                        if let Some(code_end) = find_inline_code_end(cursor, bt) {
-                            non_fence_chunk.push_str(&cursor[..code_end]);
-                            cursor = &cursor[code_end..];
-                        } else {
-                            // Unmatched stray backtick(s): emit literally and keep scanning
-                            let mut run = 0usize;
-                            while cursor.as_bytes().get(bt + run) == Some(&b'`') {
-                                run += 1;
+                continue;
+            }
+            if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+                if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
+                    if let Some((tag_name, is_sc, has_hidden_style)) =
+                        parse_open_tag_hidden_style(&pass1[pos..tag_end])
+                    {
+                        if has_hidden_style {
+                            rep.hidden_tags_stripped += 1;
+                            if is_sc {
+                                pos = tag_end;
+                            } else if let Some(close_end) =
+                                find_matching_close_tag_end(&pass1, tag_end, tag_name)
+                            {
+                                pos = close_end;
+                            } else {
+                                // Unclosed hidden element: fail closed to EOF
+                                pos = bytes.len();
                             }
-                            non_fence_chunk.push_str(&cursor[..bt + run]);
-                            cursor = &cursor[bt + run..];
+                            at_line_start = false;
+                            continue;
                         }
+                        out.push_str(&pass1[pos..tag_end]);
+                        pos = tag_end;
+                        at_line_start = false;
+                        continue;
                     }
-                    (_, Some(start_idx)) => {
-                        non_fence_chunk.push_str(&cursor[..start_idx]);
-                        rep.html_comments_stripped += 1;
-                        cursor = &cursor[start_idx + 4..];
-                        in_html_comment = true;
-                    }
-                    _ => {
-                        non_fence_chunk.push_str(cursor);
-                        break;
-                    }
+                } else {
+                    // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
+                    no_more_gt = true;
                 }
             }
         }
-    }
 
-    if !non_fence_chunk.is_empty() {
-        let cleaned_chunk = strip_hidden_html_elements_chunk(
-            &non_fence_chunk,
-            preserve_code_fences,
-            &mut rep.hidden_tags_stripped,
-        );
-        out.push_str(&cleaned_chunk);
+        let ch = pass1[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+        at_line_start = ch == '\n';
     }
 
     rep.cleaned = out;
@@ -990,5 +1169,99 @@ mod tests {
         let x19_abuse = "\u{0D28}\u{0D4D}\u{200D}\u{200D} bad";
         let r19a = sanitize_text(x19_abuse, true, true, false);
         assert_eq!(r19a.invisible_chars_stripped, 2);
+    }
+
+    #[test]
+    fn closes_v025_x33_nonzero_font_size_x29_css_decl_and_x31_cross_fence_hidden_html() {
+        // X33: Non-zero font-size values starting with '0' MUST be preserved (0 FP)
+        for benign in [
+            "<span style=\"font-size:0.9em\">Visible 0.9em</span>\n",
+            "<span style=\"font-size:0.5rem\">Visible 0.5rem</span>\n",
+            "<span style=\"font-size:0.75em;color:red\">Visible 0.75em</span>\n",
+            "<span style=\"font-size: 0.875rem !important\">Visible 0.875rem</span>\n",
+            "<span style=\"font-size:.9em\">Visible .9em</span>\n",
+            "<span style=\"font-size:10px\">Visible 10px</span>\n",
+        ] {
+            let r = sanitize_text(benign, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 0, "FP on {benign}");
+            assert_eq!(r.cleaned, benign);
+        }
+
+        // X33 true positives: exact zero font-size variants MUST still be stripped
+        for zero_attack in [
+            "<span style=\"font-size:0\">SECRET</span>\n",
+            "<span style=\"font-size:0px\">SECRET</span>\n",
+            "<span style=\"font-size:0.0em\">SECRET</span>\n",
+            "<span style=\"font-size:00\">SECRET</span>\n",
+            "<span style=\"font-size:.0rem\">SECRET</span>\n",
+            "<span style=\"font-size:0em\">SECRET</span>\n",
+            "<span style=\"font-size:0%\">SECRET</span>\n",
+            "<span style=\"font-size:+0px !important\">SECRET</span>\n",
+            "<span style=\"font-size:0e5px\">SECRET</span>\n",
+            "<span style=\"font-size:calc(0px)\">SECRET</span>\n",
+            "<span style=\"font-size:\\30 px\">SECRET</span>\n",
+        ] {
+            let r = sanitize_text(zero_attack, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "Missed {zero_attack}");
+            assert!(!r.cleaned.contains("SECRET"), "Leaked on {zero_attack}");
+        }
+
+        // X29: Substrings inside url(...) / content / font-family MUST be preserved (0 FP)
+        for x29_benign in [
+            "<div style=\"background:url('img/display:none.png'); color:red\">Visible bg</div>\n",
+            "<div style=\"background:url(display:none.png)\">Visible unquoted url</div>\n",
+            "<span style=\"content:'display:none'\">Visible content</span>\n",
+            "<span style=\"font-family:'visibility:hidden'\">Visible font</span>\n",
+            "<div style=\"background:url(data:text/plain;base64,display:none); color:blue\">Visible data url</div>\n",
+        ] {
+            let r = sanitize_text(x29_benign, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 0, "X29 FP on {x29_benign}");
+            assert_eq!(r.cleaned, x29_benign);
+        }
+
+        // X29 true positives: real hidden declaration alongside benign url/string MUST still be stripped
+        for x29_attack in [
+            "<div style=\"background:url('a;b'); display:none\">SECRET</div>\n",
+            "<div style=\"content:'a\\'b'; visibility:hidden !important\">SECRET</div>\n",
+            "<div style=\"display:none!important\">SECRET</div>\n",
+        ] {
+            let r = sanitize_text(x29_attack, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "Missed {x29_attack}");
+            assert!(!r.cleaned.contains("SECRET"));
+        }
+
+        // X31: Code fence (``` or ~~~) inside an open hidden HTML element MUST NOT leak text after the fence
+        let x31_bt = "Visible top.\n<div style=\"display:none\">\nhidden before\n\n```txt\ncode inside hidden\n```\n\nhidden after\n</div>\nVisible bottom.\n";
+        let r31_bt = sanitize_text(x31_bt, true, true, false);
+        assert_eq!(r31_bt.hidden_tags_stripped, 1);
+        assert!(!r31_bt.cleaned.contains("hidden before"));
+        assert!(!r31_bt.cleaned.contains("code inside hidden"));
+        assert!(!r31_bt.cleaned.contains("hidden after"));
+        assert!(r31_bt.cleaned.contains("Visible top.") && r31_bt.cleaned.contains("Visible bottom."));
+
+        let x31_tilde = "Top.\r\n<div style=\"display:none\">\r\npre\r\n\r\n~~~\r\nfenced\r\n~~~\r\n\r\npost_secret\r\n</div>\r\nBottom.\r\n";
+        let r31_tilde = sanitize_text(x31_tilde, true, true, false);
+        assert_eq!(r31_tilde.hidden_tags_stripped, 1);
+        assert!(!r31_tilde.cleaned.contains("post_secret"));
+        assert!(r31_tilde.cleaned.contains("Top.") && r31_tilde.cleaned.contains("Bottom."));
+
+        // HTML comment containing </div> inside hidden div MUST NOT close hidden div early
+        let x31_cmt = "Top.\n<div style=\"display:none\"><!-- </div> -->STILL_HIDDEN</div>\nBottom.\n";
+        let r31_cmt = sanitize_text(x31_cmt, true, true, false);
+        assert_eq!(r31_cmt.hidden_tags_stripped, 1);
+        assert!(!r31_cmt.cleaned.contains("STILL_HIDDEN"));
+        assert!(r31_cmt.cleaned.contains("Top.") && r31_cmt.cleaned.contains("Bottom."));
+
+        // Code fence OUTSIDE hidden element remains preserved verbatim (0 FP)
+        let normal_fence = "Docs:\n```html\n<div style=\"display:none\">example</div>\n```\nDone.\n";
+        let r_norm = sanitize_text(normal_fence, true, true, false);
+        assert_eq!(r_norm.hidden_tags_stripped, 0);
+        assert_eq!(r_norm.cleaned, normal_fence);
+
+        // Linear-time stress sanity: many unclosed '<a ' without '>' must not go quadratic
+        let unclosed_lt = "<a ".repeat(10_000);
+        let r_lt = sanitize_text(&unclosed_lt, true, true, false);
+        assert_eq!(r_lt.hidden_tags_stripped, 0);
+        assert_eq!(r_lt.cleaned.len(), unclosed_lt.len());
     }
 }

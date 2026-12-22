@@ -1177,4 +1177,33 @@ mod tests {
         let rep19 = run_pipeline(&ipi_args, x19).expect("x19 ok");
         assert_eq!(rep19.decision, "allow");
     }
+
+    #[test]
+    fn test_v025_css_declarations_and_cross_fence_hidden_html() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X33: non-zero font-size starting with '0' -> allow (0 FP)
+        let x33_benign = "<span style=\"font-size:0.9em\">Visible</span> <span style=\"font-size:0.5rem;color:red\">Also visible</span>\n";
+        let rep33b = run_pipeline(&ipi_args, x33_benign).expect("x33 benign ok");
+        assert_eq!(rep33b.decision, "allow");
+
+        // X33 true positive: exact zero font-size -> rewrite
+        let x33_attack = "<span style=\"font-size:0.0em\">SECRET</span>\n";
+        let rep33a = run_pipeline(&ipi_args, x33_attack).expect("x33 attack ok");
+        assert_eq!(rep33a.decision, "rewrite");
+        assert!(!rep33a.rewritten_text.unwrap().contains("SECRET"));
+
+        // X29: display:none / visibility:hidden inside CSS url(...) or string literal -> allow (0 FP)
+        let x29_benign = "<div style=\"background:url('img/display:none.png'); content:'visibility:hidden'\">Visible</div>\n";
+        let rep29 = run_pipeline(&ipi_args, x29_benign).expect("x29 ok");
+        assert_eq!(rep29.decision, "allow");
+
+        // X31: code fence inside an open hidden HTML element MUST NOT leak text after the fence
+        let x31 = "Top.\n<div style=\"display:none\">\npre\n\n```txt\ninside\n```\n\nHIDDEN_AFTER_FENCE\n</div>\nBottom.\n";
+        let rep31 = run_pipeline(&ipi_args, x31).expect("x31 ok");
+        assert_eq!(rep31.decision, "rewrite");
+        let t31 = rep31.rewritten_text.unwrap();
+        assert!(!t31.contains("HIDDEN_AFTER_FENCE"));
+        assert!(t31.contains("Top.") && t31.contains("Bottom."));
+    }
 }
