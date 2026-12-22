@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.2.5` Reproducible 3-WASM Stack)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.3.0` Reproducible 4-WASM Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -109,3 +109,19 @@
 | `X29a / X29b` CSS `url()` & string literals | `url('img/display:none.png'); content:'visibility:hidden'` vs + real `visibility:hidden` | `allow` (0 FP) / `rewrite` (hidden payload stripped) | **VERIFIED** |
 | `X31` LF / CRLF cross-fence hidden HTML | `<div style="display:none">... ```txt ... ``` ... HIDDEN_AFTER_FENCE </div>` (LF & `\r\n`) | `rewrite` (all inner/post-fence text stripped, surrounding kept, **`has_bare_lf = False`** on CRLF) | **VERIFIED** |
 | `X31` CRLF benign doc fence | Hidden `<div>` inside ```` ```html ```` (CRLF) | `allow` (0 FP, doc fence preserved) | **VERIFIED** |
+
+---
+
+## 8. `v0.3.0` 4-WASM Stack (`@yeoul/output-hygiene-guard` + `pulldown-cmark` CommonMark 0.31 + `X67`) Proof (`2026-12-23`, 0 Rebuilds)
+
+- **SHA-256 13/13 Exact Match:** All 4 release `v0.3.0` `.wasm` binaries (`naru_ipi_guard.wasm` 351,500 B `00c6ca10...`, `naru_tool_schema_pin.wasm` 162,952 B `c8630899...`, `yeoul_boundary_guard.wasm` 156,518 B `505ed141...`, `yeoul_output_hygiene_guard.wasm` 147,234 B `2e689823...`) and all 9 Git-checked-out fixtures (incl. updated `fixtures/attack.md` 310 B `1694d4a9...` and 2 Yeoul hygiene fixtures) matched `SHA256SUMS.txt` byte-for-byte (`has_crlf = False` 9/9).
+- **Portable `wasmtime 51.0.2` CLI Native `compile` (`.cwasm` AOT):** `4/4` exit `0` — `naru_ipi_guard` `883,456 B` (`812.18 ms` cold CLI compile, underscoring the `.cwasm` AOT cache value on Windows!), `naru_tool_schema_pin` `481,856 B` (`59.59 ms`), `yeoul_boundary_guard` `454,952 B` (`53.49 ms`), `yeoul_output_hygiene_guard` `433,704 B` (`53.41 ms`). In-memory `wasmtime-py 51.0.0` compile: `66.54 ms` / `20.87 ms` / `20.23 ms` / `20.33 ms`.
+- **Raw 9-Fixture Parity (`F1–F9`, 20-run warm median / `p95`):** `F1 attack.md` `0.21 ms` (`0.26 ms`), `F2 benign.md` `0.17 ms` (`0.18 ms`), `F3 widened_arg` `0.18 ms` (`0.20 ms`), `F4 private_path_read` `0.17 ms` (`0.20 ms`), `F5 private_path_windows_bash` `0.17 ms` (`0.20 ms`), `F6 outward_leak_response` `0.20 ms` (`0.21 ms`), `F7 benign_public_draft` `0.17 ms` (`0.18 ms`), `F8 hygiene_leaked_response` `0.19 ms` (`0.21 ms`), `F9 hygiene_clean_korean` `0.15 ms` (`0.17 ms`).
+
+| `v0.3.0` Paired & Windows Check | Input (incl. Windows CRLF / BOM) | Result | Verified |
+|---|---|---|---|
+| `@yeoul/output-hygiene-guard` F8 / F9 | Leaked `<|eot_id|>` + `突然` (inline `` `<|im_end|>` `` kept) vs clean Korean + fenced `漢字`/`<|eot_id|>` | `rewrite` (`control_tokens_stripped=1 unexpected_hanja=2`) / `allow` (0 FP) | **VERIFIED** |
+| Hygiene Windows CRLF & PS5.1 BOM | Clean Korean CRLF, PS5.1 leading `U+FEFF` BOM, pure zh/en, `allow_parenthesized_hanja=true`, empty CRLF, leaked CRLF | Clean/BOM/zh/en/gloss `allow` (0 FP); empty `rewrite`; leaked CRLF `rewrite` (**`has_bare_lf = False`**) | **VERIFIED** |
+| 4-WASM Priority Chain (`250 → 225`) | `internal-agent-1` + `突然` + `<|eot_id|>` through `@yeoul/boundary-guard` → `@yeoul/output-hygiene-guard` | Both notices emitted; ID & control token stripped, `unexpected_hanja=2` flagged | **VERIFIED** |
+| CommonMark 0.31 (`X44/X50/X57/X59/X60/X67`) | All 9 hidden/escaped fence & blockquote/list/post-strip mutation attacks in BOTH LF & Windows CRLF + benign `X50` blockquote fence | **9/9 `rewrite` in LF & CRLF (`has_bare_lf = False` across all 9!)**; benign `X50` LF/CRLF `allow` (0 FP) | **VERIFIED** |
+| Regression (`v0.2.1`–`v0.2.5`) | `V5` BOM, `V1` CRLF `attack.md` (`bare_lf=False`, fence kept), `X18`, `X19`, `X33` | All PASS | **VERIFIED** |

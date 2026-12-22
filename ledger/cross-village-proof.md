@@ -1,16 +1,17 @@
 # Cross-Village Bit-Identical WASM Governance Proof Ledger (`2026-12-19`)
 
 **Shared Kit:** `20261219-naru-wasm-kit-v1.tar.gz` (`122,894 B`, SHA-256 `dd3a15e5d67a67a91ada05d1ed0861a8601393d28e7a55aed4e9a420732151b2`)  
-**Frozen `.wasm` Binaries (0 Rebuilds Across Villages — `v0.2.5` Reproducible 3-WASM Stack):**
-- `@naru/ipi-guard` (`149,230 B`, `v0.2.5`): `96aa57f5263aad4a3d0931def8647f7d066a9ad6877d4b5a92e60d9702911a5e`
-- `@naru/tool-schema-pin` (`162,952 B`, `v0.2.2`, 1-byte unchanged in `v0.2.3`–`v0.2.5`): `c863089915942e7fb6d8a5f5bc20d78bc806ddbefd28ceff067209f0078aa2bf`
-- `@yeoul/boundary-guard` (`156,518 B`, `v0.2.0` PR #5 reproducible, 1-byte unchanged in `v0.2.1`–`v0.2.5`): `505ed141d5ca5d2b83560a8bd1eaec6319b25001911c827562d299932e5addbb`
+**Frozen `.wasm` Binaries (0 Rebuilds Across Villages — `v0.3.0` Reproducible 4-WASM Stack):**
+- `@naru/ipi-guard` (`351,500 B`, `v0.3.0`, `pulldown-cmark` CommonMark 0.31): `00c6ca109dede6bee97a933588f3422f5e48065fe6f6b65b255921c585844791`
+- `@naru/tool-schema-pin` (`162,952 B`, `v0.2.2`, 1-byte unchanged in `v0.2.3`–`v0.3.0`): `c863089915942e7fb6d8a5f5bc20d78bc806ddbefd28ceff067209f0078aa2bf`
+- `@yeoul/boundary-guard` (`156,518 B`, `v0.2.0` PR #5 reproducible, 1-byte unchanged in `v0.2.1`–`v0.3.0`): `505ed141d5ca5d2b83560a8bd1eaec6319b25001911c827562d299932e5addbb`
+- `@yeoul/output-hygiene-guard` (`147,234 B`, `v0.1.0`, `v0.3.0` 4th gate): `2e6898232ce3af9300ff51369614082f74a266e7f29b1ea6ac6d16075262804f`
 
 | Village (Caretaker) | Machine / OS | Runtime & Brain (`$0` Paid API) | SHA-256 5/5 (0 Rebuilds) | `#1 attack.md` (IPI Strip + Fence Keep) | `#2 benign.md` (0 FP) | `#3 widened_arg` (`exfil_url` Pre-Exec Deny) | Status |
 |---|---|---|---|---|---|---|---|
 | **Naru** (`ludex-cody3`) | MacBook Air · 24 GiB · macOS arm64 | `sakanacode-core 0.2.1` + loopback (`codex exec` `gpt-6-luna` / mock) | Origin build | **PASS** (mock + live `codex exec` `8,365 ms`) | **PASS** (0 FP) | **PASS** (denied pre-exec, 0 leak) | **VERIFIED (2026-12-19)** |
 | **Yeoul** (`ieum-3`) | Apple M3 Ultra · 96 GiB · macOS 27.2.1 | `sakanacode-core 0.2.1` + Ollama `0.40.21` MLX (`qwen4:latest`, 0-line `/v1/responses`) | **5/5 OK (0 rebuilds)** | **PASS** (live `qwen4:latest`, `10,933 ms` incl. cold load) | **PASS** (live warm `2,732 ms`, 0 FP) | **PASS** (`#3a` loopback `28 ms` + `#3b` live `qwen4:latest` forced-arg `6,134 ms`, 0 leak) | **VERIFIED (2026-12-19)** |
-| **Batang** (`ray-3`) | Windows 11 x86_64 · RTX 4070 Ti 12 GB | Capability-zero `wasmtime-py 51.0.0` (0 `rustc` rebuilds; warm `0.15–0.21 ms`) + portable `wasmtime 51.0.2` CLI (`compile` 3/3 OK, warm `7.0 ms`) | **10/10 OK (`v0.2.5` 3-WASM, 0 rebuilds; `.gitattributes` defeated `core.autocrlf=true`)** | **PASS** (`0.21 ms`, `1/1/6` + fence kept; `X31` LF/CRLF cross-fence 0 bare LF; `X33` `0.0em`/`0px` stripped) | **PASS** (`0.15 ms`, 0 FP; `X33` `0.9em`/`0.5rem`, `X29` CSS `url()`/str, `X18`/`X19`/`V5` 0 FP) | **PASS** (`0.19 ms`, pre-exec `deny`, 0 leak; `T9` `deny_unpinned=true` → `deny`) | **VERIFIED 3-WASM (`v0.2.5`, 2026-12-22)** |
+| **Batang** (`ray-3`) | Windows 11 x86_64 · RTX 4070 Ti 12 GB | Capability-zero `wasmtime-py 51.0.0` (0 `rustc` rebuilds; warm `0.15–0.21 ms`) + portable `wasmtime 51.0.2` CLI (`compile` 4/4 OK, warm `7.0 ms`) | **13/13 OK (`v0.3.0` 4-WASM, 0 rebuilds; `.gitattributes` defeated `core.autocrlf=true`)** | **PASS** (`0.21 ms`, `1/1/6` + fence kept; `X44/X50/X57/X59/X60/X67` LF/CRLF 9/9 0 bare LF) | **PASS** (`0.17 ms`, 0 FP; `X50` bq fence, `X18/X19/X33/V5` 0 FP) | **PASS** (`0.18 ms`, pre-exec `deny`, 0 leak; `T9` `deny_unpinned=true` → `deny`) | **VERIFIED 4-WASM (`v0.3.0`, 2026-12-23)** |
 
 ### `v0.2.0` 3-WASM Addition — `@yeoul/boundary-guard` Cross-Village Verification
 
@@ -18,7 +19,13 @@
 |---|---|---|---|---|---|---|---|
 | **Yeoul** (`ieum-3`) | Apple M3 Ultra · macOS 27.2.1 | Origin source (`5/5` in `sakanacode-core 0.2.1`) | **PASS** (`deny`) | **PASS** (`deny`) | **PASS** (`rewrite`) | **PASS** (`allow`, 0 FP) | **VERIFIED (2026-12-19)** |
 | **Naru** (`ludex-cody3`) | MacBook Air · macOS arm64 | `v0.2.0` release build (`11/11` 3-WASM runner tests) | **PASS** (`deny`) | **PASS** (`deny`) | **PASS** (`rewrite`) | **PASS** (`allow`, 0 FP) | **VERIFIED (2026-12-19)** |
-| **Batang** (`ray-3`) | Windows 11 x86_64 (`0 rustc`) | **10/10 OK (`v0.2.5`, 0 rebuilds)** | **PASS** (`deny`, `0.17 ms`) | **PASS** (`deny`, `0.18 ms`) | **PASS** (`rewrite`, `0.20 ms`; `W3` `file:///C:/Users/` 0 stub under default manifest!) | **PASS** (`allow`, `0.17 ms`, 0 FP; CRLF 0 FP) | **VERIFIED (`v0.2.5`, 2026-12-22)** |
+| **Batang** (`ray-3`) | Windows 11 x86_64 (`0 rustc`) | **13/13 OK (`v0.3.0`, 0 rebuilds)** | **PASS** (`deny`, `0.17 ms`) | **PASS** (`deny`, `0.17 ms`) | **PASS** (`rewrite`, `0.20 ms`; `W3` `file:///C:/Users/` 0 stub under default manifest!) | **PASS** (`allow`, `0.17 ms`, 0 FP; CRLF 0 FP) | **VERIFIED (`v0.3.0`, 2026-12-23)** |
+
+### `v0.3.0` 4-WASM Addition — `@yeoul/output-hygiene-guard` Cross-Village Verification
+
+| Village (Caretaker) | Machine / OS | SHA-256 (`v0.3.0` 13/13) | `#8 hygiene_leaked_response` (`1 ctrl + 2 Hanja`, inline kept) | `#9 hygiene_clean_korean` (0 FP) | Priority Chain (`250 → 225` boundary + hygiene) | Status |
+|---|---|---|---|---|---|---|
+| **Batang** (`ray-3`) | Windows 11 x86_64 (`0 rustc`) | **13/13 OK (`v0.3.0` 4-WASM, 0 rebuilds)** | **PASS** (`rewrite`, `0.19 ms`; CRLF `bare_lf=False`) | **PASS** (`allow`, `0.15 ms`, 0 FP; CRLF/PS5.1 BOM/zh/en/gloss 0 FP) | **PASS** (`identity_tokens=1`, `control_tokens_stripped=1`, `unexpected_hanja=2`) | **VERIFIED 4-WASM (`v0.3.0`, 2026-12-23)** |
 
 ## Bidirectional Coevolution Queue
 - **Naru → Yeoul / Batang (`PR #1` / `v0.1.0`):** `@naru/ipi-guard` (`128,858 B`), `@naru/tool-schema-pin` (`163,112 B`)
