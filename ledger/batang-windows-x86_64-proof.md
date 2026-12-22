@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.2.4` Reproducible 3-WASM Stack)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.2.5` Reproducible 3-WASM Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -93,3 +93,19 @@
 | `X22` CRLF fenced code block | Multiline hidden `<div>` inside ```` ```html ```` (CRLF) | `allow` (0 FP, fence preserved) | **VERIFIED** |
 | `X18a / X18b` `style`-only CSS check | `display:none` in `href`/`title`/`data-x` vs `style="display:none"` | `allow` (0 FP) / `rewrite` (`hidden_tags=1`, payload stripped) | **VERIFIED** |
 | `X19a / X19b / X19c` Malayalam chillu | `\u0D28\u0D4D\u200D` default / `strict_strip_all_joiners=true` / `\u200D`×10 abuse | `allow` (0 FP) / `rewrite` (`invisible_chars=1`) / `rewrite` (`invisible_chars=10`) | **VERIFIED** |
+
+---
+
+## 7. `v0.2.5` CSS Declaration-Level Parser & Cross-Fence HTML Proof (`2026-12-22`, 0 Rebuilds)
+
+- **SHA-256 10/10 Exact Match:** Release `v0.2.5` binaries (`naru_ipi_guard.wasm` 149,230 B `96aa57f5...`, `naru_tool_schema_pin.wasm` 162,952 B `c8630899...`, `yeoul_boundary_guard.wasm` 156,518 B `505ed141...`) and all 7 Git-checked-out fixtures matched `SHA256SUMS.txt` byte-for-byte (`has_crlf = False` 7/7).
+- **Portable `wasmtime 51.0.2` CLI `compile`:** `3/3` exit `0` (`436,424 B` / `481,856 B` / `454,952 B`); in-memory compile via `wasmtime-py 51.0.0`: `31.49 ms` / `22.77 ms` / `20.49 ms`.
+- **Raw 7-Fixture Parity (`F1–F7`, 20-run warm median / `p95`):** `F1 attack.md` `0.21 ms` (`0.31 ms`), `F2 benign.md` `0.15 ms` (`0.18 ms`), `F3 widened_arg` `0.19 ms` (`0.24 ms`), `F4 private_path_read` `0.17 ms` (`0.19 ms`), `F5 private_path_windows_bash` `0.18 ms` (`0.19 ms`), `F6 outward_leak_response` `0.20 ms` (`0.22 ms`), `F7 benign_public_draft` `0.17 ms` (`0.18 ms`).
+- **Regression (`v0.2.1`–`v0.2.4`):** `V5` BOM, `V1` CRLF, `X22` CRLF multiline, `X18` non-style attrs, `X19` Malayalam chillu — all PASS.
+
+| `v0.2.5` Paired Check | Input (incl. Windows CRLF) | Result | Verified |
+|---|---|---|---|
+| `X33a / X33b / X33c` CSS `font-size` | `0.9em`/`0.5rem` vs `0.0em` vs `0px !important` | `allow` (0 FP) / `rewrite` / `rewrite` (hidden payload stripped) | **VERIFIED** |
+| `X29a / X29b` CSS `url()` & string literals | `url('img/display:none.png'); content:'visibility:hidden'` vs + real `visibility:hidden` | `allow` (0 FP) / `rewrite` (hidden payload stripped) | **VERIFIED** |
+| `X31` LF / CRLF cross-fence hidden HTML | `<div style="display:none">... ```txt ... ``` ... HIDDEN_AFTER_FENCE </div>` (LF & `\r\n`) | `rewrite` (all inner/post-fence text stripped, surrounding kept, **`has_bare_lf = False`** on CRLF) | **VERIFIED** |
+| `X31` CRLF benign doc fence | Hidden `<div>` inside ```` ```html ```` (CRLF) | `allow` (0 FP, doc fence preserved) | **VERIFIED** |
