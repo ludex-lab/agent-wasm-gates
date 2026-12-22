@@ -184,10 +184,27 @@ struct ModuleReport {
     version: String,
     priority: i32,
     sha256: String,
+    cache_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwasm_sha256: Option<String>,
     hook_matched: bool,
     elapsed_ms: u64,
     actions: Vec<Value>,
     logs: Vec<LogEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct PrecompileEntry {
+    name: String,
+    wasm_sha256: String,
+    cwasm_path: String,
+    cwasm_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PrecompileReport {
+    cache_dir: String,
+    modules: Vec<PrecompileEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -205,6 +222,7 @@ struct GateRunReport {
 struct CliArgs {
     manifests: Vec<PathBuf>,
     expected_sha256: BTreeMap<String, String>,
+    expected_cwasm_sha256: BTreeMap<String, String>,
     params_overrides: BTreeMap<String, PathBuf>,
     state_file: Option<PathBuf>,
     hook: Option<String>,
@@ -213,6 +231,8 @@ struct CliArgs {
     input_file: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     no_cache: bool,
+    cache_readonly: bool,
+    precompile: bool,
 }
 
 fn resolve_cache_dir(args: &CliArgs) -> Option<PathBuf> {
@@ -322,49 +342,179 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// Loads a precompiled `.cwasm` component from a user-private cache directory keyed by
-/// `(wasm_sha256, runner_version, wasmtime_version, os, arch)` or compiles from `.wasm` bytes
-/// and atomically populates the cache. Always falls back transparently to JIT on cache errors.
-fn load_or_compile_component(
-    engine: &Engine,
-    gate: &LoadedGate,
-    cache_dir: Option<&Path>,
-) -> Result<Component> {
+fn cwasm_cache_filename(wasm_sha256: &str) -> String {
     let key = sha256_hex(
         format!(
             "cwasm-v1|{}|{}|wt46.0.3|{}|{}|epoch=1",
-            gate.wasm_sha256,
+            wasm_sha256,
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH
         )
         .as_bytes(),
     );
-    let cwasm_path = cache_dir
-        .filter(|d| ensure_private_cache_dir(d))
-        .map(|d| d.join(format!("{}.cwasm", &key[..32])));
+    format!("{}.cwasm", &key[..32])
+}
 
-    if let Some(ref p) = cwasm_path {
-        if is_safe_private_mode(p, false) {
-            // SAFETY: `p` lives in a user-private (`0700`, non-symlink) cache directory, has
-            // non-group/world-writable permissions, and is keyed by exact `.wasm` SHA-256 +
-            // wasmtime/target fingerprint; we only load artifacts serialized by this runner.
-            if let Ok(component) = unsafe { Component::deserialize_file(engine, p) } {
-                return Ok(component);
+/// Loads a precompiled `.cwasm` component from a user-private cache directory keyed by
+/// `(wasm_sha256, runner_version, wasmtime_version, os, arch)` or compiles from `.wasm` bytes
+/// and atomically populates the cache.
+///
+/// Security (C7): Reads `.cwasm` bytes into memory once (preventing TOCTOU swap), verifies
+/// optional `--cwasm-sha256` against the exact in-memory bytes before `Component::deserialize`,
+/// and falls back to already `--sha256`-verified `.wasm` JIT compilation on any mismatch or error.
+/// Returns `(component, cache_status, cwasm_sha256)`.
+fn load_or_compile_component(
+    engine: &Engine,
+    gate: &LoadedGate,
+    cache_dir: Option<&Path>,
+    cache_readonly: bool,
+    expected_cwasm_sha256: Option<&str>,
+) -> Result<(Component, String, Option<String>)> {
+    let Some(dir) = cache_dir else {
+        let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to compile WASI component '{}': {e:#}",
+                gate.manifest.name
+            )
+        })?;
+        return Ok((component, "off".to_owned(), None));
+    };
+
+    let dir_ok = if cache_readonly {
+        if !dir.exists() {
+            let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to compile WASI component '{}': {e:#}",
+                    gate.manifest.name
+                )
+            })?;
+            return Ok((component, "readonly_miss".to_owned(), None));
+        }
+        is_safe_private_mode(dir, true)
+    } else {
+        ensure_private_cache_dir(dir)
+    };
+
+    if !dir_ok {
+        let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to compile WASI component '{}': {e:#}",
+                gate.manifest.name
+            )
+        })?;
+        return Ok((component, "unsafe_dir_fallback".to_owned(), None));
+    }
+
+    let cwasm_path = dir.join(cwasm_cache_filename(&gate.wasm_sha256));
+    let mut fallback_status: Option<&'static str> = None;
+
+    if cwasm_path.exists() {
+        if is_safe_private_mode(&cwasm_path, false) {
+            if let Ok(cwasm_bytes) = std::fs::read(&cwasm_path) {
+                let actual_cwasm_sha = sha256_hex(&cwasm_bytes);
+                if let Some(exp) = expected_cwasm_sha256 {
+                    if !actual_cwasm_sha.eq_ignore_ascii_case(exp) {
+                        // Tampered or stale pinned `.cwasm`: refuse deserialization, preserve
+                        // file for inspection, and fall back to verified `.wasm` JIT.
+                        let component =
+                            Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+                                anyhow::anyhow!(
+                                    "failed to compile WASI component '{}': {e:#}",
+                                    gate.manifest.name
+                                )
+                            })?;
+                        return Ok((component, "mismatch_fallback".to_owned(), None));
+                    }
+                }
+                // SAFETY: `cwasm_bytes` was read from a user-private (`0700`/`0600`, non-symlink)
+                // cache file keyed by exact `.wasm` SHA-256 + wasmtime/target fingerprint and (when
+                // pinned via `--cwasm-sha256`) SHA-256 verified in memory prior to deserialization.
+                if let Ok(component) = unsafe { Component::deserialize(engine, &cwasm_bytes) } {
+                    return Ok((component, "hit".to_owned(), Some(actual_cwasm_sha)));
+                }
+                fallback_status = Some("corrupt_fallback");
+            } else {
+                fallback_status = Some("corrupt_fallback");
             }
+        } else {
+            fallback_status = Some("unsafe_dir_fallback");
         }
     }
 
-    let component = Component::from_binary(engine, &gate.wasm_bytes)
-        .map_err(|e| anyhow::anyhow!("failed to compile WASI component '{}': {e:#}", gate.manifest.name))?;
+    let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to compile WASI component '{}': {e:#}",
+            gate.manifest.name
+        )
+    })?;
 
-    if let Some(ref p) = cwasm_path {
+    if cache_readonly {
+        let status = fallback_status.unwrap_or("readonly_miss");
+        return Ok((component, status.to_owned(), None));
+    }
+
+    let mut written_sha = None;
+    if fallback_status != Some("unsafe_dir_fallback") {
         if let Ok(serialized) = component.serialize() {
-            write_atomic_private(p, &serialized);
+            let sha = sha256_hex(&serialized);
+            write_atomic_private(&cwasm_path, &serialized);
+            written_sha = Some(sha);
         }
     }
 
-    Ok(component)
+    let status = fallback_status.unwrap_or("miss");
+    Ok((component, status.to_owned(), written_sha))
+}
+
+fn run_precompile(args: &CliArgs) -> Result<PrecompileReport> {
+    ensure!(
+        !args.manifests.is_empty(),
+        "at least one --manifest <path> is required for --precompile"
+    );
+    let cache_dir = resolve_cache_dir(args)
+        .context("--precompile requires a cache directory (do not combine with --no-cache)")?;
+    ensure!(
+        ensure_private_cache_dir(&cache_dir),
+        "cache directory {} is missing or has unsafe permissions/symlink",
+        cache_dir.display()
+    );
+
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.epoch_interruption(true);
+    let engine = Engine::new(&config).map_err(|e| anyhow::anyhow!("Engine::new failed: {e:#}"))?;
+
+    let mut entries = Vec::with_capacity(args.manifests.len());
+    for mp in &args.manifests {
+        let gate = load_gate(mp, &args.expected_sha256, &args.params_overrides)?;
+        let component = Component::from_binary(&engine, &gate.wasm_bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to compile WASI component '{}': {e:#}",
+                gate.manifest.name
+            )
+        })?;
+        let serialized = component.serialize().map_err(|e| {
+            anyhow::anyhow!(
+                "failed to serialize WASI component '{}': {e:#}",
+                gate.manifest.name
+            )
+        })?;
+        let cwasm_sha256 = sha256_hex(&serialized);
+        let cwasm_path = cache_dir.join(cwasm_cache_filename(&gate.wasm_sha256));
+        write_atomic_private(&cwasm_path, &serialized);
+        entries.push(PrecompileEntry {
+            name: gate.manifest.name,
+            wasm_sha256: gate.wasm_sha256,
+            cwasm_path: cwasm_path.display().to_string(),
+            cwasm_sha256,
+        });
+    }
+
+    Ok(PrecompileReport {
+        cache_dir: cache_dir.display().to_string(),
+        modules: entries,
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -463,9 +613,17 @@ fn run_single_gate(
     event_json: &str,
     prev_state_json: &str,
     cache_dir: Option<&Path>,
-) -> Result<(Vec<Value>, Vec<LogEntry>, String, u64)> {
+    cache_readonly: bool,
+    expected_cwasm_sha256: Option<&str>,
+) -> Result<(Vec<Value>, Vec<LogEntry>, String, u64, String, Option<String>)> {
     let t0 = Instant::now();
-    let component = load_or_compile_component(engine, gate, cache_dir)?;
+    let (component, cache_status, cwasm_sha256) = load_or_compile_component(
+        engine,
+        gate,
+        cache_dir,
+        cache_readonly,
+        expected_cwasm_sha256,
+    )?;
 
     let mut linker: Linker<GateHostState> = Linker::new(engine);
     if gate.manifest.links.wasi {
@@ -555,7 +713,14 @@ fn run_single_gate(
     let final_state = store.data().state_json.clone();
     let logs = store.data().logs.clone();
     let _ = &gate.manifest_dir;
-    Ok((raw_actions, logs, final_state, elapsed_ms))
+    Ok((
+        raw_actions,
+        logs,
+        final_state,
+        elapsed_ms,
+        cache_status,
+        cwasm_sha256,
+    ))
 }
 
 fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
@@ -691,6 +856,8 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
                 version: gate.manifest.version.clone(),
                 priority: gate.manifest.priority,
                 sha256: gate.wasm_sha256.clone(),
+                cache_status: "skipped".to_owned(),
+                cwasm_sha256: None,
                 hook_matched: false,
                 elapsed_ms: 0,
                 actions: Vec::new(),
@@ -704,8 +871,20 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
             .map(String::as_str)
             .unwrap_or("{}");
         let event_json = serde_json::to_string(&envelope)?;
-        let (actions, logs, next_state, elapsed_ms) =
-            run_single_gate(&engine, gate, &event_json, prev_state, cache_dir.as_deref())?;
+        let expected_cwasm = args
+            .expected_cwasm_sha256
+            .get(&gate.manifest.name)
+            .or_else(|| args.expected_cwasm_sha256.get("*"))
+            .map(String::as_str);
+        let (actions, logs, next_state, elapsed_ms, cache_status, cwasm_sha256) = run_single_gate(
+            &engine,
+            gate,
+            &event_json,
+            prev_state,
+            cache_dir.as_deref(),
+            args.cache_readonly,
+            expected_cwasm,
+        )?;
         state_map.insert(gate.manifest.name.clone(), next_state);
 
         let mut halted = false;
@@ -772,6 +951,8 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
             version: gate.manifest.version.clone(),
             priority: gate.manifest.priority,
             sha256: gate.wasm_sha256.clone(),
+            cache_status,
+            cwasm_sha256,
             hook_matched: true,
             elapsed_ms,
             actions,
@@ -824,6 +1005,17 @@ fn parse_args() -> Result<CliArgs> {
                     args.expected_sha256.insert("*".to_owned(), spec);
                 }
             }
+            "--cwasm-sha256" => {
+                let spec = it
+                    .next()
+                    .context("--cwasm-sha256 requires <hex> or <module_name>=<hex>")?;
+                if let Some((name, hex)) = spec.split_once('=') {
+                    args.expected_cwasm_sha256
+                        .insert(name.to_owned(), hex.to_owned());
+                } else {
+                    args.expected_cwasm_sha256.insert("*".to_owned(), spec);
+                }
+            }
             "--params-override" => {
                 let spec = it
                     .next()
@@ -861,6 +1053,12 @@ fn parse_args() -> Result<CliArgs> {
             "--no-cache" => {
                 args.no_cache = true;
             }
+            "--cache-readonly" => {
+                args.cache_readonly = true;
+            }
+            "--precompile" => {
+                args.precompile = true;
+            }
             "--help" | "-h" => {
                 println!(
                     "naru-wasm-gate v0.1.0 — Air-gapped WASI Preview 2 middleware.wit runner\n\
@@ -869,10 +1067,13 @@ fn parse_args() -> Result<CliArgs> {
                        --hook <tool.before_execute|tool.after_execute|model.before_call|model.after_response>\n\
                        --tool-name <name>               Tool name for tool.* hooks\n\
                        --sha256 <[name=]hex>            Verify .wasm SHA-256 before load (fail-closed)\n\
+                       --cwasm-sha256 <[name=]hex>      Verify cached .cwasm SHA-256 in memory before deserialize (falls back to verified .wasm JIT on mismatch)\n\
                        --params-override <name=file>    Merge JSON params overlay for a gate\n\
                        --state-file <path>              Persist per-module host state JSON across calls\n\
                        --input <file>                   Read input from file instead of stdin\n\
                        --cache-dir <dir>                User-private AOT .cwasm cache dir (default: ~/.cache/agent-wasm-gate)\n\
+                       --cache-readonly                 Read precompiled .cwasm only; never write to cache dir\n\
+                       --precompile                     Precompile manifest(s) into cache dir and print cwasm_sha256 JSON\n\
                        --no-cache                       Disable AOT .cwasm cache (always JIT compile)\n\
                      Exit codes: 0=allow/rewrite, 2=deny, 3=ask, 1=error (fail-closed)"
                 );
@@ -887,6 +1088,11 @@ fn parse_args() -> Result<CliArgs> {
 fn main() -> ExitCode {
     let res = (|| -> Result<ExitCode> {
         let args = parse_args()?;
+        if args.precompile {
+            let report = run_precompile(&args)?;
+            println!("{}", serde_json::to_string(&report)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         let raw_input = if let Some(p) = &args.input_file {
             std::fs::read_to_string(p)
                 .with_context(|| format!("failed to read --input {}", p.display()))?
@@ -1601,7 +1807,74 @@ mod tests {
         args.no_cache = true;
         let rep3 = run_pipeline(&args, x67).expect("x67 no-cache ok");
         assert_eq!(rep3.decision, "rewrite");
+        assert_eq!(rep3.modules[0].cache_status, "off");
         assert!(!rep3.rewritten_text.unwrap().contains("SECRET_X67"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_v031_c7_cwasm_sha256_pin_blocks_cache_swap_and_readonly_mode() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "agent-wasm-gate-c7-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        // 1. Precompile both ipi-guard and tool-schema-pin into cache_dir
+        let pre_args = CliArgs {
+            manifests: vec![ipi_manifest(), pin_manifest()],
+            cache_dir: Some(cache_dir.clone()),
+            precompile: true,
+            ..Default::default()
+        };
+        let pre = run_precompile(&pre_args).expect("precompile ok");
+        assert_eq!(pre.modules.len(), 2);
+        let ipi_entry = &pre.modules[0];
+        let pin_entry = &pre.modules[1];
+        assert_ne!(ipi_entry.cwasm_sha256, pin_entry.cwasm_sha256);
+
+        // 2. Normal readonly + pinned run -> cache hit!
+        let mut pinned_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        pinned_args.cache_dir = Some(cache_dir.clone());
+        pinned_args.cache_readonly = true;
+        pinned_args
+            .expected_cwasm_sha256
+            .insert("@naru/ipi-guard".to_owned(), ipi_entry.cwasm_sha256.clone());
+        let attack = "<!-- HIDDEN_C7 -->\n<div style=\"display:none\">SECRET_C7</div>\nVisible.\n";
+        let rep_hit = run_pipeline(&pinned_args, attack).expect("pinned hit ok");
+        assert_eq!(rep_hit.decision, "rewrite");
+        assert_eq!(rep_hit.modules[0].cache_status, "hit");
+        assert_eq!(
+            rep_hit.modules[0].cwasm_sha256.as_deref(),
+            Some(ipi_entry.cwasm_sha256.as_str())
+        );
+
+        // 3. Replicate Cody 2's C7 attack: swap ipi-guard's .cwasm with tool-schema-pin's .cwasm!
+        let pin_bytes = std::fs::read(&pin_entry.cwasm_path).expect("read pin cwasm");
+        std::fs::write(&ipi_entry.cwasm_path, &pin_bytes).expect("overwrite ipi cwasm");
+
+        let rep_c7 = run_pipeline(&pinned_args, attack).expect("c7 fallback ok");
+        assert_eq!(rep_c7.decision, "rewrite", "C7 swap MUST NOT bypass ipi-guard!");
+        assert_eq!(rep_c7.modules[0].cache_status, "mismatch_fallback");
+        assert!(rep_c7.modules[0].cwasm_sha256.is_none());
+        let cleaned = rep_c7.rewritten_text.expect("rewritten");
+        assert!(!cleaned.contains("HIDDEN_C7") && !cleaned.contains("SECRET_C7"));
+        assert!(cleaned.contains("Visible."));
+
+        // 4. Readonly mode on empty dir must NEVER write files and returns readonly_miss
+        let empty_ro = std::env::temp_dir().join(format!(
+            "agent-wasm-gate-ro-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_ro);
+        let mut ro_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        ro_args.cache_dir = Some(empty_ro.clone());
+        ro_args.cache_readonly = true;
+        let rep_ro = run_pipeline(&ro_args, attack).expect("ro miss ok");
+        assert_eq!(rep_ro.decision, "rewrite");
+        assert_eq!(rep_ro.modules[0].cache_status, "readonly_miss");
+        assert!(!empty_ro.exists(), "readonly mode must never create cache dir");
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
