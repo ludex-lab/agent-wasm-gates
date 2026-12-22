@@ -1252,4 +1252,35 @@ mod tests {
         let t50e = rep50e.rewritten_text.unwrap();
         assert!(!t50e.contains("EVIL_AFTER_BQ") && t50e.contains("Keep."));
     }
+
+    #[test]
+    fn test_v028_commonmark_pulldown_cmark_x57_x58_x59_x60() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X57/X58: list-item-line fence inside hidden div
+        let x57 = "Top.\n<div style=\"display:none\">\npre\n\n- ```html\n  </div>\n  ```\n\nSECRET_X57\n</div>\nBottom.\n";
+        let rep57 = run_pipeline(&ipi_args, x57).expect("x57 ok");
+        assert_eq!(rep57.decision, "rewrite");
+        let t57 = rep57.rewritten_text.unwrap();
+        assert!(!t57.contains("SECRET_X57") && t57.contains("Top.") && t57.contains("Bottom."));
+
+        // X59: 4-space indented ``` inside fence does NOT close fence
+        let x59 = "Top.\n<div style=\"display:none\">\npre\n\n> ```html\n>     ```\n> </div>\n> ```\n\nSECRET_X59\n</div>\nBottom.\n";
+        let rep59 = run_pipeline(&ipi_args, x59).expect("x59 ok");
+        assert_eq!(rep59.decision, "rewrite");
+        let t59 = rep59.rewritten_text.unwrap();
+        assert!(!t59.contains("SECRET_X59") && t59.contains("Top.") && t59.contains("Bottom."));
+
+        // X60: 4-space indented ``` at top level is NOT an unclosed fence
+        let x60 = "    ```\n<div style=\"display:none\">SECRET_X60</div>\nKeep.\n";
+        let rep60 = run_pipeline(&ipi_args, x60).expect("x60 ok");
+        assert_eq!(rep60.decision, "rewrite");
+        let t60 = rep60.rewritten_text.unwrap();
+        assert!(!t60.contains("SECRET_X60") && t60.contains("Keep."));
+
+        // Benign nested blockquote+list fence -> allow (0 FP)
+        let benign = "> - ```html\n>   <div style=\"display:none\">example</div>\n>   ```\nKeep.\n";
+        let rep_b = run_pipeline(&ipi_args, benign).expect("benign nested ok");
+        assert_eq!(rep_b.decision, "allow");
+    }
 }

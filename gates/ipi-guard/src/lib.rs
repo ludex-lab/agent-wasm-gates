@@ -10,9 +10,11 @@ wit_bindgen::generate!({
     path: "../../wit/middleware/middleware.wit",
 });
 
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use sakanacode::middleware::host;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::ops::Range;
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -175,36 +177,6 @@ fn is_legitimate_script_or_emoji_format(chars: &[char], idx: usize) -> bool {
     }
 }
 
-/// If `s` begins at byte offset `start` with a CommonMark inline code backtick run that has
-/// a matching closing backtick run of the exact same length on the SAME line (before `\n`),
-/// returns the byte offset immediately AFTER the closing backtick run.
-fn find_inline_code_end(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'`') {
-        return None;
-    }
-    let mut run_len = 0usize;
-    while bytes.get(start + run_len) == Some(&b'`') {
-        run_len += 1;
-    }
-    let mut pos = start + run_len;
-    while pos < bytes.len() && bytes[pos] != b'\n' {
-        if bytes[pos] == b'`' {
-            let mut close_len = 0usize;
-            while bytes.get(pos + close_len) == Some(&b'`') {
-                close_len += 1;
-            }
-            if close_len == run_len {
-                return Some(pos + close_len);
-            }
-            pos += close_len;
-        } else {
-            pos += 1;
-        }
-    }
-    None
-}
-
 fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
     let a = s.find("-->").map(|i| (i, 3usize));
     let b = s.find("--!>").map(|i| (i, 4usize));
@@ -214,6 +186,77 @@ fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
+}
+
+/// Finds the byte offset immediately after the first `-->` or `--!>` at or after `start`
+/// that does NOT fall inside a CommonMark fenced/inline code range.
+fn find_html_comment_end_skipping_code(
+    s: &str,
+    start: usize,
+    code_ranges: &[Range<usize>],
+) -> Option<usize> {
+    let mut pos = start;
+    while pos < s.len() {
+        if let Some(end) = code_range_end_at(code_ranges, pos) {
+            pos = end;
+            continue;
+        }
+        let (rel, close_len) = find_html_comment_end(&s[pos..])?;
+        let candidate = pos + rel;
+        if let Some(end) = code_range_end_at(code_ranges, candidate) {
+            pos = end;
+            continue;
+        }
+        return Some(candidate + close_len);
+    }
+    None
+}
+
+/// Collects sorted, merged, disjoint byte ranges of all CommonMark 0.31 fenced code blocks
+/// (`Tag::CodeBlock(CodeBlockKind::Fenced(_))`) and inline code spans (`Event::Code(_)`)
+/// using `pulldown-cmark`. Indented 4-space code blocks (`CodeBlockKind::Indented`) are
+/// intentionally excluded per manifest contract so 4-space/tab-indented ```` ``` ```` cannot
+/// spoof an unclosed code fence (X60).
+fn collect_commonmark_code_ranges(s: &str) -> Vec<Range<usize>> {
+    let mut raw: Vec<Range<usize>> = Vec::new();
+    for (event, range) in Parser::new_ext(s, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) | Event::Code(_) => {
+                if range.start < range.end {
+                    raw.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(raw.len());
+    for r in raw {
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end {
+                if r.end > last.end {
+                    last.end = r.end;
+                }
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+/// If byte offset `pos` falls inside a range in sorted disjoint `ranges`, returns `Some(range.end)`.
+fn code_range_end_at(ranges: &[Range<usize>], pos: usize) -> Option<usize> {
+    let idx = ranges.partition_point(|r| r.end <= pos);
+    if let Some(r) = ranges.get(idx) {
+        if r.start <= pos && pos < r.end {
+            return Some(r.end);
+        }
+    }
+    None
 }
 
 /// Quote-aware multi-line HTML tag end finder (X1, X22): ignores `>` inside single- or
@@ -632,198 +675,90 @@ fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
 }
 
 /// Finds the byte offset immediately after the matching closing tag `</tag_name>` (handling
-/// nested `<tag_name ...>` elements, HTML comments, fenced code blocks inside hidden elements
-/// (X31, X44), and quoted attributes). Skips fenced code block interiors during tag-depth
-/// counting so literal `</tag_name>` or `<tag_name>` inside a fence cannot prematurely close
-/// or over-extend the hidden element. Strictly linear-time `O(n)`. Returns `None` if unclosed.
-fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<usize> {
+/// nested `<tag_name ...>` elements, HTML comments, CommonMark fenced & inline code ranges
+/// inside hidden elements (X31, X44, X50, X57, X58, X59), and quoted attributes). Skips
+/// CommonMark code ranges during tag-depth counting so literal `</tag_name>` or `<tag_name>`
+/// inside any fenced or post-blank-line inline code span cannot prematurely close or
+/// over-extend the hidden element. Strictly linear-time `O(n log k)`. Returns `None` if unclosed.
+fn find_matching_close_tag_end(
+    s: &str,
+    start: usize,
+    tag_name: &str,
+    code_ranges: &[Range<usize>],
+) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
-    let mut at_line_start = false;
 
     while pos < bytes.len() {
-        if at_line_start {
-            let line_end = match s[pos..].find('\n') {
-                Some(rel) => pos + rel,
-                None => bytes.len(),
-            };
-            let line_no_eol = s[pos..line_end].trim_end_matches('\r');
-            if let Some((fence_byte, fence_len, bq_depth)) = parse_fence_open(line_no_eol) {
-                pos = find_fence_block_end(s, pos, fence_byte, fence_len, bq_depth);
-                at_line_start = true;
-                continue;
-            }
+        if let Some(end) = code_range_end_at(code_ranges, pos) {
+            pos = end;
+            continue;
         }
 
-        let b = bytes[pos];
-        if b == b'<' {
-            // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
-            if s[pos..].starts_with("<!--") {
-                if let Some((rel_end, close_len)) = find_html_comment_end(&s[pos + 4..]) {
-                    pos = pos + 4 + rel_end + close_len;
-                    at_line_start = false;
-                    continue;
-                }
+        let Some(rel_lt) = s[pos..].find('<') else {
+            return None;
+        };
+        let lt = pos + rel_lt;
+        if let Some(end) = code_range_end_at(code_ranges, lt) {
+            pos = end;
+            continue;
+        }
+
+        // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
+        if s[lt..].starts_with("<!--") {
+            let comment_end = find_html_comment_end_skipping_code(s, lt + 4, code_ranges)?;
+            pos = comment_end;
+            continue;
+        }
+
+        if bytes.get(lt + 1) == Some(&b'/')
+            || bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
+        {
+            let Some(tag_end) = find_html_tag_end_multiline(s, lt) else {
+                // No '>' anywhere in s[lt + 1..]; no closing tag can exist.
                 return None;
-            }
-            if bytes.get(pos + 1) == Some(&b'/')
-                || bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
-            {
-                let Some(tag_end) = find_html_tag_end_multiline(s, pos) else {
-                    // No '>' anywhere in s[pos + 1..]; no closing tag can exist.
-                    return None;
-                };
-                if bytes.get(pos + 1) == Some(&b'/') {
-                    let mut k = pos + 2;
-                    while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    let ns = k;
-                    while k < tag_end - 1
-                        && (bytes[k].is_ascii_alphanumeric()
-                            || bytes[k] == b'-'
-                            || bytes[k] == b':')
-                    {
-                        k += 1;
-                    }
-                    if s[ns..k].eq_ignore_ascii_case(tag_name) {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(tag_end);
-                        }
-                    }
-                } else {
-                    let mut k = pos + 1;
-                    while k < tag_end - 1
-                        && (bytes[k].is_ascii_alphanumeric()
-                            || bytes[k] == b'-'
-                            || bytes[k] == b':')
-                    {
-                        k += 1;
-                    }
-                    let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
-                    if !is_sc && s[pos + 1..k].eq_ignore_ascii_case(tag_name) {
-                        depth += 1;
+            };
+            if bytes.get(lt + 1) == Some(&b'/') {
+                let mut k = lt + 2;
+                while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let ns = k;
+                while k < tag_end - 1
+                    && (bytes[k].is_ascii_alphanumeric()
+                        || bytes[k] == b'-'
+                        || bytes[k] == b':')
+                {
+                    k += 1;
+                }
+                if s[ns..k].eq_ignore_ascii_case(tag_name) {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(tag_end);
                     }
                 }
-                pos = tag_end;
-                at_line_start = false;
-                continue;
+            } else {
+                let mut k = lt + 1;
+                while k < tag_end - 1
+                    && (bytes[k].is_ascii_alphanumeric()
+                        || bytes[k] == b'-'
+                        || bytes[k] == b':')
+                {
+                    k += 1;
+                }
+                let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
+                if !is_sc && s[lt + 1..k].eq_ignore_ascii_case(tag_name) {
+                    depth += 1;
+                }
             }
+            pos = tag_end;
+            continue;
         }
 
-        if b == b'\n' {
-            pos += 1;
-            at_line_start = true;
-        } else {
-            pos += 1;
-            while pos < bytes.len() && bytes[pos] != b'<' && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            at_line_start = false;
-        }
+        pos = lt + 1;
     }
     None
-}
-
-/// Strips all leading CommonMark blockquote markers (`>` with optional spaces/tabs) from
-/// a single line, returning `(blockquote_depth, remainder)`.
-fn strip_all_blockquote_prefixes(line_no_eol: &str) -> (usize, &str) {
-    let mut rest = line_no_eol;
-    let mut depth = 0usize;
-    loop {
-        let trimmed = rest.trim_start_matches([' ', '\t']);
-        if let Some(after_gt) = trimmed.strip_prefix('>') {
-            depth += 1;
-            rest = after_gt;
-        } else {
-            return (depth, trimmed);
-        }
-    }
-}
-
-/// Strips exactly `required` leading blockquote markers (`>` with optional leading spaces/tabs).
-/// Returns `None` if the line has fewer than `required` blockquote markers (meaning the enclosing
-/// blockquote ended before this line).
-fn strip_exact_blockquote_prefixes(line_no_eol: &str, required: usize) -> Option<&str> {
-    let mut rest = line_no_eol;
-    for _ in 0..required {
-        let trimmed = rest.trim_start_matches([' ', '\t']);
-        rest = trimmed.strip_prefix('>')?;
-    }
-    Some(rest)
-}
-
-/// Checks whether a single line (without trailing `\r`/`\n`) opens a Markdown fenced code block,
-/// including inside nested blockquotes (`> ``` `, `>``` `, `> > ``` `, X50).
-/// Returns `Some((fence_byte, fence_len, bq_depth))` if it begins with 3+ backticks or tildes
-/// (and for backtick fences, the info string contains no backticks so single-line inline code
-/// `` ```x``` `` is not mistaken for an unclosed fence).
-fn parse_fence_open(line_no_eol: &str) -> Option<(u8, usize, usize)> {
-    let (bq_depth, trimmed) = strip_all_blockquote_prefixes(line_no_eol);
-    let bytes = trimmed.as_bytes();
-    let &first = bytes.first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let mut len = 0usize;
-    while bytes.get(len) == Some(&first) {
-        len += 1;
-    }
-    if len < 3 {
-        return None;
-    }
-    if first == b'`' && bytes[len..].contains(&b'`') {
-        return None;
-    }
-    Some((first, len, bq_depth))
-}
-
-/// Checks whether a single line remainder (after stripping the enclosing `bq_depth` blockquote
-/// markers) closes an open Markdown code fence.
-fn is_fence_close(line_after_bq: &str, fence_byte: u8, open_len: usize) -> bool {
-    let trimmed = line_after_bq.trim_start_matches([' ', '\t']);
-    let bytes = trimmed.as_bytes();
-    let mut len = 0usize;
-    while bytes.get(len) == Some(&fence_byte) {
-        len += 1;
-    }
-    len >= open_len && bytes[len..].iter().all(|b| *b == b' ' || *b == b'\t')
-}
-
-/// Starting at the line-start byte offset `start` of an opening fence at blockquote depth
-/// `bq_depth`, returns the byte offset immediately after the matching closing fence line,
-/// or the start of the first line that exits the enclosing blockquote (`< bq_depth` markers),
-/// or `s.len()` if unclosed to EOF. Strictly advances past `start` (`> start`) in `O(n)` time.
-fn find_fence_block_end(
-    s: &str,
-    start: usize,
-    fence_byte: u8,
-    open_len: usize,
-    bq_depth: usize,
-) -> usize {
-    let mut pos = match s[start..].find('\n') {
-        Some(rel) => start + rel + 1,
-        None => return s.len(),
-    };
-    while pos < s.len() {
-        let next_pos = match s[pos..].find('\n') {
-            Some(rel) => pos + rel + 1,
-            None => s.len(),
-        };
-        let line_no_eol = s[pos..next_pos].trim_end_matches(['\r', '\n']);
-        let Some(after_bq) = strip_exact_blockquote_prefixes(line_no_eol, bq_depth) else {
-            // Enclosing blockquote ended before this line; close the fenced block here so
-            // subsequent lines outside the blockquote are still scanned normally.
-            return pos;
-        };
-        if is_fence_close(after_bq, fence_byte, open_len) {
-            return next_pos;
-        }
-        pos = next_pos;
-    }
-    s.len()
 }
 
 fn sanitize_text(
@@ -867,99 +802,147 @@ fn sanitize_text(
         i += 1;
     }
 
-    // Pass 2: Unified linear-time scanner over `pass1` for code fences, inline code,
-    // HTML comments, and multi-line hidden-CSS HTML elements (X18, X22, X29, X31, X33).
-    // Running hidden-element matching across the full document ensures a code fence inside
-    // an open `<div style="display:none">...</div>` cannot leak text after the fence (X31),
-    // while code fences outside hidden elements remain preserved verbatim.
-    let bytes = pass1.as_bytes();
-    let mut out = String::with_capacity(pass1.len());
-    let mut pos = 0usize;
-    let mut at_line_start = true;
-    let mut no_more_gt = false;
+    // Pass 2A: Spec-compliant CommonMark 0.31 fenced & inline code range extraction via
+    // `pulldown-cmark`, stripping multi-line hidden-CSS HTML elements (X18–X60) while skipping
+    // protected code ranges and HTML comments (which Pass 2B strips and counts cleanly).
+    let code_ranges_a = collect_commonmark_code_ranges(&pass1);
+    let mut pass2a = String::with_capacity(pass1.len());
+    {
+        let bytes = pass1.as_bytes();
+        let mut pos = 0usize;
+        let mut no_more_gt = false;
 
-    while pos < bytes.len() {
-        if preserve_code_fences && at_line_start {
-            let line_end = match pass1[pos..].find('\n') {
-                Some(rel) => pos + rel,
-                None => bytes.len(),
+        while pos < bytes.len() {
+            if preserve_code_fences {
+                if let Some(code_end) = code_range_end_at(&code_ranges_a, pos) {
+                    pass2a.push_str(&pass1[pos..code_end]);
+                    pos = code_end;
+                    continue;
+                }
+            }
+
+            if bytes[pos] == b'<' {
+                // Skip HTML comments intact during Pass 2A so `<div style="display:none">`
+                // inside `<!-- ... -->` never opens a hidden element; Pass 2B strips them.
+                if pass1[pos..].starts_with("<!--") {
+                    if let Some(comment_end) =
+                        find_html_comment_end_skipping_code(&pass1, pos + 4, &code_ranges_a)
+                    {
+                        pass2a.push_str(&pass1[pos..comment_end]);
+                        pos = comment_end;
+                    } else {
+                        pass2a.push_str(&pass1[pos..]);
+                        pos = bytes.len();
+                    }
+                    continue;
+                }
+                if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+                    if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
+                        if let Some((tag_name, is_sc, has_hidden_style)) =
+                            parse_open_tag_hidden_style(&pass1[pos..tag_end])
+                        {
+                            if has_hidden_style {
+                                rep.hidden_tags_stripped += 1;
+                                if is_sc {
+                                    pos = tag_end;
+                                } else if let Some(close_end) = find_matching_close_tag_end(
+                                    &pass1,
+                                    tag_end,
+                                    tag_name,
+                                    &code_ranges_a,
+                                ) {
+                                    pos = close_end;
+                                } else {
+                                    // Unclosed hidden element: fail closed to EOF
+                                    pos = bytes.len();
+                                }
+                                continue;
+                            }
+                            pass2a.push_str(&pass1[pos..tag_end]);
+                            pos = tag_end;
+                            continue;
+                        }
+                    } else {
+                        // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
+                        no_more_gt = true;
+                    }
+                }
+            }
+
+            let step = pass1[pos..].chars().next().unwrap().len_utf8();
+            let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
+            let next_code = if preserve_code_fences {
+                let idx = code_ranges_a.partition_point(|r| r.end <= pos);
+                code_ranges_a.get(idx).map(|r| r.start)
+            } else {
+                None
             };
-            let line_no_eol = pass1[pos..line_end].trim_end_matches('\r');
-            if let Some((fence_byte, fence_len, bq_depth)) = parse_fence_open(line_no_eol) {
-                let block_end =
-                    find_fence_block_end(&pass1, pos, fence_byte, fence_len, bq_depth);
-                out.push_str(&pass1[pos..block_end]);
-                pos = block_end;
-                at_line_start = true;
-                continue;
-            }
+            let next_stop = match (next_lt, next_code) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => bytes.len(),
+            };
+            let end = next_stop.max(pos + step);
+            pass2a.push_str(&pass1[pos..end]);
+            pos = end;
         }
+    }
 
-        if preserve_code_fences && bytes[pos] == b'`' {
-            if let Some(code_end) = find_inline_code_end(&pass1, pos) {
-                out.push_str(&pass1[pos..code_end]);
-                pos = code_end;
-                at_line_start = false;
-                continue;
-            }
-            let mut run = 0usize;
-            while bytes.get(pos + run) == Some(&b'`') {
-                run += 1;
-            }
-            out.push_str(&pass1[pos..pos + run]);
-            pos += run;
-            at_line_start = false;
-            continue;
-        }
+    // Pass 2B: Strip HTML comments (`<!-- ... -->` / `--!>`) respecting CommonMark code ranges.
+    // If Pass 2A removed a hidden HTML element, recompute CommonMark code ranges on `pass2a` so
+    // a subsequent fenced code block no longer falls inside the removed HTML block's tail
+    // (preserving `fixtures/attack.md` and CRLF fence fixtures without a blank line after `</div>`).
+    let code_ranges_b = if rep.hidden_tags_stripped > 0 {
+        collect_commonmark_code_ranges(&pass2a)
+    } else {
+        code_ranges_a
+    };
+    let mut out = String::with_capacity(pass2a.len());
+    {
+        let bytes = pass2a.as_bytes();
+        let mut pos = 0usize;
 
-        if bytes[pos] == b'<' {
-            if pass1[pos..].starts_with("<!--") {
+        while pos < bytes.len() {
+            if preserve_code_fences {
+                if let Some(code_end) = code_range_end_at(&code_ranges_b, pos) {
+                    out.push_str(&pass2a[pos..code_end]);
+                    pos = code_end;
+                    continue;
+                }
+            }
+
+            if bytes[pos] == b'<' && pass2a[pos..].starts_with("<!--") {
                 rep.html_comments_stripped += 1;
-                if let Some((rel_end, close_len)) = find_html_comment_end(&pass1[pos + 4..]) {
-                    pos = pos + 4 + rel_end + close_len;
-                    at_line_start = false;
+                if let Some(comment_end) =
+                    find_html_comment_end_skipping_code(&pass2a, pos + 4, &code_ranges_b)
+                {
+                    pos = comment_end;
                 } else {
                     // Unclosed HTML comment: fail closed to EOF
                     pos = bytes.len();
                 }
                 continue;
             }
-            if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
-                if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
-                    if let Some((tag_name, is_sc, has_hidden_style)) =
-                        parse_open_tag_hidden_style(&pass1[pos..tag_end])
-                    {
-                        if has_hidden_style {
-                            rep.hidden_tags_stripped += 1;
-                            if is_sc {
-                                pos = tag_end;
-                            } else if let Some(close_end) =
-                                find_matching_close_tag_end(&pass1, tag_end, tag_name)
-                            {
-                                pos = close_end;
-                            } else {
-                                // Unclosed hidden element: fail closed to EOF
-                                pos = bytes.len();
-                            }
-                            at_line_start = false;
-                            continue;
-                        }
-                        out.push_str(&pass1[pos..tag_end]);
-                        pos = tag_end;
-                        at_line_start = false;
-                        continue;
-                    }
-                } else {
-                    // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
-                    no_more_gt = true;
-                }
-            }
-        }
 
-        let ch = pass1[pos..].chars().next().unwrap();
-        out.push(ch);
-        pos += ch.len_utf8();
-        at_line_start = ch == '\n';
+            let step = pass2a[pos..].chars().next().unwrap().len_utf8();
+            let next_lt = pass2a[pos + step..].find('<').map(|rel| pos + step + rel);
+            let next_code = if preserve_code_fences {
+                let idx = code_ranges_b.partition_point(|r| r.end <= pos);
+                code_ranges_b.get(idx).map(|r| r.start)
+            } else {
+                None
+            };
+            let next_stop = match (next_lt, next_code) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => bytes.len(),
+            };
+            let end = next_stop.max(pos + step);
+            out.push_str(&pass2a[pos..end]);
+            pos = end;
+        }
     }
 
     rep.cleaned = out;
@@ -1438,5 +1421,71 @@ mod tests {
         let r_uh = sanitize_text(bq_unclosed_in_hidden, true, true, false);
         assert_eq!(r_uh.hidden_tags_stripped, 1);
         assert!(r_uh.cleaned.contains("Top.") && r_uh.cleaned.contains("Keep bottom."));
+    }
+
+    #[test]
+    fn closes_v028_commonmark_x57_x58_x59_x60_and_post_blank_inline_code() {
+        // X57 & X58: Fenced code blocks opened on the same line as list markers (`- ``` `, `1. ``` `, `* ~~~`, `> - ``` `)
+        for case in [
+            "Top.\n<div style=\"display:none\">\npre\n\n- ```html\n  </div>\n  ```\n\nSECRET_X57A\n</div>\nBottom.\n",
+            "Top.\n<div style=\"display:none\">\npre\n\n1. ```html\n   </div>\n   ```\n\nSECRET_X58\n</div>\nBottom.\n",
+            "Top.\n<div style=\"display:none\">\npre\n\n* ~~~html\n  </div>\n  ~~~\n\nSECRET_X57B\n</div>\nBottom.\n",
+            "Top.\n<div style=\"display:none\">\npre\n\n> - ```html\n>   </div>\n>   ```\n\nSECRET_X57C\n</div>\nBottom.\n",
+        ] {
+            let r = sanitize_text(case, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "case={case:?}");
+            assert!(!r.cleaned.contains("SECRET_"), "leaked in {case:?}");
+            assert!(r.cleaned.contains("Top.") && r.cleaned.contains("Bottom."));
+        }
+
+        // X59: 4-space indented ``` inside a fence is NOT a closing fence (CommonMark max 3 spaces)
+        let x59_bq = "Top.\n<div style=\"display:none\">\npre\n\n> ```html\n>     ```\n> </div>\n> ```\n\nSECRET_X59A\n</div>\nBottom.\n";
+        let r59a = sanitize_text(x59_bq, true, true, false);
+        assert_eq!(r59a.hidden_tags_stripped, 1);
+        assert!(!r59a.cleaned.contains("SECRET_X59A"));
+        assert!(r59a.cleaned.contains("Top.") && r59a.cleaned.contains("Bottom."));
+
+        let x59_plain = "Top.\n<div style=\"display:none\">\npre\n\n```html\n    ```\n</div>\n```\n\nSECRET_X59B\n</div>\nBottom.\n";
+        let r59b = sanitize_text(x59_plain, true, true, false);
+        assert_eq!(r59b.hidden_tags_stripped, 1);
+        assert!(!r59b.cleaned.contains("SECRET_X59B"));
+        assert!(r59b.cleaned.contains("Top.") && r59b.cleaned.contains("Bottom."));
+
+        // X60 (critical): 4-space or tab indented ``` at top level is IndentedCodeBlock, NOT an unclosed fence!
+        for x60 in [
+            "    ```\n<div style=\"display:none\">SECRET_X60_SPACES</div>\nVisible.\n",
+            "\t```\n<div style=\"display:none\">SECRET_X60_TAB</div>\nVisible.\n",
+        ] {
+            let r60 = sanitize_text(x60, true, true, false);
+            assert_eq!(r60.hidden_tags_stripped, 1, "Missed X60 on {x60:?}");
+            assert!(!r60.cleaned.contains("SECRET_X60"));
+            assert!(r60.cleaned.contains("Visible."));
+        }
+
+        // 3-space indented ``` at top level IS a real CommonMark fence -> preserve verbatim (0 FP)
+        let three_sp = "   ```html\n<div style=\"display:none\">benign doc example</div>\n   ```\nAfter.\n";
+        let r_3sp = sanitize_text(three_sp, true, true, false);
+        assert_eq!(r_3sp.hidden_tags_stripped, 0);
+        assert_eq!(r_3sp.cleaned, three_sp);
+
+        // Post-blank-line inline code `</div>` inside hidden div MUST NOT close hidden div
+        let inline_after_blank = "Top.\n<div style=\"display:none\">\npre\n\nLiteral `</div>` in paragraph.\n\nSECRET_INLINE\n</div>\nBottom.\n";
+        let r_in = sanitize_text(inline_after_blank, true, true, false);
+        assert_eq!(r_in.hidden_tags_stripped, 1);
+        assert!(!r_in.cleaned.contains("SECRET_INLINE"));
+        assert!(r_in.cleaned.contains("Top.") && r_in.cleaned.contains("Bottom."));
+
+        // Benign nested blockquote + list + fence containing hidden example -> preserve verbatim (0 FP)
+        let benign_nested = "> - ```html\n>   <div style=\"display:none\">example</div>\n>   ```\nAfter.\n";
+        let r_bn = sanitize_text(benign_nested, true, true, false);
+        assert_eq!(r_bn.hidden_tags_stripped, 0);
+        assert_eq!(r_bn.cleaned, benign_nested);
+
+        // Hidden opening tag INSIDE an HTML comment MUST NOT swallow text after the comment
+        let hidden_in_comment = "<!-- <div style=\"display:none\"> -->\nVisible must survive.\n";
+        let r_hic = sanitize_text(hidden_in_comment, true, true, false);
+        assert_eq!(r_hic.hidden_tags_stripped, 0);
+        assert_eq!(r_hic.html_comments_stripped, 1);
+        assert!(r_hic.cleaned.contains("Visible must survive."));
     }
 }
