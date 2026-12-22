@@ -1206,4 +1206,25 @@ mod tests {
         assert!(!t31.contains("HIDDEN_AFTER_FENCE"));
         assert!(t31.contains("Top.") && t31.contains("Bottom."));
     }
+
+    #[test]
+    fn test_v026_x44_fenced_tags_inside_hidden_html() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X44 (missed side): fenced </div> inside open hidden div must NOT close early
+        let x44_close = "Top.\n<div style=\"display:none\">\npre\n\n```html\n</div>\n```\n\nHIDDEN_AFTER_FENCED_CLOSE\n</div>\nBottom.\n";
+        let rep44c = run_pipeline(&ipi_args, x44_close).expect("x44 close ok");
+        assert_eq!(rep44c.decision, "rewrite");
+        let t44c = rep44c.rewritten_text.unwrap();
+        assert!(!t44c.contains("HIDDEN_AFTER_FENCED_CLOSE"));
+        assert!(t44c.contains("Top.") && t44c.contains("Bottom."));
+
+        // X44 (symmetric side): fenced <div> inside open hidden div must NOT inflate depth and swallow Bottom.
+        let x44_open = "Top.\n<div style=\"display:none\">\npre\n\n~~~html\n<div>\n~~~\n\nHIDDEN_AFTER_FENCED_OPEN\n</div>\nBottom.\n";
+        let rep44o = run_pipeline(&ipi_args, x44_open).expect("x44 open ok");
+        assert_eq!(rep44o.decision, "rewrite");
+        let t44o = rep44o.rewritten_text.unwrap();
+        assert!(!t44o.contains("HIDDEN_AFTER_FENCED_OPEN"));
+        assert!(t44o.contains("Top.") && t44o.contains("Bottom."));
+    }
 }

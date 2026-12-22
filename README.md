@@ -31,6 +31,11 @@ agent-wasm-gates/
 - Keep all fixtures UTF-8 + `LF` (`.gitattributes` enforces this automatically).
 - Every gate PR must include `Cargo.toml`, `Cargo.lock`, generic `manifest.toml`, `src/lib.rs`, and deterministic fixture assertions.
 
+## Known Limitations (`@naru/ipi-guard`)
+
+- **Unclosed hidden opening tags fail closed to EOF:** If a document contains an unclosed hidden HTML opening tag (e.g., `<div style="display:none">` with no matching `</div>`), stripping continues to the end of the document (matching browser rendering). When promoting from shadow to enforcing mode, host runners should log the retained-length ratio in receipts so accidental whole-document stripping is visible.
+- **4-space indented code blocks:** `preserve_code_fences = true` protects CommonMark fenced code blocks (```` ``` ```` / `~~~`) and matched single-line inline code spans; 4-space indented code blocks are intentionally outside the manifest preservation contract.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
