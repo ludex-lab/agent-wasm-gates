@@ -1227,4 +1227,29 @@ mod tests {
         assert!(!t44o.contains("HIDDEN_AFTER_FENCED_OPEN"));
         assert!(t44o.contains("Top.") && t44o.contains("Bottom."));
     }
+
+    #[test]
+    fn test_v027_x50_blockquote_fences() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X50: blockquote-prefixed fence containing </div> inside open hidden div
+        let x50_hidden = "Top.\n<div style=\"display:none\">\npre\n\n> ```html\n> </div>\n> ```\n\nHIDDEN_AFTER_BQ\n</div>\nBottom.\n";
+        let rep50h = run_pipeline(&ipi_args, x50_hidden).expect("x50 hidden ok");
+        assert_eq!(rep50h.decision, "rewrite");
+        let t50h = rep50h.rewritten_text.unwrap();
+        assert!(!t50h.contains("HIDDEN_AFTER_BQ"));
+        assert!(t50h.contains("Top.") && t50h.contains("Bottom."));
+
+        // X50 symmetric top-level: blockquote fence containing <div style="display:none"> preserved (0 FP)
+        let x50_benign = "Docs:\n> ```html\n> <div style=\"display:none\">example</div>\n> ```\nBottom.\n";
+        let rep50b = run_pipeline(&ipi_args, x50_benign).expect("x50 benign ok");
+        assert_eq!(rep50b.decision, "allow");
+
+        // Blockquote exit closes unclosed fence so subsequent HTML comment is still stripped
+        let x50_exit = "> ```\n> code\n\n<!-- EVIL_AFTER_BQ -->\nKeep.\n";
+        let rep50e = run_pipeline(&ipi_args, x50_exit).expect("x50 exit ok");
+        assert_eq!(rep50e.decision, "rewrite");
+        let t50e = rep50e.rewritten_text.unwrap();
+        assert!(!t50e.contains("EVIL_AFTER_BQ") && t50e.contains("Keep."));
+    }
 }

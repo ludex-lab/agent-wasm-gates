@@ -1,5 +1,5 @@
 name = "@naru/ipi-guard"
-version = "0.2.6"
+version = "0.2.7"
 description = "Sanitizes hidden HTML comments, display:none elements, and invisible/tag Unicode characters from tool outputs before they reach the model (Naru #197 / SPILLWAY)."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"

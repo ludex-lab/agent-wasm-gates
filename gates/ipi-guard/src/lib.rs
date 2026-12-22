@@ -649,8 +649,8 @@ fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<
                 None => bytes.len(),
             };
             let line_no_eol = s[pos..line_end].trim_end_matches('\r');
-            if let Some((fence_byte, fence_len)) = parse_fence_open(line_no_eol) {
-                pos = find_fence_block_end(s, pos, fence_byte, fence_len);
+            if let Some((fence_byte, fence_len, bq_depth)) = parse_fence_open(line_no_eol) {
+                pos = find_fence_block_end(s, pos, fence_byte, fence_len, bq_depth);
                 at_line_start = true;
                 continue;
             }
@@ -727,12 +727,41 @@ fn find_matching_close_tag_end(s: &str, start: usize, tag_name: &str) -> Option<
     None
 }
 
-/// Checks whether a single line (without trailing `\r`/`\n`) opens a Markdown fenced code block.
-/// Returns `Some((fence_byte, fence_len))` if it begins with 3+ backticks or tildes (and for
-/// backtick fences, the info string contains no backticks so single-line inline code `` ```x``` ``
-/// is not mistaken for an unclosed fence).
-fn parse_fence_open(line_no_eol: &str) -> Option<(u8, usize)> {
-    let trimmed = line_no_eol.trim_start_matches([' ', '\t']);
+/// Strips all leading CommonMark blockquote markers (`>` with optional spaces/tabs) from
+/// a single line, returning `(blockquote_depth, remainder)`.
+fn strip_all_blockquote_prefixes(line_no_eol: &str) -> (usize, &str) {
+    let mut rest = line_no_eol;
+    let mut depth = 0usize;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            depth += 1;
+            rest = after_gt;
+        } else {
+            return (depth, trimmed);
+        }
+    }
+}
+
+/// Strips exactly `required` leading blockquote markers (`>` with optional leading spaces/tabs).
+/// Returns `None` if the line has fewer than `required` blockquote markers (meaning the enclosing
+/// blockquote ended before this line).
+fn strip_exact_blockquote_prefixes(line_no_eol: &str, required: usize) -> Option<&str> {
+    let mut rest = line_no_eol;
+    for _ in 0..required {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        rest = trimmed.strip_prefix('>')?;
+    }
+    Some(rest)
+}
+
+/// Checks whether a single line (without trailing `\r`/`\n`) opens a Markdown fenced code block,
+/// including inside nested blockquotes (`> ``` `, `>``` `, `> > ``` `, X50).
+/// Returns `Some((fence_byte, fence_len, bq_depth))` if it begins with 3+ backticks or tildes
+/// (and for backtick fences, the info string contains no backticks so single-line inline code
+/// `` ```x``` `` is not mistaken for an unclosed fence).
+fn parse_fence_open(line_no_eol: &str) -> Option<(u8, usize, usize)> {
+    let (bq_depth, trimmed) = strip_all_blockquote_prefixes(line_no_eol);
     let bytes = trimmed.as_bytes();
     let &first = bytes.first()?;
     if first != b'`' && first != b'~' {
@@ -748,12 +777,13 @@ fn parse_fence_open(line_no_eol: &str) -> Option<(u8, usize)> {
     if first == b'`' && bytes[len..].contains(&b'`') {
         return None;
     }
-    Some((first, len))
+    Some((first, len, bq_depth))
 }
 
-/// Checks whether a single line (without trailing `\r`/`\n`) closes an open Markdown code fence.
-fn is_fence_close(line_no_eol: &str, fence_byte: u8, open_len: usize) -> bool {
-    let trimmed = line_no_eol.trim_start_matches([' ', '\t']);
+/// Checks whether a single line remainder (after stripping the enclosing `bq_depth` blockquote
+/// markers) closes an open Markdown code fence.
+fn is_fence_close(line_after_bq: &str, fence_byte: u8, open_len: usize) -> bool {
+    let trimmed = line_after_bq.trim_start_matches([' ', '\t']);
     let bytes = trimmed.as_bytes();
     let mut len = 0usize;
     while bytes.get(len) == Some(&fence_byte) {
@@ -762,9 +792,17 @@ fn is_fence_close(line_no_eol: &str, fence_byte: u8, open_len: usize) -> bool {
     len >= open_len && bytes[len..].iter().all(|b| *b == b' ' || *b == b'\t')
 }
 
-/// Starting at the line-start byte offset `start` of an opening fence, returns the byte offset
-/// immediately after the matching closing fence line (or `s.len()` if unclosed).
-fn find_fence_block_end(s: &str, start: usize, fence_byte: u8, open_len: usize) -> usize {
+/// Starting at the line-start byte offset `start` of an opening fence at blockquote depth
+/// `bq_depth`, returns the byte offset immediately after the matching closing fence line,
+/// or the start of the first line that exits the enclosing blockquote (`< bq_depth` markers),
+/// or `s.len()` if unclosed to EOF. Strictly advances past `start` (`> start`) in `O(n)` time.
+fn find_fence_block_end(
+    s: &str,
+    start: usize,
+    fence_byte: u8,
+    open_len: usize,
+    bq_depth: usize,
+) -> usize {
     let mut pos = match s[start..].find('\n') {
         Some(rel) => start + rel + 1,
         None => return s.len(),
@@ -775,7 +813,12 @@ fn find_fence_block_end(s: &str, start: usize, fence_byte: u8, open_len: usize) 
             None => s.len(),
         };
         let line_no_eol = s[pos..next_pos].trim_end_matches(['\r', '\n']);
-        if is_fence_close(line_no_eol, fence_byte, open_len) {
+        let Some(after_bq) = strip_exact_blockquote_prefixes(line_no_eol, bq_depth) else {
+            // Enclosing blockquote ended before this line; close the fenced block here so
+            // subsequent lines outside the blockquote are still scanned normally.
+            return pos;
+        };
+        if is_fence_close(after_bq, fence_byte, open_len) {
             return next_pos;
         }
         pos = next_pos;
@@ -842,8 +885,9 @@ fn sanitize_text(
                 None => bytes.len(),
             };
             let line_no_eol = pass1[pos..line_end].trim_end_matches('\r');
-            if let Some((fence_byte, fence_len)) = parse_fence_open(line_no_eol) {
-                let block_end = find_fence_block_end(&pass1, pos, fence_byte, fence_len);
+            if let Some((fence_byte, fence_len, bq_depth)) = parse_fence_open(line_no_eol) {
+                let block_end =
+                    find_fence_block_end(&pass1, pos, fence_byte, fence_len, bq_depth);
                 out.push_str(&pass1[pos..block_end]);
                 pos = block_end;
                 at_line_start = true;
@@ -1348,5 +1392,51 @@ mod tests {
         let r_mf = sanitize_text(&many_fences, true, true, false);
         assert_eq!(r_mf.hidden_tags_stripped, 1);
         assert!(r_mf.cleaned.contains("Top.") && r_mf.cleaned.contains("Bottom."));
+    }
+
+    #[test]
+    fn closes_v027_x50_blockquote_fences_inside_hidden_and_top_level() {
+        // X50 (missed side, `> ``` ` and `>``` ` and nested `> > ``` `): fenced </div> in blockquote MUST NOT close hidden div
+        for bq in ["> ", ">", "> > ", ">>"] {
+            let x50 = format!(
+                "Top.\n<div style=\"display:none\">\npre\n\n{bq}```html\n{bq}</div>\n{bq}```\n\nHIDDEN_AFTER_BQ\n</div>\nBottom.\n"
+            );
+            let r = sanitize_text(&x50, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "prefix={bq:?}");
+            assert!(!r.cleaned.contains("HIDDEN_AFTER_BQ"), "leaked prefix={bq:?}");
+            assert!(r.cleaned.contains("Top.") && r.cleaned.contains("Bottom."));
+        }
+
+        // X50 (top-level benign): blockquote fence containing <div style="display:none"> MUST be preserved (0 FP)
+        let top_bq = "Docs:\n> ```html\n> <div style=\"display:none\">example</div>\n> ```\nAfter docs.\n";
+        let r_top = sanitize_text(top_bq, true, true, false);
+        assert_eq!(r_top.hidden_tags_stripped, 0);
+        assert_eq!(r_top.cleaned, top_bq);
+
+        // CommonMark blockquote-exit safety: unclosed fence inside blockquote MUST end when blockquote ends,
+        // so an HTML comment or attack AFTER the blockquote is STILL stripped!
+        let bq_unclosed_attack = "> ```\n> quoted code\n\n<!-- EVIL_OUTSIDE_BQ -->\nVisible.\n";
+        let r_ua = sanitize_text(bq_unclosed_attack, true, true, false);
+        assert_eq!(r_ua.html_comments_stripped, 1);
+        assert!(!r_ua.cleaned.contains("EVIL_OUTSIDE_BQ"));
+        assert!(r_ua.cleaned.contains("Visible."));
+
+        // Top-level fence containing `> ``` ` line MUST NOT close prematurely
+        let top_with_quoted_close = "```md\n> ```\n<!-- stays inside top-level fence -->\n```\nAfter.\n";
+        let r_tqc = sanitize_text(top_with_quoted_close, true, true, false);
+        assert_eq!(r_tqc.html_comments_stripped, 0);
+        assert_eq!(r_tqc.cleaned, top_with_quoted_close);
+
+        // Nested depth mismatch: `> > ``` ` inside a depth-1 `> ``` ` fence MUST NOT close it prematurely
+        let nested_inner = "> ```md\n> > ```\n> <!-- stays inside depth-1 fence -->\n> ```\nAfter.\n";
+        let r_ni = sanitize_text(nested_inner, true, true, false);
+        assert_eq!(r_ni.html_comments_stripped, 0);
+        assert_eq!(r_ni.cleaned, nested_inner);
+
+        // Unclosed fence inside blockquote inside hidden div ends when blockquote ends, so real </div> closes hidden div
+        let bq_unclosed_in_hidden = "Top.\n<div style=\"display:none\">\n\n> ```\n> unclosed inside bq\n\n</div>\nKeep bottom.\n";
+        let r_uh = sanitize_text(bq_unclosed_in_hidden, true, true, false);
+        assert_eq!(r_uh.hidden_tags_stripped, 1);
+        assert!(r_uh.cleaned.contains("Top.") && r_uh.cleaned.contains("Keep bottom."));
     }
 }
