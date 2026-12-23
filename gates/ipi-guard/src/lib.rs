@@ -945,18 +945,24 @@ fn is_p_closing_start_tag(tag_name: &str) -> bool {
     )
 }
 
-/// Ancestor block end tags that implicitly close an open `<p>` element (X104).
+/// Ancestor block end tags that implicitly close an open `<p>` element (WHATWG HTML5 §13.2.6.4.7,
+/// X104 / X116 / X140). Only honored when the matching ancestor tag is actually open in `outer_open_tags`.
 fn is_p_closing_end_tag(tag_name: &str) -> bool {
     matches!(
         tag_name.to_ascii_lowercase().as_str(),
         "address"
+            | "applet"
             | "article"
             | "aside"
             | "blockquote"
             | "body"
+            | "button"
+            | "caption"
+            | "center"
             | "dd"
             | "details"
             | "dialog"
+            | "dir"
             | "div"
             | "dl"
             | "dt"
@@ -965,16 +971,27 @@ fn is_p_closing_end_tag(tag_name: &str) -> bool {
             | "figure"
             | "footer"
             | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
             | "header"
             | "hgroup"
             | "html"
             | "li"
+            | "listing"
             | "main"
+            | "marquee"
             | "menu"
             | "nav"
+            | "object"
             | "ol"
+            | "pre"
             | "search"
             | "section"
+            | "summary"
             | "table"
             | "tbody"
             | "td"
@@ -2719,5 +2736,52 @@ mod tests {
         let r130li = sanitize_text(x130_li, true, true, false);
         assert_eq!(r130li.html_comments_stripped, 0);
         assert_eq!(r130li.cleaned, x130_li);
+    }
+
+    #[test]
+    fn closes_v035_pre_ancestor_closes_hidden_p_x116_x140() {
+        // X116: `<pre>` + hidden `<p>` + blank line + `</pre>` (no `</p>`) -> strip secret across blank line, preserve `</pre>` and trailing visible text
+        let x116_no_close_p = "<pre><p style=\"display:none\">S1\n\nSECRET_X116_EOF</pre>\nVisible after pre.\n";
+        let r1 = sanitize_text(x116_no_close_p, true, true, false);
+        assert_eq!(r1.hidden_tags_stripped, 1);
+        assert!(!r1.cleaned.contains("SECRET_X116_EOF"));
+        assert!(r1.cleaned.contains("</pre>") && r1.cleaned.contains("Visible after pre."));
+
+        // v0.3.3 contrast (no blank line) and single-line form
+        for case in [
+            "<pre>\n<p style=\"display:none\">SECRET_NOBLANK\n</pre>\nVisible no blank.\n",
+            "<pre><p style=\"display:none\">SECRET_ONELINE</pre>Visible oneline.\n",
+        ] {
+            let r = sanitize_text(case, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "case={case:?}");
+            assert!(!r.cleaned.contains("SECRET_"), "leaked in {case:?}");
+            assert!(r.cleaned.contains("</pre>") && r.cleaned.contains("Visible"), "over-stripped in {case:?}");
+        }
+
+        // X140: blockquote (`>`) and list-item (`-`) wrapped `<pre><p hidden>...</pre>`
+        let x140_bq = "> <pre>\n> <p style=\"display:none\">S1\n>\n> SECRET_BQ\n> </pre>\n\nVisible after bq.\n";
+        let rbq = sanitize_text(x140_bq, true, true, false);
+        assert_eq!(rbq.hidden_tags_stripped, 1);
+        assert!(!rbq.cleaned.contains("SECRET_BQ"));
+        assert!(rbq.cleaned.contains("</pre>") && rbq.cleaned.contains("Visible after bq."));
+
+        let x140_li = "- <pre>\n  <p style=\"display:none\">S1\n\n  SECRET_LI\n  </pre>\n\n  Visible after li.\n";
+        let rli = sanitize_text(x140_li, true, true, false);
+        assert_eq!(rli.hidden_tags_stripped, 1);
+        assert!(!rli.cleaned.contains("SECRET_LI"));
+        assert!(rli.cleaned.contains("</pre>") && rli.cleaned.contains("Visible after li."));
+
+        // Negative contrast: unmatched `</pre>` (no outer `<pre>`) MUST NOT prematurely close hidden `<p>`!
+        let unmatched = "<div><p style=\"display:none\">S1</pre>SECRET_UNMATCHED</div>Visible after div.\n";
+        let ru = sanitize_text(unmatched, true, true, false);
+        assert_eq!(ru.hidden_tags_stripped, 1);
+        assert!(!ru.cleaned.contains("SECRET_UNMATCHED"));
+        assert!(ru.cleaned.contains("Visible after div."));
+
+        let already_closed = "<pre>ok</pre><p style=\"display:none\">S1</pre>SECRET_CLOSED</p>Visible.\n";
+        let rc = sanitize_text(already_closed, true, true, false);
+        assert_eq!(rc.hidden_tags_stripped, 1);
+        assert!(!rc.cleaned.contains("SECRET_CLOSED"));
+        assert!(rc.cleaned.contains("Visible."));
     }
 }
