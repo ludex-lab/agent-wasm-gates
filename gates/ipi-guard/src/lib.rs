@@ -1071,9 +1071,116 @@ fn is_p_button_scope_barrier(tag_name: &str) -> bool {
     )
 }
 
+/// WHATWG HTML5 §13.2.4.2 scope barriers for `outer_open_tags` reverse lookup (X174 / X175).
+#[derive(Copy, Clone)]
+enum HtmlScopeKind {
+    /// General "in scope" (`<p>`, `<h1>..<h6>`, `<div>`, `<dd>`, `<dt>`, etc.)
+    General,
+    /// "in list item scope" (`<ul>`, `<ol>`, `<menu>` closing `<li>`)
+    ListItem,
+    /// "in table scope" (`<table>`, `<tr>`, `<thead>`, `<tbody>`, `<tfoot>` closing cells/rows)
+    Table,
+}
+
+fn is_scope_barrier(tag_lower: &str, scope: HtmlScopeKind) -> bool {
+    match scope {
+        HtmlScopeKind::General => matches!(
+            tag_lower,
+            "applet"
+                | "caption"
+                | "html"
+                | "table"
+                | "td"
+                | "th"
+                | "marquee"
+                | "object"
+                | "template"
+                | "svg"
+                | "math"
+        ),
+        HtmlScopeKind::ListItem => {
+            is_scope_barrier(tag_lower, HtmlScopeKind::General)
+                || matches!(tag_lower, "ol" | "ul")
+        }
+        HtmlScopeKind::Table => matches!(tag_lower, "html" | "table" | "template"),
+    }
+}
+
+/// Fail-closed backstop (Cody 2 Round 15 §3): before closing an optional-close hidden element
+/// (`<p>`, `<li>`, `<td>`, `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>`) implicitly at an ancestor
+/// end tag, scan the remainder of the same HTML block / container for an UNMATCHED explicit
+/// closing tag `</tag_lower>`. Well-formed `<tag_lower>...</tag_lower>` pairs increment/decrement
+/// `nested_same` and do NOT trigger the backstop (0 FP on well-formed HTML), while broken HTML
+/// or adoption-agency mismatches (`...</div>SECRET</p>`) fail closed through `</tag_lower>`.
+fn find_unmatched_explicit_close_ahead(
+    s: &str,
+    start: usize,
+    limit: usize,
+    tag_lower: &str,
+    code_ranges: &[Range<usize>],
+) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = start;
+    let mut nested_same = 0usize;
+    while pos < limit {
+        if let Some(end) = code_range_end_at(code_ranges, pos) {
+            pos = end;
+            continue;
+        }
+        let Some(rel) = s[pos..limit].find('<') else {
+            return None;
+        };
+        let lt = pos + rel;
+        if let Some(end) = code_range_end_at(code_ranges, lt) {
+            pos = end;
+            continue;
+        }
+        if s[lt..].starts_with("<!--") {
+            let Some(ce) = find_html_comment_end_skipping_code(s, lt + 4, code_ranges) else {
+                return None;
+            };
+            pos = ce;
+            continue;
+        }
+        if bytes.get(lt + 1) == Some(&b'/')
+            || bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
+        {
+            let Some(t) = scan_html_tag(s, lt) else {
+                return None;
+            };
+            let tlow = t.tag_name.to_ascii_lowercase();
+            if t.is_end_tag {
+                if tlow == tag_lower {
+                    if nested_same == 0 {
+                        return Some(t.end);
+                    }
+                    nested_same -= 1;
+                }
+                pos = t.end;
+                continue;
+            }
+            if tlow == "script" {
+                pos = find_script_close_end(s, t.end).unwrap_or(limit);
+                continue;
+            }
+            if is_html_raw_or_rcdata_element(&tlow) {
+                pos = find_rawtext_close_end(s, t.end, &tlow).unwrap_or(limit);
+                continue;
+            }
+            if tlow == tag_lower {
+                nested_same += 1;
+            }
+            pos = t.end;
+            continue;
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
 /// Finds the byte offset immediately after the matching closing tag `</tag_name>` (or the byte
 /// offset right BEFORE an implicit HTML5 optional-close boundary for `<p>`, `<li>`, `<td>`,
-/// `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>` — X104/X116/X117/X118).
+/// `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>` — X104/X116/X117/X118/X174/X175).
 /// Strictly linear-time `O(n log k)`.
 fn find_matching_close_tag_end(
     s: &str,
@@ -1110,15 +1217,44 @@ fn find_matching_close_tag_end(
     let mut nested_list_depth = 0usize;
     let mut nested_table_depth = 0usize;
     let mut nested_dl_depth = 0usize;
+    let mut backstop_cache: Option<(usize, Option<usize>)> = None;
 
-    let is_outer_open_at = |name: &str, cur_pos: usize| {
-        outer_open_tags.iter().any(|(t, ce)| {
-            let alive = ce.map_or(true, |end| cur_pos < end);
-            alive && (t == name || (is_heading_tag(name) && is_heading_tag(t)))
-        })
+    // Reverse scan of `outer_open_tags` honoring WHATWG HTML5 §13.2.4.2 scope barriers (X174 / X175):
+    // match target first, stop immediately if a scope barrier is reached before target.
+    let is_outer_open_in_scope = |name: &str, cur_pos: usize, scope: HtmlScopeKind| {
+        for (t, ce) in outer_open_tags.iter().rev() {
+            if ce.is_some_and(|end| cur_pos >= end) {
+                continue;
+            }
+            if t == name || (is_heading_tag(name) && is_heading_tag(t)) {
+                return true;
+            }
+            if is_scope_barrier(t, scope) {
+                return false;
+            }
+        }
+        false
     };
 
     let bound_end = hidden_container_end.unwrap_or(bytes.len()).min(bytes.len());
+
+    let mut has_backstop_close = |lt: usize, after_end: usize| -> bool {
+        let b_bound = code_range_end_at(&cm.html_block_ranges, lt)
+            .unwrap_or_else(|| {
+                find_blank_line_offset(s, after_end, bound_end)
+                    .filter(|&bl| code_range_end_at(&cm.type1_html_ranges, bl).is_none())
+                    .unwrap_or(bound_end)
+            })
+            .min(bound_end);
+        if let Some((cached_bound, cached_res)) = backstop_cache {
+            if cached_bound == b_bound {
+                return cached_res.is_some_and(|u| after_end < u);
+            }
+        }
+        let res = find_unmatched_explicit_close_ahead(s, after_end, b_bound, &tag_lower, code_ranges);
+        backstop_cache = Some((b_bound, res));
+        res.is_some()
+    };
 
     while pos < bound_end {
         if let Some(end) = code_range_end_at(code_ranges, pos) {
@@ -1187,17 +1323,23 @@ fn find_matching_close_tag_end(
                     pos = tag.end;
                     continue;
                 }
-                // Optional-close ancestor end-tag boundaries (X104 / X118 / X154 / X159):
-                // ONLY close when the ancestor tag was genuinely opened in `outer_open_tags`
-                // and its CommonMark container is still active at `lt`.
+                // Optional-close ancestor end-tag boundaries (X104 / X118 / X154 / X159 / X174 / X175):
+                // 1) Ancestor must be genuinely open IN SCOPE (HTML5 §13.2.4.2 scope barriers)
+                //    and within an active CommonMark container.
+                // 2) Fail-closed backstop: if an unmatched explicit `</tag_lower>` follows later
+                //    in the same HTML block, keep stripping through that explicit closing tag!
                 if depth == 1 && p_scope_depth == 0 {
-                    if is_p && is_p_closing_end_tag(&tlow) && is_outer_open_at(&tlow, lt) {
-                        return Some(lt);
+                    let mut should_close = false;
+                    if is_p
+                        && is_p_closing_end_tag(&tlow)
+                        && is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::General)
+                    {
+                        should_close = true;
                     }
                     if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
                         if nested_list_depth == 0 {
-                            if is_outer_open_at(&tlow, lt) {
-                                return Some(lt);
+                            if is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::ListItem) {
+                                should_close = true;
                             }
                         } else {
                             nested_list_depth -= 1;
@@ -1205,8 +1347,8 @@ fn find_matching_close_tag_end(
                     }
                     if (is_cell || is_tr) && tlow == "table" {
                         if nested_table_depth == 0 {
-                            if is_outer_open_at("table", lt) {
-                                return Some(lt);
+                            if is_outer_open_in_scope("table", lt, HtmlScopeKind::Table) {
+                                should_close = true;
                             }
                         } else {
                             nested_table_depth -= 1;
@@ -1215,21 +1357,21 @@ fn find_matching_close_tag_end(
                     if is_cell
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "tr" | "thead" | "tbody" | "tfoot")
-                        && is_outer_open_at(&tlow, lt)
+                        && is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::Table)
                     {
-                        return Some(lt);
+                        should_close = true;
                     }
                     if is_tr
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "thead" | "tbody" | "tfoot")
-                        && is_outer_open_at(&tlow, lt)
+                        && is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::Table)
                     {
-                        return Some(lt);
+                        should_close = true;
                     }
                     if is_dl_item && tlow == "dl" {
                         if nested_dl_depth == 0 {
-                            if is_outer_open_at("dl", lt) {
-                                return Some(lt);
+                            if is_outer_open_in_scope("dl", lt, HtmlScopeKind::General) {
+                                should_close = true;
                             }
                         } else {
                             nested_dl_depth -= 1;
@@ -1237,8 +1379,11 @@ fn find_matching_close_tag_end(
                     }
                     if is_option
                         && matches!(tlow.as_str(), "select" | "optgroup")
-                        && is_outer_open_at(&tlow, lt)
+                        && is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::General)
                     {
+                        should_close = true;
+                    }
+                    if should_close && !has_backstop_close(lt, tag.end) {
                         return Some(lt);
                     }
                 }
@@ -2881,5 +3026,49 @@ mod tests {
         let r8 = sanitize_text(x165_div, true, true, false);
         assert_eq!(r8.html_comments_stripped, 0);
         assert_eq!(r8.cleaned, x165_div);
+    }
+
+    #[test]
+    fn closes_v037_x174_x175_scope_barriers_and_fail_closed_backstop() {
+        // X175: `<td>` is a general scope barrier; `</div>` inside `<td><p hidden>` MUST NOT close `<p>`
+        let x175 = "<div><table><tr><td><p style=\"display:none\">a</div>SECRET_X175</p></td></tr></table></div>Visible.\n";
+        let r1 = sanitize_text(x175, true, true, false);
+        assert_eq!(r1.hidden_tags_stripped, 1);
+        assert!(!r1.cleaned.contains("SECRET_X175") && r1.cleaned.contains("Visible."));
+
+        // X174: `<marquee>` is a general scope barrier; `</h2>` inside `<h1><marquee><p hidden>` MUST NOT close `<p>`
+        let x174 = "<h1><marquee><p style=\"display:none\">a</h2>SECRET_X174</p></marquee></h1>Visible.\n";
+        let r2 = sanitize_text(x174, true, true, false);
+        assert_eq!(r2.hidden_tags_stripped, 1);
+        assert!(!r2.cleaned.contains("SECRET_X174") && r2.cleaned.contains("Visible."));
+
+        // List-item scope barrier (`<ul><ol><li hidden>...</ul>SECRET</li>`) & table scope barrier
+        let list_scope = "<ul><ol><li style=\"display:none\">a</ul>SECRET_LI_SCOPE</li></ol></ul>Visible.\n";
+        let r3 = sanitize_text(list_scope, true, true, false);
+        assert_eq!(r3.hidden_tags_stripped, 1);
+        assert!(!r3.cleaned.contains("SECRET_LI_SCOPE") && r3.cleaned.contains("Visible."));
+
+        let tbl_scope = "<table><tr><td><table><td style=\"display:none\">a</tr>SECRET_TBL_SCOPE</td></table></td></tr></table>Visible.\n";
+        let r4 = sanitize_text(tbl_scope, true, true, false);
+        assert_eq!(r4.hidden_tags_stripped, 1);
+        assert!(!r4.cleaned.contains("SECRET_TBL_SCOPE") && r4.cleaned.contains("Visible."));
+
+        // Fail-closed backstop on broken HTML / adoption-agency (`<div><b><p hidden>a</div>SECRET</p></b>`)
+        let backstop_broken = "<div><b><p style=\"display:none\">a</div>SECRET_BACKSTOP</p></b>Visible.\n";
+        let r5 = sanitize_text(backstop_broken, true, true, false);
+        assert_eq!(r5.hidden_tags_stripped, 1);
+        assert!(!r5.cleaned.contains("SECRET_BACKSTOP") && r5.cleaned.contains("Visible."));
+
+        // Positive contrast (0 FP on well-formed HTML with following `<p>Visible</p>`!)
+        let well_formed = "<table><tr><td><p style=\"display:none\">SECRET_WF</td><td><p>Visible cell</p></td></tr></table>\n";
+        let r6 = sanitize_text(well_formed, true, true, false);
+        assert_eq!(r6.hidden_tags_stripped, 1);
+        assert!(!r6.cleaned.contains("SECRET_WF") && r6.cleaned.contains("<p>Visible cell</p>"));
+
+        // `<button>` is NOT a general scope barrier -> `</div>` DOES close `<p>` when no unmatched `</p>` follows
+        let btn_ok = "<div><button><p style=\"display:none\">SECRET_BTN</div>Visible after btn.\n";
+        let r7 = sanitize_text(btn_ok, true, true, false);
+        assert_eq!(r7.hidden_tags_stripped, 1);
+        assert!(!r7.cleaned.contains("SECRET_BTN") && r7.cleaned.contains("Visible after btn."));
     }
 }
