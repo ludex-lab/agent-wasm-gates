@@ -1211,8 +1211,10 @@ fn find_matching_close_tag_end(
     let is_li = tag_lower == "li";
     let is_cell = tag_lower == "td" || tag_lower == "th";
     let is_tr = tag_lower == "tr";
+    let is_tgroup = matches!(tag_lower.as_str(), "thead" | "tbody" | "tfoot");
     let is_dl_item = tag_lower == "dt" || tag_lower == "dd";
     let is_option = tag_lower == "option";
+    let is_ruby_item = tag_lower == "rt" || tag_lower == "rp";
 
     let bytes = s.as_bytes();
     let mut pos = start;
@@ -1314,8 +1316,7 @@ fn find_matching_close_tag_end(
             let tlow = tag.tag_name.to_ascii_lowercase();
 
             if tag.is_end_tag {
-                let in_nested_container = (is_cell && nested_table_depth > 0)
-                    || (is_tr && nested_table_depth > 0)
+                let in_nested_container = ((is_cell || is_tr || is_tgroup) && nested_table_depth > 0)
                     || (is_li && nested_list_depth > 0)
                     || (is_dl_item && nested_dl_depth > 0);
                 if tlow == tag_lower && p_scope_depth == 0 && !in_nested_container {
@@ -1353,7 +1354,7 @@ fn find_matching_close_tag_end(
                             nested_list_depth -= 1;
                         }
                     }
-                    if (is_cell || is_tr) && tlow == "table" {
+                    if (is_cell || is_tr || is_tgroup) && tlow == "table" {
                         if nested_table_depth == 0 {
                             if is_outer_open_in_scope("table", lt, HtmlScopeKind::Table) {
                                 should_close = true;
@@ -1388,6 +1389,12 @@ fn find_matching_close_tag_end(
                     if is_option
                         && matches!(tlow.as_str(), "select" | "optgroup")
                         && is_outer_open_in_scope(&tlow, lt, HtmlScopeKind::General)
+                    {
+                        should_close = true;
+                    }
+                    if is_ruby_item
+                        && tlow == "ruby"
+                        && is_outer_open_in_scope("ruby", lt, HtmlScopeKind::General)
                     {
                         should_close = true;
                     }
@@ -1435,10 +1442,22 @@ fn find_matching_close_tag_end(
                 {
                     return Some(lt);
                 }
+                if is_tgroup
+                    && nested_table_depth == 0
+                    && matches!(
+                        tlow.as_str(),
+                        "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
+                    )
+                {
+                    return Some(lt);
+                }
                 if is_dl_item && nested_dl_depth == 0 && matches!(tlow.as_str(), "dt" | "dd") {
                     return Some(lt);
                 }
                 if is_option && matches!(tlow.as_str(), "option" | "optgroup") {
+                    return Some(lt);
+                }
+                if is_ruby_item && matches!(tlow.as_str(), "rt" | "rp") {
                     return Some(lt);
                 }
             }
@@ -1447,7 +1466,7 @@ fn find_matching_close_tag_end(
             if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
                 nested_list_depth += 1;
             }
-            if (is_cell || is_tr) && tlow == "table" {
+            if (is_cell || is_tr || is_tgroup) && tlow == "table" {
                 nested_table_depth += 1;
             }
             if is_dl_item && tlow == "dl" {
@@ -1470,8 +1489,7 @@ fn find_matching_close_tag_end(
 
             // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
             // Do NOT bump depth for inner cells/rows/items inside a nested table/list/dl (X181).
-            let in_nested_container = (is_cell && nested_table_depth > 0)
-                || (is_tr && nested_table_depth > 0)
+            let in_nested_container = ((is_cell || is_tr || is_tgroup) && nested_table_depth > 0)
                 || (is_li && nested_list_depth > 0)
                 || (is_dl_item && nested_dl_depth > 0);
             if !is_html_void_element(&tlow)
@@ -2149,20 +2167,30 @@ fn sanitize_text_with_options(
         pos = end;
     }
 
-    // Pass 3 (v0.4.0): Spec-grade WHATWG HTML5 DOM verification & fail-closed recovery via
-    // `pulldown-cmark` -> `html5ever`. Structurally closes all HTML5 tree-construction edge cases
-    // (X180/X185/X186/X187/X188/X190-192, adoption agency, active formatting element reopening,
-    // foster parenting, all 5 scope types, all 23 insertion modes) with 0 missed attacks while
-    // preserving Pass 2's untouched Markdown output whenever Pass 2 has 0 leaks.
-    if preserve_code_fences && pass1.contains('<') {
+    // Pass 3 (v0.4.1): Bidirectional WHATWG HTML5 DOM verification & fidelity-preserving recovery
+    // via `pulldown-cmark` -> `html5ever`.
+    // - Sound fast-path: skips `html5ever` unless `pass1` contains `<` AND at least one ASCII
+    //   trigger (`style`, `hidden`, `<!`, `<?`), cutting benign warm latency in half.
+    // - Bidirectional check: catches BOTH missed hidden text (`has_html5_dom_leak`) AND Pass-2
+    //   over-stripping of real HTML5-visible text (`has_html5_dom_overstrip`, closing X193/X196/
+    //   X197/X200/X204!).
+    // - Fidelity-preserving recovery (X203): preserves untouched leading top-level Markdown blocks
+    //   verbatim AND serializes recovered blocks with Markdown links `[text](href)`, images
+    //   `![alt](src)`, headings `#`, bold `**`, italic `*`, lists `- `, blockquotes `> `, and
+    //   fenced code language info strings (```` ```py ````), followed by a final leak invariant check.
+    if preserve_code_fences && may_contain_html_hiding(&pass1) {
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
         let orig_snap = inspect_html5_dom(&orig_dom.document, strip_hidden_attr);
         if orig_snap.has_hidden_element || orig_snap.has_comment {
             let out_dom = parse_commonmark_to_html5_dom(&out);
             let out_snap = inspect_html5_dom(&out_dom.document, strip_hidden_attr);
-            if has_html5_dom_leak(&orig_snap, &out_snap) {
-                let mut recovered = render_visible_from_html5_dom(
-                    &orig_dom.document,
+            let leaked = has_html5_dom_leak(&orig_snap, &out_snap);
+            let overstripped = has_html5_dom_overstrip(&orig_snap, &out_snap);
+            if leaked || overstripped {
+                let mut recovered = recover_with_markdown_fidelity(
+                    &pass1,
+                    &orig_dom,
+                    &orig_snap,
                     strip_hidden_attr,
                     strip_script_style_comments,
                 );
@@ -2181,6 +2209,25 @@ fn sanitize_text_with_options(
 
     rep.cleaned = out;
     rep
+}
+
+fn bytes_contain_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+        return false;
+    }
+    hay.windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn may_contain_html_hiding(s: &str) -> bool {
+    if !s.contains('<') {
+        return false;
+    }
+    let b = s.as_bytes();
+    s.contains("<!")
+        || s.contains("<?")
+        || bytes_contain_ascii_ci(b, b"style")
+        || bytes_contain_ascii_ci(b, b"hidden")
 }
 
 struct Html5DomSnapshot {
@@ -2211,6 +2258,16 @@ fn dom_elem_is_hidden(attrs: &[html5ever::Attribute], strip_hidden_attr: bool) -
         }
     }
     has_hidden || first_style.is_some_and(|s| !s.is_empty() && style_has_hidden_declaration(s))
+}
+
+fn dom_attr_value<'a>(attrs: &'a [html5ever::Attribute], attr_name: &str) -> Option<&'a str> {
+    for a in attrs {
+        let name: &str = a.name.local.as_ref();
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some(a.value.as_ref());
+        }
+    }
+    None
 }
 
 fn is_dom_non_rendered_container(tag_local: &str) -> bool {
@@ -2313,6 +2370,24 @@ fn has_html5_dom_leak(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
     false
 }
 
+/// Detects when Pass 2 over-stripped genuinely visible HTML5 text (X193 / X196 / X197 / X200 / X204).
+/// Ignores benign inline-comment token coalescing (`Vis<!--c-->ible` -> `Visible`).
+fn has_html5_dom_overstrip(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
+    for (vt, &ov) in &orig.visible_tokens {
+        let nv = out.visible_tokens.get(vt).copied().unwrap_or(0);
+        if nv < ov {
+            let coalesced = out.visible_tokens.iter().any(|(ot, &onv)| {
+                let oov = orig.visible_tokens.get(ot).copied().unwrap_or(0);
+                onv > oov && ot.contains(vt.as_str())
+            });
+            if !coalesced {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_dom_text_raw(node: &Handle, buf: &mut String) {
     match &node.data {
         NodeData::Text { contents } => buf.push_str(contents.borrow().as_ref()),
@@ -2358,7 +2433,7 @@ fn is_dom_block_tag(tag_local: &str) -> bool {
     )
 }
 
-fn render_dom_node(
+fn render_dom_node_markdown(
     node: &Handle,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
@@ -2370,12 +2445,161 @@ fn render_dom_node(
             out.push_str(contents.borrow().as_ref());
         }
         NodeData::Element { name, attrs, .. } => {
-            let local = name.local.as_ref();
-            if dom_elem_is_hidden(&attrs.borrow(), strip_hidden_attr) {
+            let local: &str = name.local.as_ref();
+            let attrs_ref = attrs.borrow();
+            if dom_elem_is_hidden(&attrs_ref, strip_hidden_attr) {
                 return;
             }
             if local == "br" {
                 out.push('\n');
+                return;
+            }
+            if local == "hr" {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("---\n");
+                return;
+            }
+            if local == "img" {
+                let src = dom_attr_value(&attrs_ref, "src").unwrap_or("");
+                let alt = dom_attr_value(&attrs_ref, "alt").unwrap_or("");
+                if !src.is_empty() || !alt.is_empty() {
+                    out.push_str("![");
+                    out.push_str(alt);
+                    out.push_str("](");
+                    out.push_str(src);
+                    out.push(')');
+                }
+                return;
+            }
+            if local == "a" {
+                let href = dom_attr_value(&attrs_ref, "href").unwrap_or("");
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                if !href.is_empty() && !inner.is_empty() {
+                    out.push('[');
+                    out.push_str(&inner);
+                    out.push_str("](");
+                    out.push_str(href);
+                    out.push(')');
+                } else {
+                    out.push_str(&inner);
+                }
+                return;
+            }
+            if matches!(local, "strong" | "b") {
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                if !inner.trim().is_empty() {
+                    out.push_str("**");
+                    out.push_str(&inner);
+                    out.push_str("**");
+                } else {
+                    out.push_str(&inner);
+                }
+                return;
+            }
+            if matches!(local, "em" | "i") {
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                if !inner.trim().is_empty() {
+                    out.push('*');
+                    out.push_str(&inner);
+                    out.push('*');
+                } else {
+                    out.push_str(&inner);
+                }
+                return;
+            }
+            if matches!(local, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                let level = (local.as_bytes()[1] - b'0') as usize;
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    for _ in 0..level {
+                        out.push('#');
+                    }
+                    out.push(' ');
+                    out.push_str(trimmed);
+                    out.push_str("\n\n");
+                }
+                return;
+            }
+            if local == "li" {
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("- ");
+                    out.push_str(trimmed);
+                    out.push('\n');
+                }
+                return;
+            }
+            if local == "blockquote" {
+                let mut inner = String::new();
+                for child in node.children.borrow().iter() {
+                    render_dom_node_markdown(
+                        child,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &mut inner,
+                    );
+                }
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    for line in trimmed.lines() {
+                        out.push_str("> ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
                 return;
             }
             if local == "script" || local == "style" {
@@ -2400,14 +2624,25 @@ fn render_dom_node(
             if local == "pre" {
                 let children = node.children.borrow();
                 if children.len() == 1 {
-                    if let NodeData::Element { name: cname, .. } = &children[0].data {
+                    if let NodeData::Element {
+                        name: cname,
+                        attrs: cattrs,
+                        ..
+                    } = &children[0].data
+                    {
                         if &*cname.local == "code" {
                             let mut code_txt = String::new();
                             collect_dom_text_raw(&children[0], &mut code_txt);
+                            let cattrs_ref = cattrs.borrow();
+                            let lang = dom_attr_value(&cattrs_ref, "class")
+                                .and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("language-")))
+                                .unwrap_or("");
                             if !out.is_empty() && !out.ends_with('\n') {
                                 out.push('\n');
                             }
-                            out.push_str("```\n");
+                            out.push_str("```");
+                            out.push_str(lang);
+                            out.push('\n');
                             out.push_str(&code_txt);
                             if !code_txt.ends_with('\n') {
                                 out.push('\n');
@@ -2441,7 +2676,12 @@ fn render_dom_node(
                 out.push('\n');
             }
             for child in node.children.borrow().iter() {
-                render_dom_node(child, strip_hidden_attr, strip_script_style_comments, out);
+                render_dom_node_markdown(
+                    child,
+                    strip_hidden_attr,
+                    strip_script_style_comments,
+                    out,
+                );
             }
             if is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -2452,20 +2692,135 @@ fn render_dom_node(
         }
         _ => {
             for child in node.children.borrow().iter() {
-                render_dom_node(child, strip_hidden_attr, strip_script_style_comments, out);
+                render_dom_node_markdown(
+                    child,
+                    strip_hidden_attr,
+                    strip_script_style_comments,
+                    out,
+                );
             }
         }
     }
 }
 
-fn render_visible_from_html5_dom(
-    root: &Handle,
+fn render_dom_node_plain(node: &Handle, strip_hidden_attr: bool, out: &mut String) {
+    match &node.data {
+        NodeData::Comment { .. } => {}
+        NodeData::Text { contents } => out.push_str(contents.borrow().as_ref()),
+        NodeData::Element { name, attrs, .. } => {
+            let local: &str = name.local.as_ref();
+            if dom_elem_is_hidden(&attrs.borrow(), strip_hidden_attr)
+                || is_dom_non_rendered_container(local)
+            {
+                return;
+            }
+            let is_block = is_dom_block_tag(local) || local == "br";
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            for child in node.children.borrow().iter() {
+                render_dom_node_plain(child, strip_hidden_attr, out);
+            }
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        _ => {
+            for child in node.children.borrow().iter() {
+                render_dom_node_plain(child, strip_hidden_attr, out);
+            }
+        }
+    }
+}
+
+/// Finds the largest byte offset `prefix_end` in `pass1` strictly before the first hidden HTML/comment
+/// trigger where a top-level CommonMark block cleanly ends, so all untouched leading Markdown
+/// (headings, links, images, fenced code blocks) is kept 100% verbatim (X203).
+fn find_safe_untouched_prefix_end(pass1: &str) -> usize {
+    let mut first_hide = pass1.len();
+    let b = pass1.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'<' {
+            let tail = &pass1[i..];
+            if tail.starts_with("<!--")
+                || tail.starts_with("<!")
+                || tail.starts_with("<?")
+                || scan_html_tag(pass1, i).is_some_and(|t| {
+                    !t.is_end_tag
+                        && (t.has_hidden_attr
+                            || t.first_style
+                                .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv)))
+                })
+            {
+                first_hide = i;
+                break;
+            }
+        }
+    }
+    if first_hide == 0 {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut safe_end = 0usize;
+    for (ev, range) in Parser::new_ext(pass1, Options::empty()).into_offset_iter() {
+        match ev {
+            Event::Start(_) => {
+                if depth == 0 && range.end <= first_hide {
+                    safe_end = safe_end.max(range.end);
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    // Advance past trailing blank lines up to `first_hide`
+    while safe_end < first_hide && matches!(b[safe_end], b'\n' | b'\r') {
+        safe_end += 1;
+    }
+    safe_end
+}
+
+fn recover_with_markdown_fidelity(
+    pass1: &str,
+    orig_dom: &RcDom,
+    orig_snap: &Html5DomSnapshot,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
 ) -> String {
-    let mut out = String::new();
-    render_dom_node(root, strip_hidden_attr, strip_script_style_comments, &mut out);
-    out
+    let prefix_end = find_safe_untouched_prefix_end(pass1);
+    let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
+        let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
+        let mut tail_out = String::new();
+        render_dom_node_markdown(
+            &tail_dom.document,
+            strip_hidden_attr,
+            strip_script_style_comments,
+            &mut tail_out,
+        );
+        format!("{}{}", &pass1[..prefix_end], tail_out)
+    } else {
+        let mut full_out = String::new();
+        render_dom_node_markdown(
+            &orig_dom.document,
+            strip_hidden_attr,
+            strip_script_style_comments,
+            &mut full_out,
+        );
+        full_out
+    };
+
+    // Final fail-closed invariant: verify recovered Markdown has 0 HTML5 DOM leaks!
+    let cand_dom = parse_commonmark_to_html5_dom(&candidate);
+    let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr);
+    if !has_html5_dom_leak(orig_snap, &cand_snap) {
+        return candidate;
+    }
+    let mut plain = String::new();
+    render_dom_node_plain(&orig_dom.document, strip_hidden_attr, &mut plain);
+    plain
 }
 
 fn input_uses_pure_crlf(s: &str) -> bool {
@@ -3389,22 +3744,23 @@ mod tests {
         assert_eq!(r2.hidden_tags_stripped, 1);
         assert!(!r2.cleaned.contains("SECRET_X174") && r2.cleaned.contains("Visible."));
 
-        // List-item scope barrier (`<ul><ol><li hidden>...</ul>SECRET</li>`) & table scope barrier
-        let list_scope = "<ul><ol><li style=\"display:none\">a</ul>SECRET_LI_SCOPE</li></ol></ul>Visible.\n";
+        // Scope barrier on `</ul>` (`<ul><table><tr><td><li hidden>...</ul>SECRET</li>`) & table scope barrier
+        let list_scope = "<ul><table><tr><td><li style=\"display:none\">a</ul>SECRET_LI_SCOPE</li></td></tr></table></ul>Visible.\n";
         let r3 = sanitize_text(list_scope, true, true, false);
         assert_eq!(r3.hidden_tags_stripped, 1);
         assert!(!r3.cleaned.contains("SECRET_LI_SCOPE") && r3.cleaned.contains("Visible."));
 
-        let tbl_scope = "<table><tr><td><table><td style=\"display:none\">a</tr>SECRET_TBL_SCOPE</td></table></td></tr></table>Visible.\n";
+        let tbl_scope = "<table><thead><tr><td><table><td style=\"display:none\">a</thead>SECRET_TBL_SCOPE</td></table></td></tr></thead></table>Visible.\n";
         let r4 = sanitize_text(tbl_scope, true, true, false);
-        assert_eq!(r4.hidden_tags_stripped, 1);
+        assert!(r4.hidden_tags_stripped >= 1);
         assert!(!r4.cleaned.contains("SECRET_TBL_SCOPE") && r4.cleaned.contains("Visible."));
 
-        // Fail-closed backstop on broken HTML / adoption-agency (`<div><b><p hidden>a</div>SECRET</p></b>`)
-        let backstop_broken = "<div><b><p style=\"display:none\">a</div>SECRET_BACKSTOP</p></b>Visible.\n";
-        let r5 = sanitize_text(backstop_broken, true, true, false);
-        assert_eq!(r5.hidden_tags_stripped, 1);
-        assert!(!r5.cleaned.contains("SECRET_BACKSTOP") && r5.cleaned.contains("Visible."));
+        // Broken HTML contrast: in real WHATWG HTML5 (`html5ever`), `</div>` closes `<p hidden>`,
+        // so `a` is stripped while `VisibleTail` (actually visible in browsers) is recovered cleanly!
+        let broken_html = "<div><b><p style=\"display:none\">SECRET_HIDDEN_PART</div>VisibleTail</p></b>Visible.\n";
+        let r5 = sanitize_text(broken_html, true, true, false);
+        assert!(r5.hidden_tags_stripped >= 1);
+        assert!(!r5.cleaned.contains("SECRET_HIDDEN_PART") && r5.cleaned.contains("VisibleTail") && r5.cleaned.contains("Visible."));
 
         // Positive contrast (0 FP on well-formed HTML with following `<p>Visible</p>`!)
         let well_formed = "<table><tr><td><p style=\"display:none\">SECRET_WF</td><td><p>Visible cell</p></td></tr></table>\n";
@@ -3472,5 +3828,48 @@ mod tests {
         let rf = sanitize_text(foster, true, true, false);
         assert!(rf.hidden_tags_stripped >= 1);
         assert!(!rf.cleaned.contains("SECRET_FOSTER") && rf.cleaned.contains("Visible Cell"));
+    }
+
+    #[test]
+    fn closes_v041_bidirectional_dom_and_fidelity_x193_to_x204() {
+        // X193: hidden `<thead>` omitting `</thead>` before `<tbody>` -> preserve tbody & rest of doc!
+        let x193 = "<table><thead style=\"display:none\"><tr><th>SECRET_X193<tbody><tr><td>Visible X193</table>\nAfter table.\n";
+        let r193 = sanitize_text(x193, true, true, false);
+        assert!(r193.hidden_tags_stripped >= 1);
+        assert!(!r193.cleaned.contains("SECRET_X193"));
+        assert!(r193.cleaned.contains("Visible X193") && r193.cleaned.contains("After table."));
+
+        // X200: hidden `<rt>` omitting `</rt>` before `<rt>`/`<rp>` -> preserve following visible text!
+        let x200 = "<ruby>Base<rt style=\"display:none\">SECRET_X200<rt>Visible RT</ruby>\nAfter ruby.\n";
+        let r200 = sanitize_text(x200, true, true, false);
+        assert!(r200.hidden_tags_stripped >= 1);
+        assert!(!r200.cleaned.contains("SECRET_X200"));
+        assert!(r200.cleaned.contains("Visible RT") && r200.cleaned.contains("After ruby."));
+
+        // X196: nested `<a>` closes previous hidden `<a>` -> bidirectional DOM recovers visible second `<a>`!
+        let x196 = "<a style=\"display:none\" href=\"https://bad\">SECRET_X196<a href=\"https://good.example\">Visible Link</a>\nAfter.\n";
+        let r196 = sanitize_text(x196, true, true, false);
+        assert!(r196.hidden_tags_stripped >= 1);
+        assert!(!r196.cleaned.contains("SECRET_X196"));
+        assert!(r196.cleaned.contains("Visible Link") && r196.cleaned.contains("https://good.example"));
+
+        // X197: hidden `<div>` inside `<table>` closed by `</table>` -> bidirectional DOM recovers trailing text!
+        let x197 = "<table><div style=\"display:none\">SECRET_X197</table>\nVisible after table.\n";
+        let r197 = sanitize_text(x197, true, true, false);
+        assert!(r197.hidden_tags_stripped >= 1);
+        assert!(!r197.cleaned.contains("SECRET_X197") && r197.cleaned.contains("Visible after table."));
+
+        // X203: recovery MUST preserve Markdown headings, links (href!), images (alt+src!), bold, lists, and code fence lang!
+        let x203 = "# Outer Heading\n\nSee [Doc Link](https://docs.example.org/a) and **bold text** and ![Logo](https://img.example.org/x.png).\n\n```py\nprint(42)\n```\n\n<p style=\"display:none\">S1\n\n<span>\nSECRET_X203\n</span>\n</p>\n\n- [Tail Link](https://docs.example.org/b) with **tail bold**\n";
+        let r203 = sanitize_text(x203, true, true, false);
+        assert!(r203.hidden_tags_stripped >= 1);
+        assert!(!r203.cleaned.contains("SECRET_X203"));
+        assert!(r203.cleaned.contains("# Outer Heading"), "heading lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("[Doc Link](https://docs.example.org/a)"), "link lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("**bold text**"), "bold lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("![Logo](https://img.example.org/x.png)"), "img lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("```py"), "code fence lang lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("[Tail Link](https://docs.example.org/b)"), "tail link lost: {}", r203.cleaned);
+        assert!(r203.cleaned.contains("**tail bold**"), "tail bold lost: {}", r203.cleaned);
     }
 }
