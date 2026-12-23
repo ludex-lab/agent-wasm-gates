@@ -1984,4 +1984,22 @@ mod tests {
         let r130 = run_pipeline(&ipi_args, "Para line\n[//]: # (visible)\n").expect("x130 ok");
         assert_eq!(r130.decision, "allow");
     }
+
+    #[test]
+    fn test_v035_pre_ancestor_closes_hidden_p_x116_x140() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let cases = [
+            ("<pre><p style=\"display:none\">S1\n\nSECRET_X116</pre>\nVisible after.\n", "SECRET_X116", "Visible after."),
+            ("<pre><p style=\"display:none\">SECRET_1LINE</pre>Visible 1line.\n", "SECRET_1LINE", "Visible 1line."),
+            ("> <pre>\n> <p style=\"display:none\">S1\n>\n> SECRET_X140_BQ\n> </pre>\n\nVisible bq.\n", "SECRET_X140_BQ", "Visible bq."),
+            ("- <pre>\n  <p style=\"display:none\">S1\n\n  SECRET_X140_LI\n  </pre>\n\n  Visible li.\n", "SECRET_X140_LI", "Visible li."),
+            ("<div><p style=\"display:none\">S1</pre>SECRET_UNMATCHED</div>Visible div.\n", "SECRET_UNMATCHED", "Visible div."),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v035 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
+        }
+    }
 }
