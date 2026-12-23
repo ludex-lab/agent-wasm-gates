@@ -1953,8 +1953,8 @@ mod tests {
         assert!(!t104.contains("SECRET_X104_"));
         assert!(t104.contains("<div>Visible X104</div>") && t104.contains("Visible markdown."));
 
-        // §4-3: hidden attr + Markdown `[//]: #` comment + `<script>`/`<style>` comments
-        let c3 = "<div hidden>SECRET_H</div>\n[//]: # (SECRET_REF)\n<style>/* SECRET_CSS */</style><script>// SECRET_JS\nconst x=1;</script>Visible.\n";
+        // §4-3: hidden attr + Markdown `[//]: #` comment (after blank line ending type-6 HTML block) + `<script>`/`<style>` comments
+        let c3 = "<div hidden>SECRET_H</div>\n\n[//]: # (SECRET_REF)\n\n<style>/* SECRET_CSS */</style><script>// SECRET_JS\nconst x=1;</script>Visible.\n";
         let rc3 = run_pipeline(&ipi_args, c3).expect("c3 ok");
         assert_eq!(rc3.decision, "rewrite");
         let tc3 = rc3.rewritten_text.unwrap();
@@ -2001,5 +2001,24 @@ mod tests {
             let t = r.rewritten_text.unwrap();
             assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
         }
+    }
+
+    #[test]
+    fn test_v036_x159_x154_x164_x165() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let cases = [
+            ("> <div>\n\n<p style=\"display:none\">a</div>SECRET_X159</p>Visible.\n", "SECRET_X159", "Visible."),
+            ("<h1><p style=\"display:none\">SECRET_X154</h2>Visible.\n", "SECRET_X154", "Visible."),
+            ("> <pre>\n> <p style=\"display:none\">SECRET_X164\nVisible.\n", "SECRET_X164", "Visible."),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v036 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
+        }
+        // X165: [//]: # inside HTML block is literal visible text -> allow (0 FP)
+        let r165 = run_pipeline(&ipi_args, "<pre>\n[//]: # (visible)\n</pre>\n").expect("x165 ok");
+        assert_eq!(r165.decision, "allow");
     }
 }
