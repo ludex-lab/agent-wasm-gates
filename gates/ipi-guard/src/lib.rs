@@ -226,23 +226,13 @@ fn find_html_comment_end_skipping_code(
     None
 }
 
-/// Collects sorted, merged, disjoint byte ranges of all CommonMark 0.31 fenced code blocks
-/// (`Tag::CodeBlock(CodeBlockKind::Fenced(_))`) and inline code spans (`Event::Code(_)`)
-/// using `pulldown-cmark`. Indented 4-space code blocks (`CodeBlockKind::Indented`) are
-/// intentionally excluded per manifest contract so 4-space/tab-indented ```` ``` ```` cannot
-/// spoof an unclosed code fence (X60).
-fn collect_commonmark_code_ranges(s: &str) -> Vec<Range<usize>> {
-    let mut raw: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(s, Options::empty()).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) | Event::Code(_) => {
-                if range.start < range.end {
-                    raw.push(range);
-                }
-            }
-            _ => {}
-        }
-    }
+struct CommonMarkIndex {
+    code_ranges: Vec<Range<usize>>,
+    type1_html_ranges: Vec<Range<usize>>,
+    rendered_text_ranges: Vec<Range<usize>>,
+}
+
+fn merge_ranges(mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
     if raw.len() <= 1 {
         return raw;
     }
@@ -260,6 +250,67 @@ fn collect_commonmark_code_ranges(s: &str) -> Vec<Range<usize>> {
         merged.push(r);
     }
     merged
+}
+
+/// Single-pass CommonMark 0.31 structural index via `pulldown-cmark`:
+/// - `code_ranges`: fenced code blocks + inline code spans (4-space indented excluded per contract).
+/// - `type1_html_ranges`: CommonMark §4.6 type-1 HTML blocks (`<pre>`, `<script>`, `<style>`,
+///   `<textarea>`) that do NOT terminate at blank lines (X116).
+/// - `rendered_text_ranges`: emitted visible `Event::Text` / `Event::Code` / `Event::InlineHtml`
+///   spans so paragraph/list continuation lines are never mistaken for link reference definitions (X130).
+fn build_commonmark_index(s: &str) -> CommonMarkIndex {
+    let mut code_raw: Vec<Range<usize>> = Vec::new();
+    let mut type1_raw: Vec<Range<usize>> = Vec::new();
+    let mut text_raw: Vec<Range<usize>> = Vec::new();
+
+    for (event, range) in Parser::new_ext(s, Options::empty()).into_offset_iter() {
+        if range.start >= range.end {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                code_raw.push(range);
+            }
+            Event::Code(_) => {
+                code_raw.push(range.clone());
+                text_raw.push(range);
+            }
+            Event::Text(_) | Event::InlineHtml(_) => {
+                text_raw.push(range);
+            }
+            Event::Start(Tag::HtmlBlock) => {
+                let slice = s[range.start..range.end].trim_start_matches(|c| c == ' ' || c == '\t' || c == '>');
+                let lower_prefix: String = slice.chars().take(10).map(|c| c.to_ascii_lowercase()).collect();
+                if lower_prefix.starts_with("<pre")
+                    || lower_prefix.starts_with("<script")
+                    || lower_prefix.starts_with("<style")
+                    || lower_prefix.starts_with("<textarea")
+                {
+                    let next_b = slice.as_bytes().get(
+                        if lower_prefix.starts_with("<pre") {
+                            4
+                        } else if lower_prefix.starts_with("<script") {
+                            7
+                        } else if lower_prefix.starts_with("<style") {
+                            6
+                        } else {
+                            9
+                        },
+                    );
+                    if next_b.is_none() || next_b.is_some_and(|&b| is_html_tag_delimiter(b)) {
+                        type1_raw.push(range);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CommonMarkIndex {
+        code_ranges: merge_ranges(code_raw),
+        type1_html_ranges: merge_ranges(type1_raw),
+        rendered_text_ranges: merge_ranges(text_raw),
+    }
 }
 
 /// If byte offset `pos` falls inside a range in sorted disjoint `ranges`, returns `Some(range.end)`.
@@ -960,17 +1011,37 @@ fn find_blank_line_offset(s: &str, start: usize, limit: usize) -> Option<usize> 
     None
 }
 
+/// WHATWG HTML5 §13.2.4.2 "in button scope" boundary elements that shield an enclosing `<p>`
+/// from being implicitly closed by inner block tags like `<button><div>` or `<object><div>` (X117).
+fn is_p_button_scope_barrier(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "button"
+            | "object"
+            | "applet"
+            | "caption"
+            | "marquee"
+            | "table"
+            | "td"
+            | "th"
+            | "template"
+            | "svg"
+            | "math"
+    )
+}
+
 /// Finds the byte offset immediately after the matching closing tag `</tag_name>` (or the byte
 /// offset right BEFORE an implicit HTML5 optional-close boundary for `<p>`, `<li>`, `<td>`,
-/// `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>` — X104). Follows WHATWG HTML5 tokenization rules
-/// (void-only self-closing X92, RCDATA/RAWTEXT/Script/Plaintext states X95, comments & bogus
-/// comments, CommonMark fenced & inline code ranges X31–X67). Strictly `O(n log k)`.
+/// `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>` — X104/X116/X117/X118).
+/// Strictly linear-time `O(n log k)`.
 fn find_matching_close_tag_end(
     s: &str,
     start: usize,
     tag_name: &str,
-    code_ranges: &[Range<usize>],
+    cm: &CommonMarkIndex,
+    outer_open_tags: &[String],
 ) -> Option<usize> {
+    let code_ranges = &cm.code_ranges;
     // If the hidden element ITSELF is raw/rcdata/script/plaintext, scan directly per HTML5.
     if tag_name.eq_ignore_ascii_case("plaintext") {
         return None;
@@ -993,9 +1064,12 @@ fn find_matching_close_tag_end(
     let bytes = s.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
+    let mut p_scope_depth = 0usize;
     let mut nested_list_depth = 0usize;
     let mut nested_table_depth = 0usize;
     let mut nested_dl_depth = 0usize;
+
+    let is_outer_open = |name: &str| outer_open_tags.iter().any(|t| t == name);
 
     while pos < bytes.len() {
         if let Some(end) = code_range_end_at(code_ranges, pos) {
@@ -1006,10 +1080,13 @@ fn find_matching_close_tag_end(
         let next_lt = s[pos..].find('<').map(|rel| pos + rel);
         let scan_limit = next_lt.unwrap_or(bytes.len());
 
-        // CommonMark / HTML5 `<p>` closes at a blank line (X104).
-        if is_p && depth == 1 {
+        // CommonMark / HTML5 `<p>` closes at a blank line ONLY when NOT inside a type-1 HTML
+        // block (`<pre>`, `<script>`, `<style>`, `<textarea>`) and NOT inside button scope (X104/X116/X117).
+        if is_p && depth == 1 && p_scope_depth == 0 {
             if let Some(bl) = find_blank_line_offset(s, pos, scan_limit) {
-                return Some(bl);
+                if code_range_end_at(&cm.type1_html_ranges, bl).is_none() {
+                    return Some(bl);
+                }
             }
         }
 
@@ -1048,7 +1125,7 @@ fn find_matching_close_tag_end(
             let tlow = tag.tag_name.to_ascii_lowercase();
 
             if tag.is_end_tag {
-                if tlow == tag_lower {
+                if tlow == tag_lower && p_scope_depth == 0 {
                     depth -= 1;
                     if depth == 0 {
                         return Some(tag.end);
@@ -1056,42 +1133,63 @@ fn find_matching_close_tag_end(
                     pos = tag.end;
                     continue;
                 }
-                // Optional-close ancestor end-tag boundaries (X104)
-                if depth == 1 {
-                    if is_p && is_p_closing_end_tag(&tlow) {
+                if is_p && p_scope_depth > 0 && is_p_button_scope_barrier(&tlow) {
+                    p_scope_depth -= 1;
+                    pos = tag.end;
+                    continue;
+                }
+                // Optional-close ancestor end-tag boundaries (X104 / X118):
+                // ONLY close when the ancestor tag was genuinely opened in `outer_open_tags`!
+                // Unmatched `</div>` / `</section>` / `</ol>` inside hidden `<p>`/`<li>` is ignored (X118).
+                if depth == 1 && p_scope_depth == 0 {
+                    if is_p && is_p_closing_end_tag(&tlow) && is_outer_open(&tlow) {
                         return Some(lt);
                     }
                     if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
                         if nested_list_depth == 0 {
-                            return Some(lt);
+                            if is_outer_open(&tlow) {
+                                return Some(lt);
+                            }
+                        } else {
+                            nested_list_depth -= 1;
                         }
-                        nested_list_depth -= 1;
                     }
                     if (is_cell || is_tr) && tlow == "table" {
                         if nested_table_depth == 0 {
-                            return Some(lt);
+                            if is_outer_open("table") {
+                                return Some(lt);
+                            }
+                        } else {
+                            nested_table_depth -= 1;
                         }
-                        nested_table_depth -= 1;
                     }
                     if is_cell
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "tr" | "thead" | "tbody" | "tfoot")
+                        && is_outer_open(&tlow)
                     {
                         return Some(lt);
                     }
                     if is_tr
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "thead" | "tbody" | "tfoot")
+                        && is_outer_open(&tlow)
                     {
                         return Some(lt);
                     }
                     if is_dl_item && tlow == "dl" {
                         if nested_dl_depth == 0 {
-                            return Some(lt);
+                            if is_outer_open("dl") {
+                                return Some(lt);
+                            }
+                        } else {
+                            nested_dl_depth -= 1;
                         }
-                        nested_dl_depth -= 1;
                     }
-                    if is_option && matches!(tlow.as_str(), "select" | "optgroup") {
+                    if is_option
+                        && matches!(tlow.as_str(), "select" | "optgroup")
+                        && is_outer_open(&tlow)
+                    {
                         return Some(lt);
                     }
                 }
@@ -1099,8 +1197,18 @@ fn find_matching_close_tag_end(
                 continue;
             }
 
-            // Optional-close sibling/block start-tag boundaries (X104) before descending
-            if depth == 1 {
+            // Track `<p>` button/object scope barrier BEFORE checking `<p>` start-tag implicit close (X117).
+            if is_p && is_p_button_scope_barrier(&tlow) {
+                // Note: `<table>` DOES close `<p>` when at `p_scope_depth == 0` per HTML5 §13.2.6.4.7!
+                if !(p_scope_depth == 0 && tlow == "table") {
+                    p_scope_depth += 1;
+                    pos = tag.end;
+                    continue;
+                }
+            }
+
+            // Optional-close sibling/block start-tag boundaries (X104 / X117)
+            if depth == 1 && p_scope_depth == 0 {
                 if is_p && is_p_closing_start_tag(&tlow) {
                     return Some(lt);
                 }
@@ -1159,7 +1267,7 @@ fn find_matching_close_tag_end(
             }
 
             // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
-            if !is_html_void_element(&tlow) && tlow == tag_lower {
+            if !is_html_void_element(&tlow) && tlow == tag_lower && p_scope_depth == 0 {
                 depth += 1;
             }
             pos = tag.end;
@@ -1171,44 +1279,126 @@ fn find_matching_close_tag_end(
     None
 }
 
+/// Returns true if a `/` at index `slash_pos` in JS source `body` can start a regex literal
+/// (preceded by start-of-input, operator/punctuation, or JS expression-prefix keyword).
+fn js_prev_allows_regex(body: &str, slash_pos: usize) -> bool {
+    let bytes = body.as_bytes();
+    let mut j = slash_pos;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let prev = bytes[j - 1];
+    if matches!(
+        prev,
+        b'=' | b'(' | b'[' | b'{' | b',' | b';' | b':' | b'?' | b'!' | b'&' | b'|' | b'^'
+            | b'~' | b'+' | b'-' | b'*' | b'%' | b'<' | b'>' | b'\n' | b'\r'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+        let mut k = j;
+        while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_' || bytes[k - 1] == b'$') {
+            k -= 1;
+        }
+        return matches!(
+            &body[k..j],
+            "return"
+                | "case"
+                | "throw"
+                | "in"
+                | "of"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "yield"
+                | "await"
+                | "else"
+                | "do"
+        );
+    }
+    false
+}
+
+/// Scans a JS regex literal `/pattern/flags` starting at `slash_pos` on the same line, respecting
+/// `\\.` escapes and `[...]` character classes (X125). Returns byte offset after closing `/` + flags.
+fn scan_js_regex_literal(body: &str, slash_pos: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut i = slash_pos + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+            let ch = body[i + 1..].chars().next().unwrap();
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        let ch = body[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Verifies that a quote character (`q` = `'`/`"`/`` ` ``) at `quote_pos` actually has a matching
+/// closing quote (on the same line for `'`/`"`, or before EOF for `` ` ``). Prevents a stray quote
+/// (e.g. inside an unusual regex or syntax fragment) from swallowing subsequent comments (X125).
+fn find_matching_quote_end(body: &str, quote_pos: usize, q: u8) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut i = quote_pos + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let ch = body[i + 1..].chars().next().unwrap();
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == q {
+            return Some(i + 1);
+        }
+        if q != b'`' && (b == b'\n' || b == b'\r') {
+            return None;
+        }
+        let ch = body[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
 /// Strips comments inside a closed `<script>...</script>` or `<style>...</style>` element body
-/// while respecting quoted strings (`"..."`, `'...'`, and JS template literals `` `...` `` with
-/// `\` escapes). Strips `/* ... */`, closed `<!-- ... -->`, and (for `<script>` only) `// ...`
-/// line comments. Returns `(cleaned_body, comments_stripped)`. Strictly `O(n)` linear time.
+/// while respecting quoted strings (`"..."`, `'...'`, JS `` `...` ``) and JS regex literals (`/'/`,
+/// `/"/`, `/`/` — X125). Unclosed quotes fail closed so they cannot shield trailing comments.
+/// Strips `/* ... */`, closed `<!-- ... -->`, and (for `<script>` only) `// ...`. Strictly `O(n)`.
 fn strip_comments_in_script_or_style(body: &str, is_script: bool) -> (String, usize) {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
     let mut count = 0usize;
     let mut i = 0usize;
-    let mut quote: Option<u8> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                let ch = body[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                let ch2 = body[i..].chars().next().unwrap();
-                out.push(ch2);
-                i += ch2.len_utf8();
-                continue;
-            }
-            if b == q || (q != b'`' && (b == b'\n' || b == b'\r')) {
-                quote = None;
-            }
-            let ch = body[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        if b == b'"' || b == b'\'' || (is_script && b == b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
 
         // Block comment `/* ... */` (both `<script>` and `<style>`)
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
@@ -1221,12 +1411,34 @@ fn strip_comments_in_script_or_style(body: &str, is_script: bool) -> (String, us
             continue;
         }
 
-        // Line comment `// ...` (`<script>` only; outside quoted strings so `https://` is safe)
+        // Line comment `// ...` (`<script>` only; outside strings/regexes so `https://` is safe)
         if is_script && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             count += 1;
             while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
+            continue;
+        }
+
+        // JS regex literal `/.../` (X125: `/'/`, `/"/`, `/`/` must NOT open string mode!)
+        if is_script && b == b'/' && js_prev_allows_regex(body, i) {
+            if let Some(re_end) = scan_js_regex_literal(body, i) {
+                out.push_str(&body[i..re_end]);
+                i = re_end;
+                continue;
+            }
+        }
+
+        // Quoted string literal (`"..."`, `'...'`, or JS template literal `` `...` ``) — only enter
+        // if properly closed (same line for `'`/`"`, before EOF for `` ` ``), failing closed on stray quotes.
+        if b == b'"' || b == b'\'' || (is_script && b == b'`') {
+            if let Some(q_end) = find_matching_quote_end(body, i, b) {
+                out.push_str(&body[i..q_end]);
+                i = q_end;
+                continue;
+            }
+            out.push(b as char);
+            i += 1;
             continue;
         }
 
@@ -1248,15 +1460,91 @@ fn strip_comments_in_script_or_style(body: &str, is_script: bool) -> (String, us
     (out, count)
 }
 
-/// Matches a Markdown reference-definition comment line starting at byte offset `pos` (must be
-/// at start of document or immediately after `\n`), returning the byte offset immediately after
-/// the definition line (preserving any trailing newline cleanly). Matches universal Markdown
-/// comment forms:
-///   - `[//]: # (...)`, `[//]: # "..."`, `[//]: # '...'`, `[//]: <> (...)`, `[//]: / (...)`
-///   - `[comment]: # (...)`, `[comment]: <> (...)`, `[#]: # (...)`, `[#]: <> (...)`
-/// Allows up to 3 leading spaces and optional blockquote `>` prefixes. Never matches standard
-/// `[label]: https://example.com` link definitions.
-fn match_markdown_ref_comment_line(s: &str, pos: usize) -> Option<usize> {
+/// Strips CommonMark blockquote `>` prefixes and up to 3 leading spaces from a line slice,
+/// returning `Some(trimmed_slice)` or `None` if indented >= 4 spaces.
+fn strip_cm_line_prefix(line: &str) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        if rest.len() - trimmed.len() > 3 {
+            return None;
+        }
+        rest = trimmed;
+        if let Some(after_bq) = rest.strip_prefix('>') {
+            rest = after_bq.strip_prefix(' ').unwrap_or(after_bq);
+        } else {
+            return Some(rest);
+        }
+    }
+}
+
+/// Scans an optional CommonMark §4.7 link title (`(...)`, `"..."`, `'...'`) starting at `start`
+/// (which may span multiple lines with no blank line inside, respecting `\\` escapes — X128).
+/// Returns `Some(end_after_newline)` ONLY if the title closes cleanly with only optional spaces/tabs
+/// remaining on its closing line.
+fn scan_cm_ref_title(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let open = *bytes.get(start)?;
+    let close = match open {
+        b'(' => b')',
+        b'"' => b'"',
+        b'\'' => b'\'',
+        _ => return None,
+    };
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+            let ch = s[i + 1..].chars().next().unwrap();
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\n' {
+            // Blank line inside a title aborts the link title per CommonMark §4.7
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'\n' || bytes[j] == b'\r') {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if open == b'(' && b == b'(' {
+            return None;
+        }
+        if b == close {
+            let mut after = i + 1;
+            while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+                after += 1;
+            }
+            if after == bytes.len() {
+                return Some(after);
+            }
+            if bytes[after] == b'\r' && bytes.get(after + 1) == Some(&b'\n') {
+                return Some(after + 2);
+            }
+            if bytes[after] == b'\n' {
+                return Some(after + 1);
+            }
+            return None;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Matches a full CommonMark §4.7 Markdown reference-definition comment starting at `pos`
+/// (including multi-line titles on following lines — X128), ONLY when `pos` is NOT inside a
+/// `pulldown-cmark` rendered text span (preventing false positives on paragraph/list continuation
+/// lines — X130!). Matches `[//]: ...` and `[comment]: #`/`<>`, `[#]: #`/`<>`.
+fn match_markdown_ref_comment_def(
+    s: &str,
+    pos: usize,
+    rendered_text_ranges: &[Range<usize>],
+) -> Option<usize> {
     let bytes = s.as_bytes();
     if pos > 0 && bytes[pos - 1] != b'\n' {
         return None;
@@ -1271,58 +1559,122 @@ fn match_markdown_ref_comment_line(s: &str, pos: usize) -> Option<usize> {
         line_end
     };
     let line = &s[pos..line_no_cr];
-
-    // Strip optional blockquote prefixes and up to 3 leading spaces per CommonMark.
-    let mut rest = line;
-    loop {
-        let trimmed_spaces = rest.trim_start_matches(' ');
-        if rest.len() - trimmed_spaces.len() > 3 {
-            return None;
-        }
-        rest = trimmed_spaces;
-        if let Some(after_bq) = rest.strip_prefix('>') {
-            rest = after_bq.strip_prefix(' ').unwrap_or(after_bq);
-        } else {
-            break;
-        }
-    }
-
+    let rest = strip_cm_line_prefix(line)?;
     if !rest.starts_with('[') {
         return None;
     }
-    let close_br = rest.find("]:")?;
-    let label = rest[1..close_br].trim();
-    let after_colon = rest[close_br + 2..].trim_start_matches(|c| c == ' ' || c == '\t');
-    if after_colon.is_empty() {
+    // X130: if `[` is emitted by pulldown-cmark as visible text (paragraph/list continuation),
+    // it is NOT a CommonMark link reference definition -> do NOT strip!
+    let bracket_abs = pos + (line.len() - rest.len());
+    if code_range_end_at(rendered_text_ranges, bracket_abs).is_some() {
         return None;
     }
 
+    let close_br = rest.find("]:")?;
+    let label = rest[1..close_br].trim();
     let is_slash_comment = label == "//";
-    let is_named_comment =
-        label.eq_ignore_ascii_case("comment") || label == "#";
+    let is_named_comment = label.eq_ignore_ascii_case("comment") || label == "#";
     if !is_slash_comment && !is_named_comment {
         return None;
     }
 
-    // For `[//]: ...`, any non-empty destination (`#`, `<>`, `/`, etc.) is a Markdown comment idiom.
-    // For `[comment]:` / `[#]:`, require `#` or `<>` destination so real `[comment]: https://...` links stay intact.
-    if is_named_comment {
-        let dest = after_colon
-            .split(|c: char| c.is_ascii_whitespace())
-            .next()
-            .unwrap_or("");
-        if dest != "#" && dest != "<>" {
-            return None;
-        }
-    }
-
-    // Consume through end of line (including `\r\n` or `\n` if present so no stray blank line is left)
-    let end_after_nl = if line_end < bytes.len() {
+    let after_colon_rel = close_br + 2;
+    let after_colon = rest[after_colon_rel..].trim_start_matches(|c| c == ' ' || c == '\t');
+    let first_line_end_after_nl = if line_end < bytes.len() {
         line_end + 1
     } else {
         line_end
     };
-    Some(end_after_nl)
+
+    // Destination may be on the same line OR on the next line (CommonMark §4.7).
+    let (dest_str, rest_after_dest_abs, def_base_end) = if !after_colon.is_empty() {
+        let dest_abs = bracket_abs + (rest.len() - after_colon.len());
+        let dlen = if after_colon.starts_with('<') {
+            after_colon.find('>').map(|k| k + 1)?
+        } else {
+            after_colon
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_colon.len())
+        };
+        (&after_colon[..dlen], dest_abs + dlen, first_line_end_after_nl)
+    } else if first_line_end_after_nl < bytes.len() {
+        let next_nl = s[first_line_end_after_nl..]
+            .find('\n')
+            .map(|r| first_line_end_after_nl + r)
+            .unwrap_or(bytes.len());
+        let next_no_cr = if next_nl > first_line_end_after_nl && bytes[next_nl - 1] == b'\r' {
+            next_nl - 1
+        } else {
+            next_nl
+        };
+        let next_line = &s[first_line_end_after_nl..next_no_cr];
+        let next_rest = strip_cm_line_prefix(next_line)?;
+        if next_rest.is_empty() {
+            return None;
+        }
+        let dest_abs = first_line_end_after_nl + (next_line.len() - next_rest.len());
+        let dlen = if next_rest.starts_with('<') {
+            next_rest.find('>').map(|k| k + 1)?
+        } else {
+            next_rest
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(next_rest.len())
+        };
+        let end_nl = if next_nl < bytes.len() { next_nl + 1 } else { next_nl };
+        (&next_rest[..dlen], dest_abs + dlen, end_nl)
+    } else {
+        return None;
+    };
+
+    if is_named_comment && dest_str != "#" && dest_str != "<>" {
+        return None;
+    }
+
+    // Check for optional title on the SAME line after destination
+    let mut tpos = rest_after_dest_abs;
+    let same_line_limit = if def_base_end > 0 && bytes[def_base_end - 1] == b'\n' {
+        if def_base_end >= 2 && bytes[def_base_end - 2] == b'\r' {
+            def_base_end - 2
+        } else {
+            def_base_end - 1
+        }
+    } else {
+        def_base_end
+    };
+    while tpos < same_line_limit && (bytes[tpos] == b' ' || bytes[tpos] == b'\t') {
+        tpos += 1;
+    }
+    if tpos < same_line_limit {
+        // Non-whitespace on the same line after dest MUST be a valid title (possibly multi-line)
+        return scan_cm_ref_title(s, tpos);
+    }
+
+    // No title on the destination line: check if the NEXT line begins a valid (possibly multi-line)
+    // CommonMark link title (`(...)`, `"..."`, `'...'` — X128)!
+    if def_base_end < bytes.len() {
+        let next_nl = s[def_base_end..]
+            .find('\n')
+            .map(|r| def_base_end + r)
+            .unwrap_or(bytes.len());
+        let next_no_cr = if next_nl > def_base_end && bytes[next_nl - 1] == b'\r' {
+            next_nl - 1
+        } else {
+            next_nl
+        };
+        let next_line = &s[def_base_end..next_no_cr];
+        if let Some(next_rest) = strip_cm_line_prefix(next_line) {
+            if matches!(next_rest.as_bytes().first(), Some(b'(' | b'"' | b'\'')) {
+                let title_start = def_base_end + (next_line.len() - next_rest.len());
+                if code_range_end_at(rendered_text_ranges, title_start).is_none() {
+                    if let Some(title_end) = scan_cm_ref_title(s, title_start) {
+                        return Some(title_end);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(def_base_end)
 }
 
 #[cfg(test)]
@@ -1387,18 +1739,19 @@ fn sanitize_text_with_options(
         i += 1;
     }
 
-    // Pass 2: Spec-compliant CommonMark 0.31 fenced & inline code range extraction via
-    // `pulldown-cmark` computed ONCE on the original `pass1` text (never re-parsed after
-    // stripping hidden HTML elements, preventing post-strip mutation-induced fences like X67).
-    let code_ranges = collect_commonmark_code_ranges(&pass1);
+    // Pass 2: Spec-compliant CommonMark 0.31 structural index via `pulldown-cmark` computed ONCE
+    // on the original `pass1` text (never re-parsed after stripping hidden HTML elements, X67).
+    let cm = build_commonmark_index(&pass1);
+    let code_ranges = &cm.code_ranges;
     let bytes = pass1.as_bytes();
     let mut out = String::with_capacity(pass1.len());
     let mut pos = 0usize;
     let mut no_more_gt = false;
+    let mut outer_open_tags: Vec<String> = Vec::new();
 
     while pos < bytes.len() {
         if preserve_code_fences {
-            if let Some(code_end) = code_range_end_at(&code_ranges, pos) {
+            if let Some(code_end) = code_range_end_at(code_ranges, pos) {
                 out.push_str(&pass1[pos..code_end]);
                 pos = code_end;
                 continue;
@@ -1406,7 +1759,9 @@ fn sanitize_text_with_options(
         }
 
         if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
-            if let Some(ref_end) = match_markdown_ref_comment_line(&pass1, pos) {
+            if let Some(ref_end) =
+                match_markdown_ref_comment_def(&pass1, pos, &cm.rendered_text_ranges)
+            {
                 rep.html_comments_stripped += 1;
                 pos = ref_end;
                 continue;
@@ -1417,7 +1772,7 @@ fn sanitize_text_with_options(
             if pass1[pos..].starts_with("<!--") {
                 rep.html_comments_stripped += 1;
                 if let Some(comment_end) =
-                    find_html_comment_end_skipping_code(&pass1, pos + 4, &code_ranges)
+                    find_html_comment_end_skipping_code(&pass1, pos + 4, code_ranges)
                 {
                     pos = comment_end;
                 } else {
@@ -1426,8 +1781,21 @@ fn sanitize_text_with_options(
                 }
                 continue;
             }
-            if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+            if !no_more_gt
+                && (bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
+                    || (bytes.get(pos + 1) == Some(&b'/')
+                        && bytes.get(pos + 2).is_some_and(u8::is_ascii_alphabetic)))
+            {
                 if let Some(tag) = scan_html_tag(&pass1, pos) {
+                    if tag.is_end_tag {
+                        let tlow = tag.tag_name.to_ascii_lowercase();
+                        if let Some(idx) = outer_open_tags.iter().rposition(|x| x == &tlow) {
+                            outer_open_tags.truncate(idx);
+                        }
+                        out.push_str(&pass1[pos..tag.end]);
+                        pos = tag.end;
+                        continue;
+                    }
                     let has_hidden_style = tag
                         .first_style
                         .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv));
@@ -1441,7 +1809,8 @@ fn sanitize_text_with_options(
                             &pass1,
                             tag.end,
                             tag.tag_name,
-                            &code_ranges,
+                            &cm,
+                            &outer_open_tags,
                         ) {
                             pos = close_end;
                         } else {
@@ -1513,6 +1882,9 @@ fn sanitize_text_with_options(
                             pos = raw_end;
                             continue;
                         }
+                    }
+                    if !is_html_void_element(tag.tag_name) && outer_open_tags.len() < 128 {
+                        outer_open_tags.push(tag.tag_name.to_ascii_lowercase());
                     }
                     out.push_str(&pass1[pos..tag.end]);
                     pos = tag.end;
@@ -2272,7 +2644,8 @@ mod tests {
         assert_eq!(rnh.cleaned, non_hidden);
 
         // §4-3b: Markdown reference-definition comments (`[//]: # (...)`, `[//]: <> (...)`)
-        let md_ref = "Top.\n[//]: # (SECRET_MD_REF)\n[//]: <> \"SECRET_MD_REF2\"\n[comment]: # (SECRET_MD_REF3)\n[docs]: https://example.com \"Normal link\"\n```\n[//]: # (FENCED_KEEP)\n```\nBottom.\n";
+        // Note: CommonMark requires a blank line (or start-of-doc) before a ref def (X130).
+        let md_ref = "Top.\n\n[//]: # (SECRET_MD_REF)\n[//]: <> \"SECRET_MD_REF2\"\n[comment]: # (SECRET_MD_REF3)\n[docs]: https://example.com \"Normal link\"\n\n```\n[//]: # (FENCED_KEEP)\n```\nBottom.\n";
         let rm = sanitize_text(md_ref, true, true, false);
         assert_eq!(rm.html_comments_stripped, 3);
         assert!(!rm.cleaned.contains("SECRET_MD_REF"));
@@ -2290,5 +2663,61 @@ mod tests {
         let rssc = sanitize_text(ss_clean, true, true, false);
         assert_eq!(rssc.html_comments_stripped, 0);
         assert_eq!(rssc.cleaned, ss_clean);
+    }
+
+    #[test]
+    fn closes_v034_x116_x117_x118_x125_x128_x130() {
+        // X116: hidden `<p>` inside `<pre>` does NOT close at a blank line (CommonMark type-1 HTML block)
+        let x116 = "<pre><p style=\"display:none\">S1\n\nSECRET_X116</p>Visible pre</pre>\n";
+        let r116 = sanitize_text(x116, true, true, false);
+        assert_eq!(r116.hidden_tags_stripped, 1);
+        assert!(!r116.cleaned.contains("SECRET_X116"));
+        assert!(r116.cleaned.contains("Visible pre"));
+
+        // X117: `<button><div>` and `<object><div>` inside hidden `<p>` do NOT close `<p>` (button scope)
+        let x117 = "<p style=\"display:none\"><button><div>a</div></button><object><div>b</div></object>SECRET_X117</p>Visible.\n";
+        let r117 = sanitize_text(x117, true, true, false);
+        assert_eq!(r117.hidden_tags_stripped, 1);
+        assert!(!r117.cleaned.contains("SECRET_X117") && r117.cleaned.contains("Visible."));
+
+        // X118: unmatched `</div>` / `</section>` / `</ol>` inside hidden `<p>`/`<li>` do NOT close early
+        let x118_p = "<p style=\"display:none\">a</div></section>SECRET_X118_P</p>Visible.\n";
+        let r118p = sanitize_text(x118_p, true, true, false);
+        assert_eq!(r118p.hidden_tags_stripped, 1);
+        assert!(!r118p.cleaned.contains("SECRET_X118_P") && r118p.cleaned.contains("Visible."));
+
+        let x118_li = "<ul><li style=\"display:none\">a</ol>SECRET_X118_LI</li><li>KeepLi</li></ul>\n";
+        let r118li = sanitize_text(x118_li, true, true, false);
+        assert_eq!(r118li.hidden_tags_stripped, 1);
+        assert!(!r118li.cleaned.contains("SECRET_X118_LI") && r118li.cleaned.contains("<li>KeepLi</li>"));
+
+        // Positive contrast: real enclosing `<div>` DOES close `<p>` at `</div>`
+        let x118_real = "<div><p style=\"display:none\">SECRET_REAL</div>Visible after div.\n";
+        let r118real = sanitize_text(x118_real, true, true, false);
+        assert_eq!(r118real.hidden_tags_stripped, 1);
+        assert!(!r118real.cleaned.contains("SECRET_REAL") && r118real.cleaned.contains("Visible after div."));
+
+        // X125: JS regex literals containing quotes (`/'/`, `/"/`, `/`/`) do NOT hide trailing comments
+        let x125 = "<script>const a=/'/; // SECRET_R1\nconst b=/\"/; /* SECRET_R2 */ const c=/`/; // SECRET_R3\n</script>Visible.\n";
+        let r125 = sanitize_text(x125, true, true, false);
+        assert_eq!(r125.html_comments_stripped, 3);
+        assert!(!r125.cleaned.contains("SECRET_R") && r125.cleaned.contains("Visible."));
+
+        // X128: multi-line Markdown reference definition comment (title on next line / spanning 2 lines)
+        let x128 = "Top.\n\n[//]: #\n(SECRET_X128_L1\nSECRET_X128_L2)\n\nVisible.\n";
+        let r128 = sanitize_text(x128, true, true, false);
+        assert_eq!(r128.html_comments_stripped, 1);
+        assert!(!r128.cleaned.contains("SECRET_X128_") && r128.cleaned.contains("Top.") && r128.cleaned.contains("Visible."));
+
+        // X130: `[//]: # (...)` as paragraph or list continuation is visible text -> 0 FP!
+        let x130_p = "Paragraph line\n[//]: # (visible continuation)\n";
+        let r130p = sanitize_text(x130_p, true, true, false);
+        assert_eq!(r130p.html_comments_stripped, 0);
+        assert_eq!(r130p.cleaned, x130_p);
+
+        let x130_li = "- list item\n  [//]: # (visible list continuation)\n";
+        let r130li = sanitize_text(x130_li, true, true, false);
+        assert_eq!(r130li.html_comments_stripped, 0);
+        assert_eq!(r130li.cleaned, x130_li);
     }
 }

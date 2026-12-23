@@ -1961,4 +1961,27 @@ mod tests {
         assert!(!tc3.contains("SECRET_"));
         assert!(tc3.contains("Visible."));
     }
+
+    #[test]
+    fn test_v034_x116_x117_x118_x125_x128_x130() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X116, X117, X118
+        let cases = [
+            ("<pre><p style=\"display:none\">A\n\nSECRET_116</p>Vis</pre>\n", "SECRET_116", "Vis"),
+            ("<p style=\"display:none\"><button><div>x</div></button>SECRET_117</p>Vis\n", "SECRET_117", "Vis"),
+            ("<p style=\"display:none\">x</div>SECRET_118</p>Vis\n", "SECRET_118", "Vis"),
+            ("<script>const r=/'/; // SECRET_125\n</script>Vis\n", "SECRET_125", "Vis"),
+            ("Top\n\n[//]: #\n(SECRET_128_1\nSECRET_128_2)\n\nVis\n", "SECRET_128_", "Vis"),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v034 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop}");
+        }
+        // X130: paragraph continuation is visible -> allow
+        let r130 = run_pipeline(&ipi_args, "Para line\n[//]: # (visible)\n").expect("x130 ok");
+        assert_eq!(r130.decision, "allow");
+    }
 }
