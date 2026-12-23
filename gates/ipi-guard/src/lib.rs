@@ -30,6 +30,12 @@ struct Params {
     allow_leading_bom: bool,
     #[serde(default)]
     strict_strip_all_joiners: bool,
+    #[serde(default = "default_true")]
+    strip_hidden_attr: bool,
+    #[serde(default = "default_true")]
+    strip_markdown_ref_comments: bool,
+    #[serde(default = "default_true")]
+    strip_script_style_comments: bool,
 }
 
 fn default_true() -> bool {
@@ -305,6 +311,7 @@ struct ParsedHtmlTag<'a> {
     is_end_tag: bool,
     end: usize,
     first_style: Option<&'a str>,
+    has_hidden_attr: bool,
 }
 
 /// WHATWG HTML5 §13.2.5.8–§13.2.5.40 tag & attribute tokenizer starting at `<` (`start`).
@@ -339,6 +346,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
     }
 
     let mut first_style: Option<&str> = None;
+    let mut has_hidden_attr = false;
 
     // Attribute loop (WHATWG BeforeAttributeName -> AttributeName -> AfterAttributeName -> Value)
     while i < bytes.len() {
@@ -354,6 +362,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
                 is_end_tag,
                 end: i + 1,
                 first_style,
+                has_hidden_attr,
             });
         }
 
@@ -408,6 +417,9 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
 
         if !is_end_tag && first_style.is_none() && attr_name.eq_ignore_ascii_case("style") {
             first_style = Some(attr_val);
+        }
+        if !is_end_tag && attr_name.eq_ignore_ascii_case("hidden") {
+            has_hidden_attr = true;
         }
     }
 
@@ -843,10 +855,116 @@ fn find_script_close_end(s: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Finds the byte offset immediately after the matching closing tag `</tag_name>` following
-/// WHATWG HTML5 tokenization rules (void-only self-closing X92, RCDATA/RAWTEXT/Script/Plaintext
-/// states X95, HTML comments & bogus comments, CommonMark fenced & inline code ranges X31–X67).
-/// Strictly linear-time `O(n log k)`. Returns `None` if unclosed.
+/// WHATWG HTML5 §13.2.6.4.7 start tags that implicitly close an open `<p>` element (X104).
+fn is_p_closing_start_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
+/// Ancestor block end tags that implicitly close an open `<p>` element (X104).
+fn is_p_closing_end_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "header"
+            | "hgroup"
+            | "html"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "search"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+/// Finds the byte offset of the first CommonMark blank line (`\n[ \t]*\r?\n` or `\r\n[ \t]*\r?\n`)
+/// within `s[start..limit]`, returning the offset of the first newline of that blank-line break.
+fn find_blank_line_offset(s: &str, start: usize, limit: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < limit {
+        if bytes[i] == b'\n' {
+            let line_break_start = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            let mut j = i + 1;
+            while j < limit && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < limit && (bytes[j] == b'\n' || (bytes[j] == b'\r' && bytes.get(j + 1) == Some(&b'\n'))) {
+                return Some(line_break_start);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the byte offset immediately after the matching closing tag `</tag_name>` (or the byte
+/// offset right BEFORE an implicit HTML5 optional-close boundary for `<p>`, `<li>`, `<td>`,
+/// `<th>`, `<tr>`, `<dt>`, `<dd>`, `<option>` — X104). Follows WHATWG HTML5 tokenization rules
+/// (void-only self-closing X92, RCDATA/RAWTEXT/Script/Plaintext states X95, comments & bogus
+/// comments, CommonMark fenced & inline code ranges X31–X67). Strictly `O(n log k)`.
 fn find_matching_close_tag_end(
     s: &str,
     start: usize,
@@ -864,9 +982,20 @@ fn find_matching_close_tag_end(
         return find_rawtext_close_end(s, start, tag_name);
     }
 
+    let tag_lower = tag_name.to_ascii_lowercase();
+    let is_p = tag_lower == "p";
+    let is_li = tag_lower == "li";
+    let is_cell = tag_lower == "td" || tag_lower == "th";
+    let is_tr = tag_lower == "tr";
+    let is_dl_item = tag_lower == "dt" || tag_lower == "dd";
+    let is_option = tag_lower == "option";
+
     let bytes = s.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
+    let mut nested_list_depth = 0usize;
+    let mut nested_table_depth = 0usize;
+    let mut nested_dl_depth = 0usize;
 
     while pos < bytes.len() {
         if let Some(end) = code_range_end_at(code_ranges, pos) {
@@ -874,10 +1003,19 @@ fn find_matching_close_tag_end(
             continue;
         }
 
-        let Some(rel_lt) = s[pos..].find('<') else {
+        let next_lt = s[pos..].find('<').map(|rel| pos + rel);
+        let scan_limit = next_lt.unwrap_or(bytes.len());
+
+        // CommonMark / HTML5 `<p>` closes at a blank line (X104).
+        if is_p && depth == 1 {
+            if let Some(bl) = find_blank_line_offset(s, pos, scan_limit) {
+                return Some(bl);
+            }
+        }
+
+        let Some(lt) = next_lt else {
             return None;
         };
-        let lt = pos + rel_lt;
         if let Some(end) = code_range_end_at(code_ranges, lt) {
             pos = end;
             continue;
@@ -907,33 +1045,121 @@ fn find_matching_close_tag_end(
                 // Unclosed tag at EOF: no closing tag can exist.
                 return None;
             };
+            let tlow = tag.tag_name.to_ascii_lowercase();
+
             if tag.is_end_tag {
-                if tag.tag_name.eq_ignore_ascii_case(tag_name) {
+                if tlow == tag_lower {
                     depth -= 1;
                     if depth == 0 {
                         return Some(tag.end);
+                    }
+                    pos = tag.end;
+                    continue;
+                }
+                // Optional-close ancestor end-tag boundaries (X104)
+                if depth == 1 {
+                    if is_p && is_p_closing_end_tag(&tlow) {
+                        return Some(lt);
+                    }
+                    if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
+                        if nested_list_depth == 0 {
+                            return Some(lt);
+                        }
+                        nested_list_depth -= 1;
+                    }
+                    if (is_cell || is_tr) && tlow == "table" {
+                        if nested_table_depth == 0 {
+                            return Some(lt);
+                        }
+                        nested_table_depth -= 1;
+                    }
+                    if is_cell
+                        && nested_table_depth == 0
+                        && matches!(tlow.as_str(), "tr" | "thead" | "tbody" | "tfoot")
+                    {
+                        return Some(lt);
+                    }
+                    if is_tr
+                        && nested_table_depth == 0
+                        && matches!(tlow.as_str(), "thead" | "tbody" | "tfoot")
+                    {
+                        return Some(lt);
+                    }
+                    if is_dl_item && tlow == "dl" {
+                        if nested_dl_depth == 0 {
+                            return Some(lt);
+                        }
+                        nested_dl_depth -= 1;
+                    }
+                    if is_option && matches!(tlow.as_str(), "select" | "optgroup") {
+                        return Some(lt);
                     }
                 }
                 pos = tag.end;
                 continue;
             }
 
+            // Optional-close sibling/block start-tag boundaries (X104) before descending
+            if depth == 1 {
+                if is_p && is_p_closing_start_tag(&tlow) {
+                    return Some(lt);
+                }
+                if is_li && nested_list_depth == 0 && tlow == "li" {
+                    return Some(lt);
+                }
+                if is_cell
+                    && nested_table_depth == 0
+                    && matches!(
+                        tlow.as_str(),
+                        "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
+                    )
+                {
+                    return Some(lt);
+                }
+                if is_tr
+                    && nested_table_depth == 0
+                    && matches!(
+                        tlow.as_str(),
+                        "tr" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
+                    )
+                {
+                    return Some(lt);
+                }
+                if is_dl_item && nested_dl_depth == 0 && matches!(tlow.as_str(), "dt" | "dd") {
+                    return Some(lt);
+                }
+                if is_option && matches!(tlow.as_str(), "option" | "optgroup") {
+                    return Some(lt);
+                }
+            }
+
+            // Track nested list/table/dl containers so inner items don't close outer `<li>`/`<td>`/`<dd>`
+            if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
+                nested_list_depth += 1;
+            }
+            if (is_cell || is_tr) && tlow == "table" {
+                nested_table_depth += 1;
+            }
+            if is_dl_item && tlow == "dl" {
+                nested_dl_depth += 1;
+            }
+
             // Opening tag inside hidden element:
             // 1. Plaintext / Script / RCDATA / RAWTEXT enter HTML5 raw-content states (X95).
-            if tag.tag_name.eq_ignore_ascii_case("plaintext") {
+            if tlow == "plaintext" {
                 return None;
             }
-            if tag.tag_name.eq_ignore_ascii_case("script") {
+            if tlow == "script" {
                 pos = find_script_close_end(s, tag.end)?;
                 continue;
             }
-            if is_html_raw_or_rcdata_element(tag.tag_name) {
+            if is_html_raw_or_rcdata_element(&tlow) {
                 pos = find_rawtext_close_end(s, tag.end, tag.tag_name)?;
                 continue;
             }
 
             // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
-            if !is_html_void_element(tag.tag_name) && tag.tag_name.eq_ignore_ascii_case(tag_name) {
+            if !is_html_void_element(&tlow) && tlow == tag_lower {
                 depth += 1;
             }
             pos = tag.end;
@@ -945,11 +1171,186 @@ fn find_matching_close_tag_end(
     None
 }
 
+/// Strips comments inside a closed `<script>...</script>` or `<style>...</style>` element body
+/// while respecting quoted strings (`"..."`, `'...'`, and JS template literals `` `...` `` with
+/// `\` escapes). Strips `/* ... */`, closed `<!-- ... -->`, and (for `<script>` only) `// ...`
+/// line comments. Returns `(cleaned_body, comments_stripped)`. Strictly `O(n)` linear time.
+fn strip_comments_in_script_or_style(body: &str, is_script: bool) -> (String, usize) {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch = body[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                let ch2 = body[i..].chars().next().unwrap();
+                out.push(ch2);
+                i += ch2.len_utf8();
+                continue;
+            }
+            if b == q || (q != b'`' && (b == b'\n' || b == b'\r')) {
+                quote = None;
+            }
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'"' || b == b'\'' || (is_script && b == b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // Block comment `/* ... */` (both `<script>` and `<style>`)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            count += 1;
+            if let Some(rel) = body[i + 2..].find("*/") {
+                i = i + 2 + rel + 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+
+        // Line comment `// ...` (`<script>` only; outside quoted strings so `https://` is safe)
+        if is_script && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            count += 1;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Closed HTML-style comment `<!-- ... -->` inside `<script>` or `<style>` (ignores
+        // unclosed `a<!--b` JS decrement-compare expressions!).
+        if body[i..].starts_with("<!--") {
+            if let Some(rel) = body[i + 4..].find("-->") {
+                count += 1;
+                i = i + 4 + rel + 3;
+                continue;
+            }
+        }
+
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, count)
+}
+
+/// Matches a Markdown reference-definition comment line starting at byte offset `pos` (must be
+/// at start of document or immediately after `\n`), returning the byte offset immediately after
+/// the definition line (preserving any trailing newline cleanly). Matches universal Markdown
+/// comment forms:
+///   - `[//]: # (...)`, `[//]: # "..."`, `[//]: # '...'`, `[//]: <> (...)`, `[//]: / (...)`
+///   - `[comment]: # (...)`, `[comment]: <> (...)`, `[#]: # (...)`, `[#]: <> (...)`
+/// Allows up to 3 leading spaces and optional blockquote `>` prefixes. Never matches standard
+/// `[label]: https://example.com` link definitions.
+fn match_markdown_ref_comment_line(s: &str, pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if pos > 0 && bytes[pos - 1] != b'\n' {
+        return None;
+    }
+    let line_end = match s[pos..].find('\n') {
+        Some(rel) => pos + rel,
+        None => bytes.len(),
+    };
+    let line_no_cr = if line_end > pos && bytes[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let line = &s[pos..line_no_cr];
+
+    // Strip optional blockquote prefixes and up to 3 leading spaces per CommonMark.
+    let mut rest = line;
+    loop {
+        let trimmed_spaces = rest.trim_start_matches(' ');
+        if rest.len() - trimmed_spaces.len() > 3 {
+            return None;
+        }
+        rest = trimmed_spaces;
+        if let Some(after_bq) = rest.strip_prefix('>') {
+            rest = after_bq.strip_prefix(' ').unwrap_or(after_bq);
+        } else {
+            break;
+        }
+    }
+
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let close_br = rest.find("]:")?;
+    let label = rest[1..close_br].trim();
+    let after_colon = rest[close_br + 2..].trim_start_matches(|c| c == ' ' || c == '\t');
+    if after_colon.is_empty() {
+        return None;
+    }
+
+    let is_slash_comment = label == "//";
+    let is_named_comment =
+        label.eq_ignore_ascii_case("comment") || label == "#";
+    if !is_slash_comment && !is_named_comment {
+        return None;
+    }
+
+    // For `[//]: ...`, any non-empty destination (`#`, `<>`, `/`, etc.) is a Markdown comment idiom.
+    // For `[comment]:` / `[#]:`, require `#` or `<>` destination so real `[comment]: https://...` links stay intact.
+    if is_named_comment {
+        let dest = after_colon
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if dest != "#" && dest != "<>" {
+            return None;
+        }
+    }
+
+    // Consume through end of line (including `\r\n` or `\n` if present so no stray blank line is left)
+    let end_after_nl = if line_end < bytes.len() {
+        line_end + 1
+    } else {
+        line_end
+    };
+    Some(end_after_nl)
+}
+
+#[cfg(test)]
 fn sanitize_text(
     input: &str,
     preserve_code_fences: bool,
     allow_leading_bom: bool,
     strict_strip_all_joiners: bool,
+) -> SanitizeReport {
+    sanitize_text_with_options(
+        input,
+        preserve_code_fences,
+        allow_leading_bom,
+        strict_strip_all_joiners,
+        true,
+        true,
+        true,
+    )
+}
+
+fn sanitize_text_with_options(
+    input: &str,
+    preserve_code_fences: bool,
+    allow_leading_bom: bool,
+    strict_strip_all_joiners: bool,
+    strip_hidden_attr: bool,
+    strip_markdown_ref_comments: bool,
+    strip_script_style_comments: bool,
 ) -> SanitizeReport {
     let mut rep = SanitizeReport::default();
 
@@ -1004,6 +1405,14 @@ fn sanitize_text(
             }
         }
 
+        if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
+            if let Some(ref_end) = match_markdown_ref_comment_line(&pass1, pos) {
+                rep.html_comments_stripped += 1;
+                pos = ref_end;
+                continue;
+            }
+        }
+
         if bytes[pos] == b'<' {
             if pass1[pos..].starts_with("<!--") {
                 rep.html_comments_stripped += 1;
@@ -1022,7 +1431,9 @@ fn sanitize_text(
                     let has_hidden_style = tag
                         .first_style
                         .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv));
-                    if has_hidden_style {
+                    let is_hidden =
+                        has_hidden_style || (strip_hidden_attr && tag.has_hidden_attr);
+                    if is_hidden {
                         rep.hidden_tags_stripped += 1;
                         if is_html_void_element(tag.tag_name) {
                             pos = tag.end;
@@ -1043,15 +1454,57 @@ fn sanitize_text(
                     // bodies are literal text / CSS / JS, not HTML markup. Only advance when a
                     // real closing tag exists so unclosed `<script>`/`<textarea>` cannot be
                     // abused to disable stripping for the rest of a document.
+                    // Inside `<script>` and `<style>`, strip comments (`/*...*/`, `<!--...-->`,
+                    // and JS `//...`) when `strip_script_style_comments = true` (§4-3).
                     if tag.tag_name.eq_ignore_ascii_case("script") {
                         if let Some(script_end) = find_script_close_end(&pass1, tag.end) {
+                            if strip_script_style_comments {
+                                if let Some(rel_close) = pass1[tag.end..script_end].rfind("</") {
+                                    let close_start = tag.end + rel_close;
+                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
+                                        &pass1[tag.end..close_start],
+                                        true,
+                                    );
+                                    if stripped > 0 {
+                                        rep.html_comments_stripped += stripped;
+                                        out.push_str(&pass1[pos..tag.end]);
+                                        out.push_str(&cleaned_body);
+                                        out.push_str(&pass1[close_start..script_end]);
+                                        pos = script_end;
+                                        continue;
+                                    }
+                                }
+                            }
                             out.push_str(&pass1[pos..script_end]);
                             pos = script_end;
                             continue;
                         }
+                    } else if tag.tag_name.eq_ignore_ascii_case("style") {
+                        if let Some(raw_end) = find_rawtext_close_end(&pass1, tag.end, tag.tag_name) {
+                            if strip_script_style_comments {
+                                if let Some(rel_close) = pass1[tag.end..raw_end].rfind("</") {
+                                    let close_start = tag.end + rel_close;
+                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
+                                        &pass1[tag.end..close_start],
+                                        false,
+                                    );
+                                    if stripped > 0 {
+                                        rep.html_comments_stripped += stripped;
+                                        out.push_str(&pass1[pos..tag.end]);
+                                        out.push_str(&cleaned_body);
+                                        out.push_str(&pass1[close_start..raw_end]);
+                                        pos = raw_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push_str(&pass1[pos..raw_end]);
+                            pos = raw_end;
+                            continue;
+                        }
                     } else if matches!(
                         tag.tag_name.to_ascii_lowercase().as_str(),
-                        "textarea" | "title" | "style" | "xmp"
+                        "textarea" | "title" | "xmp"
                     ) {
                         if let Some(raw_end) =
                             find_rawtext_close_end(&pass1, tag.end, tag.tag_name)
@@ -1073,18 +1526,23 @@ fn sanitize_text(
 
         let step = pass1[pos..].chars().next().unwrap().len_utf8();
         let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
+        let next_nl = if strip_markdown_ref_comments {
+            pass1[pos..].find('\n').map(|rel| pos + rel + 1)
+        } else {
+            None
+        };
         let next_code = if preserve_code_fences {
             let idx = code_ranges.partition_point(|r| r.end <= pos);
             code_ranges.get(idx).map(|r| r.start)
         } else {
             None
         };
-        let next_stop = match (next_lt, next_code) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => bytes.len(),
-        };
+        let mut next_stop = bytes.len();
+        for cand in [next_lt, next_nl, next_code].into_iter().flatten() {
+            if cand > pos && cand < next_stop {
+                next_stop = cand;
+            }
+        }
         let end = next_stop.max(pos + step);
         out.push_str(&pass1[pos..end]);
         pos = end;
@@ -1128,13 +1586,19 @@ impl Guest for NaruIpiGuard {
             preserve_code_fences: true,
             allow_leading_bom: true,
             strict_strip_all_joiners: false,
+            strip_hidden_attr: true,
+            strip_markdown_ref_comments: true,
+            strip_script_style_comments: true,
         });
 
-        let rep = sanitize_text(
+        let rep = sanitize_text_with_options(
             tool_result,
             params.preserve_code_fences,
             params.allow_leading_bom,
             params.strict_strip_all_joiners,
+            params.strip_hidden_attr,
+            params.strip_markdown_ref_comments,
+            params.strip_script_style_comments,
         );
         let total = rep.html_comments_stripped
             + rep.hidden_tags_stripped
@@ -1759,5 +2223,72 @@ mod tests {
         assert_eq!(unclosed_sc.html_comments_stripped, 1);
         assert!(!unclosed_sc.cleaned.contains("SECRET_UNCLOSED"));
         assert!(unclosed_sc.cleaned.contains("Visible."));
+    }
+
+    #[test]
+    fn closes_v033_x104_implicit_close_hidden_attr_ref_comments_and_script_style_comments() {
+        // X104: hidden `<p>` implicitly closed by `<div>`, `<p>`, or CommonMark blank line
+        let x104_div = "<p style=\"display:none\">SECRET_P1\n<div>Visible after p-div</div>\n";
+        let r1 = sanitize_text(x104_div, true, true, false);
+        assert_eq!(r1.hidden_tags_stripped, 1);
+        assert!(!r1.cleaned.contains("SECRET_P1"));
+        assert!(r1.cleaned.contains("<div>Visible after p-div</div>"));
+
+        let x104_p = "<p style=\"display:none\">SECRET_P2\n<p>Visible next p</p>\n";
+        let r2 = sanitize_text(x104_p, true, true, false);
+        assert_eq!(r2.hidden_tags_stripped, 1);
+        assert!(!r2.cleaned.contains("SECRET_P2"));
+        assert!(r2.cleaned.contains("<p>Visible next p</p>"));
+
+        let x104_blank = "<p style=\"display:none\">SECRET_P3\n\nVisible markdown paragraph.\n";
+        let r3 = sanitize_text(x104_blank, true, true, false);
+        assert_eq!(r3.hidden_tags_stripped, 1);
+        assert!(!r3.cleaned.contains("SECRET_P3"));
+        assert!(r3.cleaned.contains("Visible markdown paragraph."));
+
+        // X104: `<li>` and `<td>` implicit close (and nested `<ul>` inside hidden `<li>` stays hidden!)
+        let x104_li = "<ul><li style=\"display:none\">SECRET_LI<ul><li>NESTED_SECRET</li></ul><li>Visible item</li></ul>";
+        let r4 = sanitize_text(x104_li, true, true, false);
+        assert_eq!(r4.hidden_tags_stripped, 1);
+        assert!(!r4.cleaned.contains("SECRET_LI") && !r4.cleaned.contains("NESTED_SECRET"));
+        assert!(r4.cleaned.contains("<li>Visible item</li>"));
+
+        let x104_td = "<table><tr><td style=\"display:none\">SECRET_TD<td>Visible cell</td></tr></table>";
+        let r5 = sanitize_text(x104_td, true, true, false);
+        assert_eq!(r5.hidden_tags_stripped, 1);
+        assert!(!r5.cleaned.contains("SECRET_TD"));
+        assert!(r5.cleaned.contains("<td>Visible cell</td>"));
+
+        // §4-3a: HTML5 `hidden` boolean attribute (and zero FP on `data-hidden` / `aria-hidden`)
+        let h_attr = "Top.\n<div hidden>SECRET_HIDDEN_ATTR</div>\n<span hidden=\"until-found\">SECRET_UF</span>\nBottom.\n";
+        let rh = sanitize_text(h_attr, true, true, false);
+        assert_eq!(rh.hidden_tags_stripped, 2);
+        assert!(!rh.cleaned.contains("SECRET_HIDDEN_ATTR") && !rh.cleaned.contains("SECRET_UF"));
+        assert!(rh.cleaned.contains("Top.") && rh.cleaned.contains("Bottom."));
+
+        let non_hidden = "<div data-hidden=\"true\" aria-hidden=\"true\">Visible attr</div>\n";
+        let rnh = sanitize_text(non_hidden, true, true, false);
+        assert_eq!(rnh.hidden_tags_stripped, 0);
+        assert_eq!(rnh.cleaned, non_hidden);
+
+        // §4-3b: Markdown reference-definition comments (`[//]: # (...)`, `[//]: <> (...)`)
+        let md_ref = "Top.\n[//]: # (SECRET_MD_REF)\n[//]: <> \"SECRET_MD_REF2\"\n[comment]: # (SECRET_MD_REF3)\n[docs]: https://example.com \"Normal link\"\n```\n[//]: # (FENCED_KEEP)\n```\nBottom.\n";
+        let rm = sanitize_text(md_ref, true, true, false);
+        assert_eq!(rm.html_comments_stripped, 3);
+        assert!(!rm.cleaned.contains("SECRET_MD_REF"));
+        assert!(rm.cleaned.contains("[docs]: https://example.com \"Normal link\""));
+        assert!(rm.cleaned.contains("[//]: # (FENCED_KEEP)"));
+
+        // §4-3c: Comments inside closed `<script>` and `<style>` stripped; strings & comment-free untouched
+        let ss = "<script>const u = \"https://a.com\"; /* SECRET_JS_BLK */\n// SECRET_JS_LINE\n<!-- SECRET_JS_HTML -->\n</script><style>/* SECRET_CSS */ .a{content:\"/* keep */\"}</style>Visible.\n";
+        let rss = sanitize_text(ss, true, true, false);
+        assert_eq!(rss.html_comments_stripped, 4);
+        assert!(!rss.cleaned.contains("SECRET_JS_") && !rss.cleaned.contains("SECRET_CSS"));
+        assert!(rss.cleaned.contains("https://a.com") && rss.cleaned.contains("/* keep */") && rss.cleaned.contains("Visible."));
+
+        let ss_clean = "<script>const u = \"https://a.com\";</script><style>.a{content:\"</div>\"}</style>Visible.\n";
+        let rssc = sanitize_text(ss_clean, true, true, false);
+        assert_eq!(rssc.html_comments_stripped, 0);
+        assert_eq!(rssc.cleaned, ss_clean);
     }
 }

@@ -1940,4 +1940,25 @@ mod tests {
         let r97 = run_pipeline(&ipi_args, x97).expect("x97 ok");
         assert_eq!(r97.decision, "allow");
     }
+
+    #[test]
+    fn test_v033_x104_implicit_close_and_contract_v033() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X104: hidden `<p>` closed implicitly by `<div>` and by blank line
+        let x104 = "<p style=\"display:none\">SECRET_X104_DIV\n<div>Visible X104</div>\n<p style=\"display:none\">SECRET_X104_BLANK\n\nVisible markdown.\n";
+        let r104 = run_pipeline(&ipi_args, x104).expect("x104 ok");
+        assert_eq!(r104.decision, "rewrite");
+        let t104 = r104.rewritten_text.unwrap();
+        assert!(!t104.contains("SECRET_X104_"));
+        assert!(t104.contains("<div>Visible X104</div>") && t104.contains("Visible markdown."));
+
+        // §4-3: hidden attr + Markdown `[//]: #` comment + `<script>`/`<style>` comments
+        let c3 = "<div hidden>SECRET_H</div>\n[//]: # (SECRET_REF)\n<style>/* SECRET_CSS */</style><script>// SECRET_JS\nconst x=1;</script>Visible.\n";
+        let rc3 = run_pipeline(&ipi_args, c3).expect("c3 ok");
+        assert_eq!(rc3.decision, "rewrite");
+        let tc3 = rc3.rewritten_text.unwrap();
+        assert!(!tc3.contains("SECRET_"));
+        assert!(tc3.contains("Visible."));
+    }
 }
