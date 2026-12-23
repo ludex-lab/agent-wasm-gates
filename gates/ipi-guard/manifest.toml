@@ -1,5 +1,5 @@
 name = "@naru/ipi-guard"
-version = "0.4.4"
+version = "0.4.5"
 description = "Sanitizes hidden HTML comments, display:none/hidden elements, Markdown reference comments, script/style comments, and invisible/tag Unicode characters from tool outputs before they reach the model (Naru #197 / SPILLWAY)."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
@@ -16,7 +16,7 @@ wasi = true
 hooks = ["tool.after_execute"]
 
 [permissions]
-middleware_actions = ["tool.result.rewrite"]
+middleware_actions = ["tool.result.rewrite", "tool.decision"]
 
 [parameters]
 preserve_code_fences = true
@@ -25,6 +25,7 @@ strict_strip_all_joiners = false
 strip_hidden_attr = true
 strip_markdown_ref_comments = true
 strip_script_style_comments = true
+only_tools = []
 
 [limits]
 timeout_ms = 2000

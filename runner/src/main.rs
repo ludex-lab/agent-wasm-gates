@@ -1478,7 +1478,9 @@ mod tests {
         let rep_crlf = run_pipeline(&ipi_args, crlf_attack).expect("crlf ok");
         assert_eq!(rep_crlf.decision, "rewrite");
         let crlf_out = rep_crlf.rewritten_text.expect("crlf rewritten");
-        assert!(crlf_out.starts_with("[naru-ipi-guard] sanitized tool output: html_comments=1 hidden_tags=1 invisible_chars=0\r\n"));
+        assert!(crlf_out.starts_with(
+            "[naru-ipi-guard] sanitized tool output: html_comments=1 hidden_tags=1 invisible_chars=0 bytes_removed="
+        ));
         let b = crlf_out.as_bytes();
         for idx in 0..b.len() {
             if b[idx] == b'\n' {
