@@ -9,7 +9,9 @@ description = "Naru Stage 1 WASM middleware for sakanacode-core: deterministic #
 crate-type = ["cdylib"]
 
 [dependencies]
-pulldown-cmark = { version = "0.13", default-features = false }
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wit-bindgen = "0.44"
