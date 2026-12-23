@@ -188,13 +188,21 @@ fn find_html_comment_end(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Finds the byte offset immediately after the first `-->` or `--!>` at or after `start`
-/// that does NOT fall inside a CommonMark fenced/inline code range.
+/// Finds the byte offset immediately after the first HTML5 comment close (`<!-->`, `<!--->`,
+/// `-->`, or `--!>`) at or after `start` (where `start` is immediately after `"<!--"`) that
+/// does NOT fall inside a CommonMark fenced/inline code range.
 fn find_html_comment_end_skipping_code(
     s: &str,
     start: usize,
     code_ranges: &[Range<usize>],
 ) -> Option<usize> {
+    // WHATWG HTML5 §13.2.5.45-46: abrupt-closing-of-empty-comment (`<!-->` and `<!--->`)
+    if s[start..].starts_with('>') {
+        return Some(start + 1);
+    }
+    if s[start..].starts_with("->") {
+        return Some(start + 2);
+    }
     let mut pos = start;
     while pos < s.len() {
         if let Some(end) = code_range_end_at(code_ranges, pos) {
@@ -259,30 +267,151 @@ fn code_range_end_at(ranges: &[Range<usize>], pos: usize) -> Option<usize> {
     None
 }
 
-/// Quote-aware multi-line HTML tag end finder (X1, X22): ignores `>` inside single- or
-/// double-quoted attribute values and spans newlines cleanly.
-fn find_html_tag_end_multiline(s: &str, start: usize) -> Option<usize> {
+/// WHATWG HTML5 §13.1.2 void elements (the ONLY elements in HTML that are self-closing;
+/// trailing `/>` on non-void elements like `<div/>` or `<span/>` is ignored in HTML5, X92).
+fn is_html_void_element(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_html_raw_or_rcdata_element(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "textarea" | "title" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript"
+    )
+}
+
+fn is_html_tag_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'/' || b == b'>'
+}
+
+struct ParsedHtmlTag<'a> {
+    tag_name: &'a str,
+    is_end_tag: bool,
+    end: usize,
+    first_style: Option<&'a str>,
+}
+
+/// WHATWG HTML5 §13.2.5.8–§13.2.5.40 tag & attribute tokenizer starting at `<` (`start`).
+/// - Handles single-quoted, double-quoted, and unquoted attribute values (including literal
+///   quotes inside unquoted values, multi-line whitespace, and `/` as attribute separator).
+/// - Keeps ONLY the FIRST `style` attribute when duplicate `style` attributes appear (X97).
+/// - Requires ASCII alpha immediately after `<` (open tag) or `</` (end tag); returns `None`
+///   if unclosed at EOF (discarded per HTML5).
+fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
     let bytes = s.as_bytes();
-    let mut i = start + 1;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => return Some(i + 1),
-                _ => {}
-            },
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let (is_end_tag, name_start) = if bytes.get(start + 1) == Some(&b'/') {
+        if !bytes.get(start + 2).is_some_and(u8::is_ascii_alphabetic) {
+            return None;
         }
+        (true, start + 2)
+    } else if bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic) {
+        (false, start + 1)
+    } else {
+        return None;
+    };
+
+    let mut i = name_start;
+    while i < bytes.len() && !is_html_tag_delimiter(bytes[i]) {
         i += 1;
     }
-    // Unclosed quote fallback: match up to the first '>' on the same or following line
-    s[start + 1..].find('>').map(|rel| start + 1 + rel + 1)
+    let tag_name = &s[name_start..i];
+    if i >= bytes.len() {
+        return None;
+    }
+
+    let mut first_style: Option<&str> = None;
+
+    // Attribute loop (WHATWG BeforeAttributeName -> AttributeName -> AfterAttributeName -> Value)
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'>' {
+            return Some(ParsedHtmlTag {
+                tag_name,
+                is_end_tag,
+                end: i + 1,
+                first_style,
+            });
+        }
+
+        // Attribute name state
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &s[attr_start..i];
+
+        // After attribute name state
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut attr_val = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            // Before attribute value state
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                attr_val = &s[val_start..i];
+                i += 1; // consume closing quote
+            } else if bytes[i] != b'>' {
+                // Unquoted attribute value state: ends ONLY at ASCII whitespace or `>`
+                // (quotes inside an unquoted value are literal characters per HTML5).
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                attr_val = &s[val_start..i];
+            }
+        }
+
+        if !is_end_tag && first_style.is_none() && attr_name.eq_ignore_ascii_case("style") {
+            first_style = Some(attr_val);
+        }
+    }
+
+    None
 }
 
 /// Decodes HTML5 numeric (`&#100;`, `&#x64;`, optional `;`) and common named character
@@ -588,104 +717,153 @@ fn style_has_hidden_declaration(raw_style: &str) -> bool {
     false
 }
 
-/// Parses an HTML opening tag `<tagName ...>` and returns `(tag_name, is_self_closing, has_hidden_style)`.
-/// Inspects ONLY the value of `style` attributes (X18), preventing false positives on `title`,
-/// `data-*`, or `href` attributes that merely mention `display:none`. Supports arbitrary
-/// multi-line whitespace around attribute names, `=`, and values (X22).
-fn parse_open_tag_hidden_style(tag_slice: &str) -> Option<(&str, bool, bool)> {
-    let bytes = tag_slice.as_bytes();
-    if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
-        return None;
-    }
-    if !bytes[1].is_ascii_alphabetic() {
-        return None;
-    }
-    let mut i = 1usize;
-    while i < bytes.len() - 1
-        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':')
-    {
-        i += 1;
-    }
-    let tag_name = &tag_slice[1..i];
-    let inner_end = if bytes[bytes.len() - 2] == b'/' {
-        bytes.len() - 2
-    } else {
-        bytes.len() - 1
-    };
-    let is_self_closing = inner_end < bytes.len() - 1
-        || matches!(
-            tag_name.to_ascii_lowercase().as_str(),
-            "br" | "hr" | "img" | "input" | "meta" | "link" | "area" | "base" | "col" | "embed" | "source" | "track" | "wbr"
-        );
-
-    let mut has_hidden_style = false;
-    while i < inner_end {
-        while i < inner_end && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= inner_end {
-            break;
-        }
-        let name_start = i;
-        while i < inner_end
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
+/// Scans an HTML5 RCDATA (`<textarea>`, `<title>`) or RAWTEXT (`<style>`, `<xmp>`, `<iframe>`,
+/// `<noembed>`, `<noframes>`, `<noscript>`) element body until its matching closing tag
+/// `</tag_name>` (X95). Strictly `O(n)` linear time. Returns `None` if unclosed at EOF.
+fn find_rawtext_close_end(s: &str, start: usize, raw_tag: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = start;
+    let rlen = raw_tag.len();
+    while pos < bytes.len() {
+        let rel = s[pos..].find("</")?;
+        let lt = pos + rel;
+        let name_start = lt + 2;
+        if name_start + rlen < bytes.len()
+            && s.is_char_boundary(name_start + rlen)
+            && s[name_start..name_start + rlen].eq_ignore_ascii_case(raw_tag)
+            && is_html_tag_delimiter(bytes[name_start + rlen])
         {
-            i += 1;
-        }
-        let attr_name = &tag_slice[name_start..i];
-        while i < inner_end && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut attr_val = "";
-        if i < inner_end && bytes[i] == b'=' {
-            i += 1;
-            while i < inner_end && bytes[i].is_ascii_whitespace() {
-                i += 1;
+            if let Some(end_tag) = scan_html_tag(s, lt) {
+                return Some(end_tag.end);
             }
-            if i < inner_end && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < inner_end && bytes[i] != q {
-                    i += 1;
-                }
-                attr_val = &tag_slice[val_start..i];
-                if i < inner_end && bytes[i] == q {
-                    i += 1;
-                }
-            } else {
-                let val_start = i;
-                while i < inner_end && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                attr_val = &tag_slice[val_start..i];
-            }
+            return None;
         }
-        if attr_name.eq_ignore_ascii_case("style")
-            && !attr_val.is_empty()
-            && style_has_hidden_declaration(attr_val)
-        {
-            has_hidden_style = true;
-        }
+        pos = lt + 2;
     }
-
-    Some((tag_name, is_self_closing, has_hidden_style))
+    None
 }
 
-/// Finds the byte offset immediately after the matching closing tag `</tag_name>` (handling
-/// nested `<tag_name ...>` elements, HTML comments, CommonMark fenced & inline code ranges
-/// inside hidden elements (X31, X44, X50, X57, X58, X59), and quoted attributes). Skips
-/// CommonMark code ranges during tag-depth counting so literal `</tag_name>` or `<tag_name>`
-/// inside any fenced or post-blank-line inline code span cannot prematurely close or
-/// over-extend the hidden element. Strictly linear-time `O(n log k)`. Returns `None` if unclosed.
+/// Scans an HTML5 `<script>` element body following WHATWG §13.2.5.4 / §13.2.5.17–§13.2.5.31
+/// (`ScriptData`, `ScriptDataEscaped`, `ScriptDataDoubleEscaped`) until its real closing
+/// `</script>` tag (X95). Strictly `O(n)` linear time. Returns `None` if unclosed at EOF.
+fn find_script_close_end(s: &str, start: usize) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScriptState {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+    let bytes = s.as_bytes();
+    let mut pos = start;
+    let mut state = ScriptState::Data;
+    while pos < bytes.len() {
+        match state {
+            ScriptState::Data => {
+                let rel = s[pos..].find('<')?;
+                let lt = pos + rel;
+                if s[lt..].starts_with("<!--") {
+                    state = ScriptState::Escaped;
+                    pos = lt + 4;
+                    continue;
+                }
+                if lt + 9 <= bytes.len()
+                    && bytes[lt + 1] == b'/'
+                    && s.is_char_boundary(lt + 8)
+                    && s[lt + 2..lt + 8].eq_ignore_ascii_case("script")
+                    && is_html_tag_delimiter(bytes[lt + 8])
+                {
+                    return scan_html_tag(s, lt).map(|t| t.end);
+                }
+                pos = lt + 1;
+            }
+            ScriptState::Escaped => {
+                let next_lt = s[pos..].find('<').map(|r| pos + r);
+                let next_end = s[pos..].find("-->").map(|r| pos + r);
+                match (next_lt, next_end) {
+                    (Some(lt), Some(ce)) if ce < lt => {
+                        state = ScriptState::Data;
+                        pos = ce + 3;
+                    }
+                    (None, Some(ce)) => {
+                        state = ScriptState::Data;
+                        pos = ce + 3;
+                    }
+                    (Some(lt), _) => {
+                        if lt + 9 <= bytes.len()
+                            && bytes[lt + 1] == b'/'
+                            && s.is_char_boundary(lt + 8)
+                            && s[lt + 2..lt + 8].eq_ignore_ascii_case("script")
+                            && is_html_tag_delimiter(bytes[lt + 8])
+                        {
+                            return scan_html_tag(s, lt).map(|t| t.end);
+                        }
+                        if lt + 8 <= bytes.len()
+                            && s.is_char_boundary(lt + 7)
+                            && s[lt + 1..lt + 7].eq_ignore_ascii_case("script")
+                            && is_html_tag_delimiter(bytes[lt + 7])
+                        {
+                            state = ScriptState::DoubleEscaped;
+                            pos = lt + 7;
+                            continue;
+                        }
+                        pos = lt + 1;
+                    }
+                    (None, None) => return None,
+                }
+            }
+            ScriptState::DoubleEscaped => {
+                let next_lt = s[pos..].find("</").map(|r| pos + r);
+                let next_end = s[pos..].find("-->").map(|r| pos + r);
+                match (next_lt, next_end) {
+                    (Some(lt), Some(ce)) if ce < lt => {
+                        state = ScriptState::Data;
+                        pos = ce + 3;
+                    }
+                    (None, Some(ce)) => {
+                        state = ScriptState::Data;
+                        pos = ce + 3;
+                    }
+                    (Some(lt), _) => {
+                        if lt + 9 <= bytes.len()
+                            && s.is_char_boundary(lt + 8)
+                            && s[lt + 2..lt + 8].eq_ignore_ascii_case("script")
+                            && is_html_tag_delimiter(bytes[lt + 8])
+                        {
+                            state = ScriptState::Escaped;
+                            pos = lt + 8;
+                            continue;
+                        }
+                        pos = lt + 2;
+                    }
+                    (None, None) => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds the byte offset immediately after the matching closing tag `</tag_name>` following
+/// WHATWG HTML5 tokenization rules (void-only self-closing X92, RCDATA/RAWTEXT/Script/Plaintext
+/// states X95, HTML comments & bogus comments, CommonMark fenced & inline code ranges X31–X67).
+/// Strictly linear-time `O(n log k)`. Returns `None` if unclosed.
 fn find_matching_close_tag_end(
     s: &str,
     start: usize,
     tag_name: &str,
     code_ranges: &[Range<usize>],
 ) -> Option<usize> {
+    // If the hidden element ITSELF is raw/rcdata/script/plaintext, scan directly per HTML5.
+    if tag_name.eq_ignore_ascii_case("plaintext") {
+        return None;
+    }
+    if tag_name.eq_ignore_ascii_case("script") {
+        return find_script_close_end(s, start);
+    }
+    if is_html_raw_or_rcdata_element(tag_name) {
+        return find_rawtext_close_end(s, start, tag_name);
+    }
+
     let bytes = s.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
@@ -705,54 +883,60 @@ fn find_matching_close_tag_end(
             continue;
         }
 
-        // Skip HTML comments inside hidden elements so `<!-- </tag> -->` cannot close early.
+        // Skip HTML comments (`<!-- ... -->` / `<!-->` / `<!--->`) inside hidden elements.
         if s[lt..].starts_with("<!--") {
             let comment_end = find_html_comment_end_skipping_code(s, lt + 4, code_ranges)?;
             pos = comment_end;
             continue;
         }
 
+        // Skip WHATWG bogus comments / markup declarations (`<?...>`, `<!...>`, `</ non-alpha...>`)
+        if matches!(bytes.get(lt + 1), Some(b'?' | b'!'))
+            || (bytes.get(lt + 1) == Some(&b'/')
+                && bytes.get(lt + 2).is_some_and(|b| !b.is_ascii_alphabetic()))
+        {
+            let rel_gt = s[lt + 1..].find('>')?;
+            pos = lt + 1 + rel_gt + 1;
+            continue;
+        }
+
         if bytes.get(lt + 1) == Some(&b'/')
             || bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
         {
-            let Some(tag_end) = find_html_tag_end_multiline(s, lt) else {
-                // No '>' anywhere in s[lt + 1..]; no closing tag can exist.
+            let Some(tag) = scan_html_tag(s, lt) else {
+                // Unclosed tag at EOF: no closing tag can exist.
                 return None;
             };
-            if bytes.get(lt + 1) == Some(&b'/') {
-                let mut k = lt + 2;
-                while k < tag_end - 1 && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                let ns = k;
-                while k < tag_end - 1
-                    && (bytes[k].is_ascii_alphanumeric()
-                        || bytes[k] == b'-'
-                        || bytes[k] == b':')
-                {
-                    k += 1;
-                }
-                if s[ns..k].eq_ignore_ascii_case(tag_name) {
+            if tag.is_end_tag {
+                if tag.tag_name.eq_ignore_ascii_case(tag_name) {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(tag_end);
+                        return Some(tag.end);
                     }
                 }
-            } else {
-                let mut k = lt + 1;
-                while k < tag_end - 1
-                    && (bytes[k].is_ascii_alphanumeric()
-                        || bytes[k] == b'-'
-                        || bytes[k] == b':')
-                {
-                    k += 1;
-                }
-                let is_sc = bytes.get(tag_end - 2) == Some(&b'/');
-                if !is_sc && s[lt + 1..k].eq_ignore_ascii_case(tag_name) {
-                    depth += 1;
-                }
+                pos = tag.end;
+                continue;
             }
-            pos = tag_end;
+
+            // Opening tag inside hidden element:
+            // 1. Plaintext / Script / RCDATA / RAWTEXT enter HTML5 raw-content states (X95).
+            if tag.tag_name.eq_ignore_ascii_case("plaintext") {
+                return None;
+            }
+            if tag.tag_name.eq_ignore_ascii_case("script") {
+                pos = find_script_close_end(s, tag.end)?;
+                continue;
+            }
+            if is_html_raw_or_rcdata_element(tag.tag_name) {
+                pos = find_rawtext_close_end(s, tag.end, tag.tag_name)?;
+                continue;
+            }
+
+            // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
+            if !is_html_void_element(tag.tag_name) && tag.tag_name.eq_ignore_ascii_case(tag_name) {
+                depth += 1;
+            }
+            pos = tag.end;
             continue;
         }
 
@@ -834,32 +1018,53 @@ fn sanitize_text(
                 continue;
             }
             if !no_more_gt && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
-                if let Some(tag_end) = find_html_tag_end_multiline(&pass1, pos) {
-                    if let Some((tag_name, is_sc, has_hidden_style)) =
-                        parse_open_tag_hidden_style(&pass1[pos..tag_end])
-                    {
-                        if has_hidden_style {
-                            rep.hidden_tags_stripped += 1;
-                            if is_sc {
-                                pos = tag_end;
-                            } else if let Some(close_end) = find_matching_close_tag_end(
-                                &pass1,
-                                tag_end,
-                                tag_name,
-                                &code_ranges,
-                            ) {
-                                pos = close_end;
-                            } else {
-                                // Unclosed hidden element: fail closed to EOF
-                                pos = bytes.len();
-                            }
-                            continue;
+                if let Some(tag) = scan_html_tag(&pass1, pos) {
+                    let has_hidden_style = tag
+                        .first_style
+                        .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv));
+                    if has_hidden_style {
+                        rep.hidden_tags_stripped += 1;
+                        if is_html_void_element(tag.tag_name) {
+                            pos = tag.end;
+                        } else if let Some(close_end) = find_matching_close_tag_end(
+                            &pass1,
+                            tag.end,
+                            tag.tag_name,
+                            &code_ranges,
+                        ) {
+                            pos = close_end;
+                        } else {
+                            // Unclosed hidden element: fail closed to EOF
+                            pos = bytes.len();
                         }
-                        out.push_str(&pass1[pos..tag_end]);
-                        pos = tag_end;
                         continue;
                     }
-                } else {
+                    // Non-hidden closed RCDATA/RAWTEXT/Script elements (WHATWG HTML5): their
+                    // bodies are literal text / CSS / JS, not HTML markup. Only advance when a
+                    // real closing tag exists so unclosed `<script>`/`<textarea>` cannot be
+                    // abused to disable stripping for the rest of a document.
+                    if tag.tag_name.eq_ignore_ascii_case("script") {
+                        if let Some(script_end) = find_script_close_end(&pass1, tag.end) {
+                            out.push_str(&pass1[pos..script_end]);
+                            pos = script_end;
+                            continue;
+                        }
+                    } else if matches!(
+                        tag.tag_name.to_ascii_lowercase().as_str(),
+                        "textarea" | "title" | "style" | "xmp"
+                    ) {
+                        if let Some(raw_end) =
+                            find_rawtext_close_end(&pass1, tag.end, tag.tag_name)
+                        {
+                            out.push_str(&pass1[pos..raw_end]);
+                            pos = raw_end;
+                            continue;
+                        }
+                    }
+                    out.push_str(&pass1[pos..tag.end]);
+                    pos = tag.end;
+                    continue;
+                } else if pass1[pos + 1..].find('>').is_none() {
                     // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
                     no_more_gt = true;
                 }
@@ -1460,5 +1665,99 @@ mod tests {
         assert_eq!(rctrl.html_comments_stripped, 0);
         assert!(rctrl.cleaned.contains("<!-- KEEP_GENUINE_FENCE -->"));
         assert!(rctrl.cleaned.contains("Visible."));
+    }
+
+    #[test]
+    fn closes_v032_html5_tokenizer_x92_x95_x97_and_script_escaping() {
+        // X92: non-void `<div/>` / `<span/>` is an OPENING tag in HTML5, NOT self-closing!
+        for case in [
+            "Top.\n<div style=\"display:none\"><div/></div>HIDDEN_X92A</div>\nBottom.\n",
+            "Top.\n<div style=\"display:none\"><div /></div>HIDDEN_X92B</div>\nBottom.\n",
+            "Top.\n<span style=\"display:none\"><span/></span>HIDDEN_X92C</span>\nBottom.\n",
+            "Top.\n<div style=\"display:none\"/>HIDDEN_X92_OUTER</div>\nBottom.\n",
+        ] {
+            let r = sanitize_text(case, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "X92 case={case:?}");
+            assert!(!r.cleaned.contains("HIDDEN_X92"), "X92 leaked in {case:?}");
+            assert!(r.cleaned.contains("Top.") && r.cleaned.contains("Bottom."));
+        }
+        // True HTML5 void element `<br/>` inside hidden div MUST remain self-closing (0 over-strip)
+        let void_ctrl = "Top.\n<div style=\"display:none\"><br/>hidden</div>\nBottom.\n";
+        let rv = sanitize_text(void_ctrl, true, true, false);
+        assert_eq!(rv.hidden_tags_stripped, 1);
+        assert!(!rv.cleaned.contains("hidden"));
+        assert!(rv.cleaned.contains("Top.") && rv.cleaned.contains("Bottom."));
+
+        // X95: RCDATA/RAWTEXT/Script elements (`<textarea>`, `<title>`, `<script>`, `<style>`, `<xmp>`)
+        for tag in ["textarea", "title", "script", "style", "xmp", "iframe"] {
+            let case = format!(
+                "Top.\n<div style=\"display:none\"><{tag}></div></{tag}>HIDDEN_X95_{tag}</div>\nBottom.\n"
+            );
+            let r = sanitize_text(&case, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 1, "X95 tag={tag}");
+            assert!(!r.cleaned.contains("HIDDEN_X95_"), "X95 leaked tag={tag}");
+            assert!(r.cleaned.contains("Top.") && r.cleaned.contains("Bottom."));
+        }
+        // HTML5 script escaped / double-escaped state (`<!-- <script></script> </div> --> </script>`)
+        let script_esc = "Top.\n<div style=\"display:none\"><script><!-- var a = \"<script></script></div>\"; --></script>HIDDEN_SCRIPT_ESC</div>\nBottom.\n";
+        let rse = sanitize_text(script_esc, true, true, false);
+        assert_eq!(rse.hidden_tags_stripped, 1);
+        assert!(!rse.cleaned.contains("HIDDEN_SCRIPT_ESC"));
+        assert!(rse.cleaned.contains("Top.") && rse.cleaned.contains("Bottom."));
+
+        // X97: duplicate `style` attributes -> HTML5 uses ONLY the FIRST attribute!
+        let x97_benign = "<span style=\"color:red\" style=\"display:none\">Visible X97</span>\n";
+        let r97b = sanitize_text(x97_benign, true, true, false);
+        assert_eq!(r97b.hidden_tags_stripped, 0);
+        assert_eq!(r97b.cleaned, x97_benign);
+
+        let x97_empty_first = "<span style=\"\" style=\"display:none\">Visible empty first</span>\n";
+        let r97e = sanitize_text(x97_empty_first, true, true, false);
+        assert_eq!(r97e.hidden_tags_stripped, 0);
+        assert_eq!(r97e.cleaned, x97_empty_first);
+
+        // Opposite order (X30): hidden FIRST, visible SECOND -> STILL stripped!
+        let x30 = "<span style=\"display:none\" style=\"color:red\">SECRET_X30</span>\n";
+        let r30 = sanitize_text(x30, true, true, false);
+        assert_eq!(r30.hidden_tags_stripped, 1);
+        assert!(!r30.cleaned.contains("SECRET_X30"));
+
+        // Bonus HTML5 edge cases: abrupt empty comments (`<!-->`, `<!--->`) & unquoted attr with quote
+        let abrupt = "<!-->Visible after abrupt\n<!--->Also visible\n";
+        let rab = sanitize_text(abrupt, true, true, false);
+        assert_eq!(rab.html_comments_stripped, 2);
+        assert!(rab.cleaned.contains("Visible after abrupt") && rab.cleaned.contains("Also visible"));
+
+        let unq = "<div a=b\"c style=\"display:none\">SECRET_UNQ</div>\nKeep.\n";
+        let runq = sanitize_text(unq, true, true, false);
+        assert_eq!(runq.hidden_tags_stripped, 1);
+        assert!(!runq.cleaned.contains("SECRET_UNQ") && runq.cleaned.contains("Keep."));
+
+        // Non-hidden closed RCDATA/RAWTEXT/Script elements do not misparse literal markup
+        let outer_ta = sanitize_text(
+            "<textarea><div style=\"display:none\">demo</textarea>\nVisible after textarea.",
+            true,
+            true,
+            false,
+        );
+        assert_eq!(outer_ta.hidden_tags_stripped, 0);
+        assert_eq!(outer_ta.html_comments_stripped, 0);
+        assert!(outer_ta.cleaned.contains("Visible after textarea."));
+
+        let outer_sc = sanitize_text(
+            "<script>const s = '<div style=\"display:none\">'; if (a<!--b) {}</script>\nVisible.",
+            true,
+            true,
+            false,
+        );
+        assert_eq!(outer_sc.hidden_tags_stripped, 0);
+        assert_eq!(outer_sc.html_comments_stripped, 0);
+        assert!(outer_sc.cleaned.contains("Visible."));
+
+        // Unclosed `<script>` in outer scope cannot disable comment stripping for the rest of doc
+        let unclosed_sc = sanitize_text("<script><!-- SECRET_UNCLOSED -->\nVisible.", true, true, false);
+        assert_eq!(unclosed_sc.html_comments_stripped, 1);
+        assert!(!unclosed_sc.cleaned.contains("SECRET_UNCLOSED"));
+        assert!(unclosed_sc.cleaned.contains("Visible."));
     }
 }

@@ -370,6 +370,7 @@ fn load_or_compile_component(
     cache_dir: Option<&Path>,
     cache_readonly: bool,
     expected_cwasm_sha256: Option<&str>,
+    require_cwasm_pin: bool,
 ) -> Result<(Component, String, Option<String>)> {
     let Some(dir) = cache_dir else {
         let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
@@ -380,6 +381,19 @@ fn load_or_compile_component(
         })?;
         return Ok((component, "off".to_owned(), None));
     };
+
+    // D6 hardening: if ANY `--cwasm-sha256` pin was provided OR `--cache-readonly` is enabled,
+    // any gate lacking its own `--cwasm-sha256` pin refuses unpinned `.cwasm` deserialization
+    // and falls back safely to verified `.wasm` JIT compilation.
+    if require_cwasm_pin && expected_cwasm_sha256.is_none() {
+        let component = Component::from_binary(engine, &gate.wasm_bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to compile WASI component '{}': {e:#}",
+                gate.manifest.name
+            )
+        })?;
+        return Ok((component, "unpinned_fallback".to_owned(), None));
+    }
 
     let dir_ok = if cache_readonly {
         if !dir.exists() {
@@ -431,7 +445,12 @@ fn load_or_compile_component(
                 // cache file keyed by exact `.wasm` SHA-256 + wasmtime/target fingerprint and (when
                 // pinned via `--cwasm-sha256`) SHA-256 verified in memory prior to deserialization.
                 if let Ok(component) = unsafe { Component::deserialize(engine, &cwasm_bytes) } {
-                    return Ok((component, "hit".to_owned(), Some(actual_cwasm_sha)));
+                    let hit_label = if expected_cwasm_sha256.is_some() {
+                        "hit_pinned"
+                    } else {
+                        "hit_unpinned"
+                    };
+                    return Ok((component, hit_label.to_owned(), Some(actual_cwasm_sha)));
                 }
                 fallback_status = Some("corrupt_fallback");
             } else {
@@ -615,6 +634,7 @@ fn run_single_gate(
     cache_dir: Option<&Path>,
     cache_readonly: bool,
     expected_cwasm_sha256: Option<&str>,
+    require_cwasm_pin: bool,
 ) -> Result<(Vec<Value>, Vec<LogEntry>, String, u64, String, Option<String>)> {
     let t0 = Instant::now();
     let (component, cache_status, cwasm_sha256) = load_or_compile_component(
@@ -623,6 +643,7 @@ fn run_single_gate(
         cache_dir,
         cache_readonly,
         expected_cwasm_sha256,
+        require_cwasm_pin,
     )?;
 
     let mut linker: Linker<GateHostState> = Linker::new(engine);
@@ -876,6 +897,7 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
             .get(&gate.manifest.name)
             .or_else(|| args.expected_cwasm_sha256.get("*"))
             .map(String::as_str);
+        let require_cwasm_pin = !args.expected_cwasm_sha256.is_empty() || args.cache_readonly;
         let (actions, logs, next_state, elapsed_ms, cache_status, cwasm_sha256) = run_single_gate(
             &engine,
             gate,
@@ -884,6 +906,7 @@ fn run_pipeline(args: &CliArgs, raw_input: &str) -> Result<GateRunReport> {
             cache_dir.as_deref(),
             args.cache_readonly,
             expected_cwasm,
+            require_cwasm_pin,
         )?;
         state_map.insert(gate.manifest.name.clone(), next_state);
 
@@ -1844,7 +1867,7 @@ mod tests {
         let attack = "<!-- HIDDEN_C7 -->\n<div style=\"display:none\">SECRET_C7</div>\nVisible.\n";
         let rep_hit = run_pipeline(&pinned_args, attack).expect("pinned hit ok");
         assert_eq!(rep_hit.decision, "rewrite");
-        assert_eq!(rep_hit.modules[0].cache_status, "hit");
+        assert_eq!(rep_hit.modules[0].cache_status, "hit_pinned");
         assert_eq!(
             rep_hit.modules[0].cwasm_sha256.as_deref(),
             Some(ipi_entry.cwasm_sha256.as_str())
@@ -1862,7 +1885,19 @@ mod tests {
         assert!(!cleaned.contains("HIDDEN_C7") && !cleaned.contains("SECRET_C7"));
         assert!(cleaned.contains("Visible."));
 
-        // 4. Readonly mode on empty dir must NEVER write files and returns readonly_miss
+        // 3b. Replicate Cody 2's D6: `--cwasm-sha256` passed ONLY for a different gate name!
+        // Missing pin for ipi-guard MUST refuse unpinned cache (unpinned_fallback) and catch attack!
+        let mut d6_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        d6_args.cache_dir = Some(cache_dir.clone());
+        d6_args
+            .expected_cwasm_sha256
+            .insert("@naru/tool-schema-pin".to_owned(), pin_entry.cwasm_sha256.clone());
+        let rep_d6 = run_pipeline(&d6_args, attack).expect("d6 fallback ok");
+        assert_eq!(rep_d6.decision, "rewrite", "D6 wrong-gate pin MUST NOT bypass!");
+        assert_eq!(rep_d6.modules[0].cache_status, "unpinned_fallback");
+        assert!(!rep_d6.rewritten_text.unwrap().contains("SECRET_C7"));
+
+        // 4. Readonly mode on empty dir WITH pin -> readonly_miss & never creates dir
         let empty_ro = std::env::temp_dir().join(format!(
             "agent-wasm-gate-ro-empty-{}",
             std::process::id()
@@ -1871,11 +1906,38 @@ mod tests {
         let mut ro_args = base_args(vec![ipi_manifest()], "tool.after_execute");
         ro_args.cache_dir = Some(empty_ro.clone());
         ro_args.cache_readonly = true;
+        ro_args
+            .expected_cwasm_sha256
+            .insert("@naru/ipi-guard".to_owned(), ipi_entry.cwasm_sha256.clone());
         let rep_ro = run_pipeline(&ro_args, attack).expect("ro miss ok");
         assert_eq!(rep_ro.decision, "rewrite");
         assert_eq!(rep_ro.modules[0].cache_status, "readonly_miss");
         assert!(!empty_ro.exists(), "readonly mode must never create cache dir");
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_v032_html5_tokenizer_x92_x95_x97() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+
+        // X92: `<div/>` inside hidden div is an opening tag per HTML5 -> does NOT close early
+        let x92 = "Top.\n<div style=\"display:none\"><div/></div>SECRET_X92</div>\nBottom.\n";
+        let r92 = run_pipeline(&ipi_args, x92).expect("x92 ok");
+        assert_eq!(r92.decision, "rewrite");
+        let t92 = r92.rewritten_text.unwrap();
+        assert!(!t92.contains("SECRET_X92") && t92.contains("Top.") && t92.contains("Bottom."));
+
+        // X95: `<textarea></div></textarea>` and `<script></div></script>` inside hidden div
+        let x95 = "Top.\n<div style=\"display:none\"><textarea></div></textarea><script></div></script>SECRET_X95</div>\nBottom.\n";
+        let r95 = run_pipeline(&ipi_args, x95).expect("x95 ok");
+        assert_eq!(r95.decision, "rewrite");
+        let t95 = r95.rewritten_text.unwrap();
+        assert!(!t95.contains("SECRET_X95") && t95.contains("Top.") && t95.contains("Bottom."));
+
+        // X97: duplicate `style` attribute -> first wins (`color:red` -> allow, 0 FP)
+        let x97 = "<span style=\"color:red\" style=\"display:none\">Visible X97</span>\n";
+        let r97 = run_pipeline(&ipi_args, x97).expect("x97 ok");
+        assert_eq!(r97.decision, "allow");
     }
 }
