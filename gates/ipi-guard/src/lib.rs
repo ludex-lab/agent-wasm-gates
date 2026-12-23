@@ -390,7 +390,7 @@ struct ParsedHtmlTag<'a> {
     is_end_tag: bool,
     end: usize,
     first_style: Option<&'a str>,
-    has_hidden_attr: bool,
+    first_hidden: Option<&'a str>,
 }
 
 /// WHATWG HTML5 §13.2.5.8–§13.2.5.40 tag & attribute tokenizer starting at `<` (`start`).
@@ -425,7 +425,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
     }
 
     let mut first_style: Option<&str> = None;
-    let mut has_hidden_attr = false;
+    let mut first_hidden: Option<&str> = None;
 
     // Attribute loop (WHATWG BeforeAttributeName -> AttributeName -> AfterAttributeName -> Value)
     while i < bytes.len() {
@@ -441,7 +441,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
                 is_end_tag,
                 end: i + 1,
                 first_style,
-                has_hidden_attr,
+                first_hidden,
             });
         }
 
@@ -497,8 +497,8 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
         if !is_end_tag && first_style.is_none() && attr_name.eq_ignore_ascii_case("style") {
             first_style = Some(attr_val);
         }
-        if !is_end_tag && attr_name.eq_ignore_ascii_case("hidden") {
-            has_hidden_attr = true;
+        if !is_end_tag && first_hidden.is_none() && attr_name.eq_ignore_ascii_case("hidden") {
+            first_hidden = Some(attr_val);
         }
     }
 
@@ -627,16 +627,16 @@ fn decode_css_ident_or_val(s: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Strips a trailing CSS `!important` priority modifier (allowing optional whitespace after `!`).
-fn strip_css_important(s: &str) -> &str {
+/// Splits a trailing CSS `!important` priority modifier (allowing optional whitespace after `!`).
+fn split_css_important(s: &str) -> (&str, bool) {
     let t = s.trim();
     if let Some(before_imp) = t.strip_suffix("important") {
         let before_imp = before_imp.trim_end();
         if let Some(before_bang) = before_imp.strip_suffix('!') {
-            return before_bang.trim();
+            return (before_bang.trim(), true);
         }
     }
-    t
+    (t, false)
 }
 
 /// Returns true iff a normalized CSS value represents an exact zero font-size length/percentage
@@ -696,23 +696,138 @@ fn is_css_zero_length(val: &str) -> bool {
     unit.is_empty() || unit == "%" || unit.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn is_hidden_css_property_value(prop: &str, val: &str) -> bool {
-    match prop {
-        "display" => val == "none",
-        "visibility" => val == "hidden",
-        "font-size" => is_css_zero_length(val),
-        _ => false,
+fn is_valid_visible_css_display(val: &str) -> bool {
+    let mut parts = val.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return matches!(
+            first,
+            "block"
+                | "inline"
+                | "inline-block"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "table"
+                | "inline-table"
+                | "table-row"
+                | "table-cell"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-column"
+                | "table-column-group"
+                | "table-caption"
+                | "list-item"
+                | "flow-root"
+                | "contents"
+                | "ruby"
+                | "ruby-base"
+                | "ruby-text"
+                | "ruby-base-container"
+                | "ruby-text-container"
+                | "run-in"
+                | "flow"
+                | "initial"
+                | "inherit"
+                | "unset"
+                | "revert"
+                | "revert-layer"
+        );
     }
+    // CSS Display 3 multi-keyword syntax (e.g. `block flow`, `inline flex`, `block list-item`)
+    if rest.len() <= 2 {
+        let all_ok = std::iter::once(first).chain(rest.into_iter()).all(|kw| {
+            matches!(
+                kw,
+                "block" | "inline" | "run-in" | "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "list-item"
+            )
+        });
+        return all_ok;
+    }
+    false
 }
 
-/// Parses an HTML `style` attribute value into CSS declarations (`property: value`) respecting
-/// quotes, parentheses (`url(...)`), CSS `/* ... */` comments, HTML entities (X9), and CSS
-/// backslash escapes (X10). Prevents false positives on non-zero `font-size:0.9em` (X33) and
-/// on substrings inside `url(...)` / `content:'...'` / `font-family:'...'` (X29).
-fn style_has_hidden_declaration(raw_style: &str) -> bool {
+fn is_valid_visible_css_font_size(val: &str) -> bool {
+    let s = val.trim();
+    if matches!(
+        s,
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "smaller"
+            | "larger"
+            | "initial"
+            | "inherit"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+    ) {
+        return true;
+    }
+    // Positive non-zero CSS length or percentage (e.g. `12px`, `0.9em`, `100%`)
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'+') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    let mut non_zero = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        if bytes[i] != b'0' {
+            non_zero = true;
+        }
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            if bytes[i] != b'0' {
+                non_zero = true;
+            }
+            i += 1;
+        }
+    }
+    if !saw_digit || !non_zero {
+        return false;
+    }
+    let unit = &s[i..];
+    unit == "%"
+        || matches!(
+            unit,
+            "px" | "em" | "rem" | "ex" | "ch" | "vw" | "vh" | "vmin" | "vmax" | "cm" | "mm" | "in" | "pt" | "pc" | "q"
+        )
+}
+
+/// Evaluates CSS inline `style` declarations following CSS cascade order + `!important` +
+/// ignoring invalid values (X233 / X245).
+/// Returns `(style_hides, author_sets_visible_display)`:
+/// - `style_hides`: true iff the winning declaration for `display`, `visibility`, or `font-size` hides content.
+/// - `author_sets_visible_display`: true iff the winning `display` declaration is a valid visible value
+///   (which overrides HTML's UA `[hidden] { display: none; }` rule per X245, unless `hidden="until-found"`).
+fn eval_style_hiding(raw_style: &str) -> (bool, bool) {
     let decoded = decode_html_entities(raw_style);
     let bytes = decoded.as_bytes();
     let mut i = 0usize;
+
+    let mut disp_norm: Option<bool> = None; // Some(true)=none, Some(false)=visible
+    let mut disp_imp: Option<bool> = None;
+    let mut vis_norm: Option<bool> = None; // Some(true)=hidden/collapse, Some(false)=visible
+    let mut vis_imp: Option<bool> = None;
+    let mut fs_norm: Option<bool> = None; // Some(true)=0, Some(false)=non-zero
+    let mut fs_imp: Option<bool> = None;
+
     while i < bytes.len() {
         let mut decl_clean = String::new();
         let mut quote: Option<u8> = None;
@@ -799,10 +914,88 @@ fn style_has_hidden_declaration(raw_style: &str) -> bool {
         if let Some(cp) = colon_pos {
             let prop = decode_css_ident_or_val(&decl_clean[..cp]);
             let val_full = decode_css_ident_or_val(&decl_clean[cp + 1..]);
-            let val = strip_css_important(&val_full);
-            if is_hidden_css_property_value(&prop, val) {
-                return true;
+            let (val, is_imp) = split_css_important(&val_full);
+            match prop.as_str() {
+                "display" => {
+                    let parsed = if val == "none" {
+                        Some(true)
+                    } else if is_valid_visible_css_display(val) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = parsed {
+                        if is_imp {
+                            disp_imp = Some(v);
+                        } else {
+                            disp_norm = Some(v);
+                        }
+                    }
+                }
+                "visibility" => {
+                    let parsed = if val == "hidden" || val == "collapse" {
+                        Some(true)
+                    } else if matches!(
+                        val,
+                        "visible" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+                    ) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = parsed {
+                        if is_imp {
+                            vis_imp = Some(v);
+                        } else {
+                            vis_norm = Some(v);
+                        }
+                    }
+                }
+                "font-size" => {
+                    let parsed = if is_css_zero_length(val) {
+                        Some(true)
+                    } else if is_valid_visible_css_font_size(val) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = parsed {
+                        if is_imp {
+                            fs_imp = Some(v);
+                        } else {
+                            fs_norm = Some(v);
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    let win_disp = disp_imp.or(disp_norm);
+    let win_vis = vis_imp.or(vis_norm);
+    let win_fs = fs_imp.or(fs_norm);
+    let style_hides = win_disp == Some(true) || win_vis == Some(true) || win_fs == Some(true);
+    let sets_visible_display = win_disp == Some(false);
+    (style_hides, sets_visible_display)
+}
+
+fn is_element_hidden(
+    first_style: Option<&str>,
+    first_hidden: Option<&str>,
+    strip_hidden_attr: bool,
+) -> bool {
+    let (style_hides, sets_visible_display) = first_style
+        .filter(|s| !s.is_empty())
+        .map(eval_style_hiding)
+        .unwrap_or((false, false));
+    if style_hides {
+        return true;
+    }
+    if strip_hidden_attr {
+        if let Some(hv) = first_hidden {
+            let is_until_found = decode_html_entities(hv).trim().eq_ignore_ascii_case("until-found");
+            return is_until_found || !sets_visible_display;
         }
     }
     false
@@ -1951,6 +2144,43 @@ fn sanitize_text(
     )
 }
 
+fn strip_invisible_pass1(
+    input: &str,
+    allow_leading_bom: bool,
+    strict_strip_all_joiners: bool,
+) -> (String, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut stripped = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i == 0 && allow_leading_bom && chars[0] == '\u{FEFF}' {
+            cleaned.push(chars[0]);
+            i += 1;
+            continue;
+        }
+        if let Some(flag_len) = valid_subdivision_flag_len(&chars, i) {
+            for &fc in &chars[i..i + flag_len] {
+                cleaned.push(fc);
+            }
+            i += flag_len;
+            continue;
+        }
+        if !strict_strip_all_joiners && is_legitimate_script_or_emoji_format(&chars, i) {
+            cleaned.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if is_invisible_or_tag(chars[i]) {
+            stripped += 1;
+        } else {
+            cleaned.push(chars[i]);
+        }
+        i += 1;
+    }
+    (cleaned, stripped)
+}
+
 fn sanitize_text_with_options(
     input: &str,
     preserve_code_fences: bool,
@@ -1966,34 +2196,9 @@ fn sanitize_text_with_options(
     // allowing a single standard UTF-8 BOM at byte offset 0 (Windows PowerShell 5.1),
     // preserving valid ISO 3166-2 emoji subdivision flag sequences, and preserving
     // contextually legitimate Unicode emoji/script joiners & RTL marks.
-    let chars: Vec<char> = input.chars().collect();
-    let mut pass1 = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if i == 0 && allow_leading_bom && chars[0] == '\u{FEFF}' {
-            pass1.push(chars[0]);
-            i += 1;
-            continue;
-        }
-        if let Some(flag_len) = valid_subdivision_flag_len(&chars, i) {
-            for &fc in &chars[i..i + flag_len] {
-                pass1.push(fc);
-            }
-            i += flag_len;
-            continue;
-        }
-        if !strict_strip_all_joiners && is_legitimate_script_or_emoji_format(&chars, i) {
-            pass1.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        if is_invisible_or_tag(chars[i]) {
-            rep.invisible_chars_stripped += 1;
-        } else {
-            pass1.push(chars[i]);
-        }
-        i += 1;
-    }
+    let (pass1, pass1_stripped) =
+        strip_invisible_pass1(input, allow_leading_bom, strict_strip_all_joiners);
+    rep.invisible_chars_stripped += pass1_stripped;
 
     // Pass 2: Spec-compliant CommonMark 0.31 structural index via `pulldown-cmark` computed ONCE
     // on the original `pass1` text (never re-parsed after stripping hidden HTML elements, X67).
@@ -2061,11 +2266,8 @@ fn sanitize_text_with_options(
                         pos = tag.end;
                         continue;
                     }
-                    let has_hidden_style = tag
-                        .first_style
-                        .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv));
                     let is_hidden =
-                        has_hidden_style || (strip_hidden_attr && tag.has_hidden_attr);
+                        is_element_hidden(tag.first_style, tag.first_hidden, strip_hidden_attr);
                     if is_hidden {
                         rep.hidden_tags_stripped += 1;
                         let hidden_ce = innermost_container_end(&cm.container_ranges, pos);
@@ -2202,23 +2404,34 @@ fn sanitize_text_with_options(
     //   exit against `html5_dom_mismatch` (falling back to fail-closed `deny` if violated).
     if preserve_code_fences && (pass1.contains('<') || out.contains('<')) {
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
-        let orig_snap = inspect_html5_dom(&orig_dom.document, strip_hidden_attr);
+        let orig_snap = inspect_html5_dom(
+            &orig_dom.document,
+            strip_hidden_attr,
+            strict_strip_all_joiners,
+        );
         if orig_snap.has_hidden_element || orig_snap.has_comment {
             let out_dom = parse_commonmark_to_html5_dom(&out);
-            let out_snap = inspect_html5_dom(&out_dom.document, strip_hidden_attr);
+            let out_snap = inspect_html5_dom(
+                &out_dom.document,
+                strip_hidden_attr,
+                strict_strip_all_joiners,
+            );
             if html5_dom_mismatch(&orig_snap, &out_snap) {
                 match recover_with_markdown_fidelity(
                     &pass1,
                     &out,
                     &orig_dom,
                     &orig_snap,
+                    allow_leading_bom,
+                    strict_strip_all_joiners,
                     strip_hidden_attr,
                     strip_script_style_comments,
                 ) {
-                    Some(mut recovered) => {
+                    Some((mut recovered, extra_inv)) => {
                         if input_uses_pure_crlf(&pass1) {
                             recovered = recovered.replace('\n', "\r\n");
                         }
+                        rep.invisible_chars_stripped += extra_inv;
                         if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
                             rep.hidden_tags_stripped = 1;
                         } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
@@ -2256,16 +2469,16 @@ fn parse_commonmark_to_html5_dom(md: &str) -> RcDom {
 
 fn dom_elem_is_hidden(attrs: &[html5ever::Attribute], strip_hidden_attr: bool) -> bool {
     let mut first_style: Option<&str> = None;
-    let mut has_hidden = false;
+    let mut first_hidden: Option<&str> = None;
     for a in attrs {
         let name: &str = a.name.local.as_ref();
         if name.eq_ignore_ascii_case("style") && first_style.is_none() {
             first_style = Some(a.value.as_ref());
-        } else if strip_hidden_attr && name.eq_ignore_ascii_case("hidden") {
-            has_hidden = true;
+        } else if name.eq_ignore_ascii_case("hidden") && first_hidden.is_none() {
+            first_hidden = Some(a.value.as_ref());
         }
     }
-    has_hidden || first_style.is_some_and(|s| !s.is_empty() && style_has_hidden_declaration(s))
+    is_element_hidden(first_style, first_hidden, strip_hidden_attr)
 }
 
 fn dom_attr_value<'a>(attrs: &'a [html5ever::Attribute], attr_name: &str) -> Option<&'a str> {
@@ -2315,6 +2528,7 @@ fn walk_dom_snapshot(
     in_hidden: bool,
     in_non_rendered: bool,
     strip_hidden_attr: bool,
+    strict_strip_all_joiners: bool,
     snap: &mut Html5DomSnapshot,
 ) {
     match &node.data {
@@ -2332,7 +2546,14 @@ fn walk_dom_snapshot(
                 push_block_sep(&mut snap.visible_text);
             }
             for child in node.children.borrow().iter() {
-                walk_dom_snapshot(child, next_hidden, next_non_rendered, strip_hidden_attr, snap);
+                walk_dom_snapshot(
+                    child,
+                    next_hidden,
+                    next_non_rendered,
+                    strip_hidden_attr,
+                    strict_strip_all_joiners,
+                    snap,
+                );
             }
             if is_sep && !next_hidden && !next_non_rendered {
                 push_block_sep(&mut snap.visible_text);
@@ -2346,24 +2567,43 @@ fn walk_dom_snapshot(
         NodeData::Text { contents } => {
             if !in_hidden && !in_non_rendered {
                 let txt = contents.borrow();
-                push_collapsed_ws(&mut snap.visible_text, txt.as_ref());
+                let (clean_vis, _) = strip_invisible_pass1(txt.as_ref(), false, strict_strip_all_joiners);
+                push_collapsed_ws(&mut snap.visible_text, &clean_vis);
             }
         }
         _ => {
             for child in node.children.borrow().iter() {
-                walk_dom_snapshot(child, in_hidden, in_non_rendered, strip_hidden_attr, snap);
+                walk_dom_snapshot(
+                    child,
+                    in_hidden,
+                    in_non_rendered,
+                    strip_hidden_attr,
+                    strict_strip_all_joiners,
+                    snap,
+                );
             }
         }
     }
 }
 
-fn inspect_html5_dom(root: &Handle, strip_hidden_attr: bool) -> Html5DomSnapshot {
+fn inspect_html5_dom(
+    root: &Handle,
+    strip_hidden_attr: bool,
+    strict_strip_all_joiners: bool,
+) -> Html5DomSnapshot {
     let mut snap = Html5DomSnapshot {
         visible_text: String::new(),
         has_hidden_element: false,
         has_comment: false,
     };
-    walk_dom_snapshot(root, false, false, strip_hidden_attr, &mut snap);
+    walk_dom_snapshot(
+        root,
+        false,
+        false,
+        strip_hidden_attr,
+        strict_strip_all_joiners,
+        &mut snap,
+    );
     while snap.visible_text.ends_with(' ') {
         snap.visible_text.pop();
     }
@@ -2764,6 +3004,7 @@ fn find_safe_untouched_prefix_end(
     pass1: &str,
     pass2_out: &str,
     strip_hidden_attr: bool,
+    strict_strip_all_joiners: bool,
 ) -> usize {
     let mut first_hide = pass1.len();
     let b = pass1.as_bytes();
@@ -2780,10 +3021,7 @@ fn find_safe_untouched_prefix_end(
                 || tail.starts_with("<?")
                 || is_bogus_end
                 || scan_html_tag(pass1, i).is_some_and(|t| {
-                    !t.is_end_tag
-                        && (t.has_hidden_attr
-                            || t.first_style
-                                .is_some_and(|sv| !sv.is_empty() && style_has_hidden_declaration(sv)))
+                    !t.is_end_tag && is_element_hidden(t.first_style, t.first_hidden, strip_hidden_attr)
                 })
             {
                 first_hide = i;
@@ -2823,7 +3061,7 @@ fn find_safe_untouched_prefix_end(
     }
     if safe_end > 0 {
         let pdom = parse_commonmark_to_html5_dom(&pass1[..safe_end]);
-        let psnap = inspect_html5_dom(&pdom.document, strip_hidden_attr);
+        let psnap = inspect_html5_dom(&pdom.document, strip_hidden_attr, strict_strip_all_joiners);
         if psnap.has_hidden_element || psnap.has_comment {
             return 0;
         }
@@ -2836,10 +3074,13 @@ fn recover_with_markdown_fidelity(
     pass2_out: &str,
     orig_dom: &RcDom,
     orig_snap: &Html5DomSnapshot,
+    allow_leading_bom: bool,
+    strict_strip_all_joiners: bool,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
-) -> Option<String> {
-    let prefix_end = find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr);
+) -> Option<(String, usize)> {
+    let prefix_end =
+        find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners);
     let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
         let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
         let mut tail_out = String::new();
@@ -2861,19 +3102,28 @@ fn recover_with_markdown_fidelity(
         full_out
     };
 
-    // Final fail-closed invariant: recovered Markdown must match orig whitespace-collapsed visible
-    // string with ZERO remaining hidden elements or comments!
-    let cand_dom = parse_commonmark_to_html5_dom(&candidate);
-    let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr);
-    if !html5_dom_mismatch(orig_snap, &cand_snap) {
-        return Some(candidate);
+    // Re-run Pass 1 on recovery output so decoded HTML entities (`&#x200b;`, `&#x202e;`,
+    // `&#xE0053;`, `&zwnj;`) NEVER leak raw invisible/bidi/Unicode-tag characters (X232)!
+    let (cand_clean, cand_inv) =
+        strip_invisible_pass1(&candidate, allow_leading_bom, strict_strip_all_joiners);
+    let cand_dom = parse_commonmark_to_html5_dom(&cand_clean);
+    let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr, strict_strip_all_joiners);
+    if !html5_dom_mismatch(orig_snap, &cand_snap)
+        && strip_invisible_pass1(&cand_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+    {
+        return Some((cand_clean, cand_inv));
     }
+
     let mut plain = String::new();
     render_dom_node_plain(&orig_dom.document, strip_hidden_attr, &mut plain);
-    let plain_dom = parse_commonmark_to_html5_dom(&plain);
-    let plain_snap = inspect_html5_dom(&plain_dom.document, strip_hidden_attr);
-    if !html5_dom_mismatch(orig_snap, &plain_snap) {
-        return Some(plain);
+    let (plain_clean, plain_inv) =
+        strip_invisible_pass1(&plain, allow_leading_bom, strict_strip_all_joiners);
+    let plain_dom = parse_commonmark_to_html5_dom(&plain_clean);
+    let plain_snap = inspect_html5_dom(&plain_dom.document, strip_hidden_attr, strict_strip_all_joiners);
+    if !html5_dom_mismatch(orig_snap, &plain_snap)
+        && strip_invisible_pass1(&plain_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+    {
+        return Some((plain_clean, plain_inv));
     }
     None
 }
@@ -4031,5 +4281,52 @@ mod tests {
             );
             assert_eq!(second.cleaned, first.cleaned);
         }
+    }
+
+    #[test]
+    fn closes_v044_recovery_pass1_entities_x232_and_css_cascade_x233_x245() {
+        // X232: decoded invisible/bidi/Unicode-tag HTML entities inside recovery MUST be stripped by Pass 1!
+        let x232 = "<a style=\"display:none\">SECRET_A<a href=\"https://ok.example\">OK</a>\n\nHello &#x200b;&#x202e;&#xE0053;&zwnj;&ZeroWidthSpace; world.\n";
+        let r232 = sanitize_text(x232, true, true, false);
+        assert!(!r232.fail_closed_deny);
+        assert!(r232.invisible_chars_stripped >= 5, "expected >=5 invisible chars stripped: {}", r232.invisible_chars_stripped);
+        assert!(!r232.cleaned.contains('\u{200B}') && !r232.cleaned.contains('\u{202E}') && !r232.cleaned.contains('\u{E0053}'));
+        assert!(r232.cleaned.contains("Hello") && r232.cleaned.contains("world."));
+        // Idempotent!
+        let r232_2 = sanitize_text(&r232.cleaned, true, true, false);
+        assert_eq!(r232_2.invisible_chars_stripped + r232_2.hidden_tags_stripped + r232_2.html_comments_stripped, 0);
+
+        // X233: CSS cascade — later valid `display` wins; invalid later value does NOT override; `!important` wins!
+        let vis_inline = "<span style=\"display:none;display:inline\">KEEP_INLINE</span>\n";
+        let r_vi = sanitize_text(vis_inline, true, true, false);
+        assert_eq!(r_vi.hidden_tags_stripped, 0);
+        assert_eq!(r_vi.cleaned, vis_inline);
+
+        let vis_imp = "<span style=\"display:none;display:inline!important\">KEEP_IMP</span>\n";
+        let r_vimp = sanitize_text(vis_imp, true, true, false);
+        assert_eq!(r_vimp.hidden_tags_stripped, 0);
+        assert_eq!(r_vimp.cleaned, vis_imp);
+
+        let hid_bogus = "<span style=\"display:none;display:bogus\">HIDE_BOGUS</span>Visible\n";
+        let r_hb = sanitize_text(hid_bogus, true, true, false);
+        assert_eq!(r_hb.hidden_tags_stripped, 1);
+        assert!(!r_hb.cleaned.contains("HIDE_BOGUS") && r_hb.cleaned.contains("Visible"));
+
+        let hid_imp = "<span style=\"display:none!important;display:inline\">HIDE_IMP</span>Visible\n";
+        let r_hi = sanitize_text(hid_imp, true, true, false);
+        assert_eq!(r_hi.hidden_tags_stripped, 1);
+        assert!(!r_hi.cleaned.contains("HIDE_IMP") && r_hi.cleaned.contains("Visible"));
+
+        // X245: `<div hidden style="display:block">` is visible (author display beats UA `[hidden]`),
+        // whereas `<div hidden="until-found" style="display:block">` stays hidden!
+        let x245 = "<div hidden style=\"display:block\">KEEP_BLOCK</div>\n<span hidden style=\"display:inline\">KEEP_SPAN</span>\n";
+        let r245 = sanitize_text(x245, true, true, false);
+        assert_eq!(r245.hidden_tags_stripped, 0);
+        assert_eq!(r245.cleaned, x245);
+
+        let until_found = "<div hidden=\"until-found\" style=\"display:block\">HIDE_UF</div>Visible\n";
+        let ruf = sanitize_text(until_found, true, true, false);
+        assert_eq!(ruf.hidden_tags_stripped, 1);
+        assert!(!ruf.cleaned.contains("HIDE_UF") && ruf.cleaned.contains("Visible"));
     }
 }
