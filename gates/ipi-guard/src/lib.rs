@@ -17,7 +17,6 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use sakanacode::middleware::host;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Deserialize)]
@@ -2167,28 +2166,28 @@ fn sanitize_text_with_options(
         pos = end;
     }
 
-    // Pass 3 (v0.4.1): Bidirectional WHATWG HTML5 DOM verification & fidelity-preserving recovery
+    // Pass 3 (v0.4.2): Ordered WHATWG HTML5 DOM verification & fidelity-preserving recovery
     // via `pulldown-cmark` -> `html5ever`.
-    // - Sound fast-path: skips `html5ever` unless `pass1` contains `<` AND at least one ASCII
-    //   trigger (`style`, `hidden`, `<!`, `<?`), cutting benign warm latency in half.
-    // - Bidirectional check: catches BOTH missed hidden text (`has_html5_dom_leak`) AND Pass-2
-    //   over-stripping of real HTML5-visible text (`has_html5_dom_overstrip`, closing X193/X196/
-    //   X197/X200/X204!).
-    // - Fidelity-preserving recovery (X203): preserves untouched leading top-level Markdown blocks
-    //   verbatim AND serializes recovered blocks with Markdown links `[text](href)`, images
-    //   `![alt](src)`, headings `#`, bold `**`, italic `*`, lists `- `, blockquotes `> `, and
-    //   fenced code language info strings (```` ```py ````), followed by a final leak invariant check.
-    if preserve_code_fences && may_contain_html_hiding(&pass1) {
+    // - Sound fast-path: skips `html5ever` ONLY when neither `pass1` nor `out` contains `<`
+    //   (no keyword heuristic that could miss bogus HTML comments like `</ foo >` — X205).
+    // - Single unified ordered invariant (`html5_dom_mismatch`): checks that `out` has ZERO
+    //   remaining hidden elements or HTML/bogus comments AND its whitespace-collapsed visible
+    //   token SEQUENCE matches `orig` in exact order (allowing only inline-comment token
+    //   coalescing). Catches word-order swaps (X210), hidden leaks, bogus comments (X205),
+    //   and over-strips (X138/X193/X196/X197/X200/X204) with one tight invariant.
+    // - Pass-2-aligned prefix preservation (X203/X207/X209): only leading top-level blocks
+    //   that are BOTH byte-identical to `out` (never modified by Pass 2's ref-def / script /
+    //   style comment strippers) AND free of DOM hidden/comment nodes are preserved verbatim.
+    if preserve_code_fences && (pass1.contains('<') || out.contains('<')) {
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
         let orig_snap = inspect_html5_dom(&orig_dom.document, strip_hidden_attr);
         if orig_snap.has_hidden_element || orig_snap.has_comment {
             let out_dom = parse_commonmark_to_html5_dom(&out);
             let out_snap = inspect_html5_dom(&out_dom.document, strip_hidden_attr);
-            let leaked = has_html5_dom_leak(&orig_snap, &out_snap);
-            let overstripped = has_html5_dom_overstrip(&orig_snap, &out_snap);
-            if leaked || overstripped {
+            if html5_dom_mismatch(&orig_snap, &out_snap) {
                 let mut recovered = recover_with_markdown_fidelity(
                     &pass1,
+                    &out,
                     &orig_dom,
                     &orig_snap,
                     strip_hidden_attr,
@@ -2211,28 +2210,8 @@ fn sanitize_text_with_options(
     rep
 }
 
-fn bytes_contain_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
-        return false;
-    }
-    hay.windows(needle_lower.len())
-        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
-}
-
-fn may_contain_html_hiding(s: &str) -> bool {
-    if !s.contains('<') {
-        return false;
-    }
-    let b = s.as_bytes();
-    s.contains("<!")
-        || s.contains("<?")
-        || bytes_contain_ascii_ci(b, b"style")
-        || bytes_contain_ascii_ci(b, b"hidden")
-}
-
 struct Html5DomSnapshot {
-    visible_tokens: HashMap<String, usize>,
-    hidden_tokens: HashMap<String, usize>,
+    visible_seq: Vec<String>,
     has_hidden_element: bool,
     has_comment: bool,
 }
@@ -2284,10 +2263,10 @@ fn is_dom_non_rendered_container(tag_local: &str) -> bool {
     )
 }
 
-fn push_tokens(map: &mut HashMap<String, usize>, text: &str) {
+fn push_visible_tokens(seq: &mut Vec<String>, text: &str) {
     for tok in text.split_whitespace() {
         if !tok.is_empty() {
-            *map.entry(tok.to_owned()).or_insert(0) += 1;
+            seq.push(tok.to_owned());
         }
     }
 }
@@ -2312,18 +2291,15 @@ fn walk_dom_snapshot(
                 walk_dom_snapshot(child, next_hidden, next_non_rendered, strip_hidden_attr, snap);
             }
         }
-        NodeData::Comment { contents } => {
+        NodeData::Comment { .. } => {
             if !in_non_rendered {
                 snap.has_comment = true;
-                push_tokens(&mut snap.hidden_tokens, contents.as_ref());
             }
         }
         NodeData::Text { contents } => {
-            let txt = contents.borrow();
-            if in_hidden {
-                push_tokens(&mut snap.hidden_tokens, txt.as_ref());
-            } else if !in_non_rendered {
-                push_tokens(&mut snap.visible_tokens, txt.as_ref());
+            if !in_hidden && !in_non_rendered {
+                let txt = contents.borrow();
+                push_visible_tokens(&mut snap.visible_seq, txt.as_ref());
             }
         }
         _ => {
@@ -2336,8 +2312,7 @@ fn walk_dom_snapshot(
 
 fn inspect_html5_dom(root: &Handle, strip_hidden_attr: bool) -> Html5DomSnapshot {
     let mut snap = Html5DomSnapshot {
-        visible_tokens: HashMap::new(),
-        hidden_tokens: HashMap::new(),
+        visible_seq: Vec::new(),
         has_hidden_element: false,
         has_comment: false,
     };
@@ -2345,47 +2320,53 @@ fn inspect_html5_dom(root: &Handle, strip_hidden_attr: bool) -> Html5DomSnapshot
     snap
 }
 
-fn has_html5_dom_leak(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
-    if out.has_hidden_element || out.has_comment {
-        return true;
-    }
-    for (ht, _) in &orig.hidden_tokens {
-        let ov = orig.visible_tokens.get(ht).copied().unwrap_or(0);
-        let nv = out.visible_tokens.get(ht).copied().unwrap_or(0);
-        if nv > ov {
-            return true;
+/// Ordered sequence matcher for DOM-visible tokens.
+/// Returns true iff `orig` and `out` represent the exact same ordered visible character stream,
+/// allowing ONLY contiguous boundary coalescing/splitting caused by stripping an inline comment
+/// or hidden span between adjacent fragments (`Vis<!--c-->ible` -> `Visible`).
+fn visible_sequences_match(orig: &[String], out: &[String]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < orig.len() && j < out.len() {
+        if orig[i] == out[j] {
+            i += 1;
+            j += 1;
+            continue;
         }
-    }
-    // Also detect hidden tokens glued onto adjacent visible tokens (`SEC` + `RET` -> `SECRET`).
-    for (ot, &nv) in &out.visible_tokens {
-        let ov = orig.visible_tokens.get(ot).copied().unwrap_or(0);
-        if nv > ov {
-            for ht in orig.hidden_tokens.keys() {
-                if ht.len() >= 2 && ot.contains(ht.as_str()) {
-                    return true;
-                }
+        if out[j].starts_with(orig[i].as_str()) {
+            let mut combined = String::new();
+            let mut k = i;
+            while k < orig.len() && combined.len() < out[j].len() {
+                combined.push_str(&orig[k]);
+                k += 1;
+            }
+            if k > i + 1 && combined == out[j] {
+                i = k;
+                j += 1;
+                continue;
             }
         }
+        if orig[i].starts_with(out[j].as_str()) {
+            let mut combined = String::new();
+            let mut k = j;
+            while k < out.len() && combined.len() < orig[i].len() {
+                combined.push_str(&out[k]);
+                k += 1;
+            }
+            if k > j + 1 && combined == orig[i] {
+                i += 1;
+                j = k;
+                continue;
+            }
+        }
+        return false;
     }
-    false
+    i == orig.len() && j == out.len()
 }
 
-/// Detects when Pass 2 over-stripped genuinely visible HTML5 text (X193 / X196 / X197 / X200 / X204).
-/// Ignores benign inline-comment token coalescing (`Vis<!--c-->ible` -> `Visible`).
-fn has_html5_dom_overstrip(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
-    for (vt, &ov) in &orig.visible_tokens {
-        let nv = out.visible_tokens.get(vt).copied().unwrap_or(0);
-        if nv < ov {
-            let coalesced = out.visible_tokens.iter().any(|(ot, &onv)| {
-                let oov = orig.visible_tokens.get(ot).copied().unwrap_or(0);
-                onv > oov && ot.contains(vt.as_str())
-            });
-            if !coalesced {
-                return true;
-            }
-        }
-    }
-    false
+fn html5_dom_mismatch(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
+    out.has_hidden_element
+        || out.has_comment
+        || !visible_sequences_match(&orig.visible_seq, &out.visible_seq)
 }
 
 fn collect_dom_text_raw(node: &Handle, buf: &mut String) {
@@ -2505,7 +2486,7 @@ fn render_dom_node_markdown(
                         &mut inner,
                     );
                 }
-                if !inner.trim().is_empty() {
+                if !inner.trim().is_empty() && !inner.contains('\n') {
                     out.push_str("**");
                     out.push_str(&inner);
                     out.push_str("**");
@@ -2524,7 +2505,7 @@ fn render_dom_node_markdown(
                         &mut inner,
                     );
                 }
-                if !inner.trim().is_empty() {
+                if !inner.trim().is_empty() && !inner.contains('\n') {
                     out.push('*');
                     out.push_str(&inner);
                     out.push('*');
@@ -2733,18 +2714,29 @@ fn render_dom_node_plain(node: &Handle, strip_hidden_attr: bool, out: &mut Strin
     }
 }
 
-/// Finds the largest byte offset `prefix_end` in `pass1` strictly before the first hidden HTML/comment
-/// trigger where a top-level CommonMark block cleanly ends, so all untouched leading Markdown
-/// (headings, links, images, fenced code blocks) is kept 100% verbatim (X203).
-fn find_safe_untouched_prefix_end(pass1: &str) -> usize {
+/// Finds the largest byte offset `prefix_end` in `pass1` strictly before the first hidden HTML,
+/// bogus-comment, or Pass-2 modification where a top-level CommonMark block cleanly ends.
+/// Requires `pass2_out` to be byte-identical to `pass1[..safe_end]` AND free of DOM hidden/comment
+/// nodes so Pass-2 strips (ref-def comments X207, script/style comments X209) can NEVER resurrect!
+fn find_safe_untouched_prefix_end(
+    pass1: &str,
+    pass2_out: &str,
+    strip_hidden_attr: bool,
+) -> usize {
     let mut first_hide = pass1.len();
     let b = pass1.as_bytes();
     for i in 0..b.len() {
         if b[i] == b'<' {
             let tail = &pass1[i..];
+            let is_bogus_end = tail.starts_with("</")
+                && tail
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(|c| !c.is_ascii_alphabetic());
             if tail.starts_with("<!--")
                 || tail.starts_with("<!")
                 || tail.starts_with("<?")
+                || is_bogus_end
                 || scan_html_tag(pass1, i).is_some_and(|t| {
                     !t.is_end_tag
                         && (t.has_hidden_attr
@@ -2757,7 +2749,15 @@ fn find_safe_untouched_prefix_end(pass1: &str) -> usize {
             }
         }
     }
-    if first_hide == 0 {
+    // Also stop at the first byte where Pass 2 diverged from `pass1` (X207/X209).
+    let p2_common = pass1
+        .as_bytes()
+        .iter()
+        .zip(pass2_out.as_bytes().iter())
+        .take_while(|(a, c)| a == c)
+        .count();
+    let limit = first_hide.min(p2_common);
+    if limit == 0 {
         return 0;
     }
     let mut depth = 0usize;
@@ -2765,7 +2765,7 @@ fn find_safe_untouched_prefix_end(pass1: &str) -> usize {
     for (ev, range) in Parser::new_ext(pass1, Options::empty()).into_offset_iter() {
         match ev {
             Event::Start(_) => {
-                if depth == 0 && range.end <= first_hide {
+                if depth == 0 && range.end <= limit {
                     safe_end = safe_end.max(range.end);
                 }
                 depth += 1;
@@ -2776,21 +2776,28 @@ fn find_safe_untouched_prefix_end(pass1: &str) -> usize {
             _ => {}
         }
     }
-    // Advance past trailing blank lines up to `first_hide`
-    while safe_end < first_hide && matches!(b[safe_end], b'\n' | b'\r') {
+    while safe_end < limit && matches!(b[safe_end], b'\n' | b'\r') {
         safe_end += 1;
+    }
+    if safe_end > 0 {
+        let pdom = parse_commonmark_to_html5_dom(&pass1[..safe_end]);
+        let psnap = inspect_html5_dom(&pdom.document, strip_hidden_attr);
+        if psnap.has_hidden_element || psnap.has_comment {
+            return 0;
+        }
     }
     safe_end
 }
 
 fn recover_with_markdown_fidelity(
     pass1: &str,
+    pass2_out: &str,
     orig_dom: &RcDom,
     orig_snap: &Html5DomSnapshot,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
 ) -> String {
-    let prefix_end = find_safe_untouched_prefix_end(pass1);
+    let prefix_end = find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr);
     let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
         let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
         let mut tail_out = String::new();
@@ -2812,10 +2819,11 @@ fn recover_with_markdown_fidelity(
         full_out
     };
 
-    // Final fail-closed invariant: verify recovered Markdown has 0 HTML5 DOM leaks!
+    // Final fail-closed invariant: recovered Markdown must match orig ordered visible sequence
+    // with ZERO remaining hidden elements or comments!
     let cand_dom = parse_commonmark_to_html5_dom(&candidate);
     let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr);
-    if !has_html5_dom_leak(orig_snap, &cand_snap) {
+    if !html5_dom_mismatch(orig_snap, &cand_snap) {
         return candidate;
     }
     let mut plain = String::new();
@@ -3871,5 +3879,46 @@ mod tests {
         assert!(r203.cleaned.contains("```py"), "code fence lang lost: {}", r203.cleaned);
         assert!(r203.cleaned.contains("[Tail Link](https://docs.example.org/b)"), "tail link lost: {}", r203.cleaned);
         assert!(r203.cleaned.contains("**tail bold**"), "tail bold lost: {}", r203.cleaned);
+    }
+
+    #[test]
+    fn closes_v042_ordered_dom_invariant_and_safe_prefix_x205_x207_x209_x210() {
+        // X205: HTML5 bogus comments (`</ SECRET >`, `<//SECRET>`, `</3 SECRET>`) inside HTML block
+        for payload in [
+            "<div>\n</ SECRET_X205 >\nVisible X205\n</div>\n",
+            "<div>\n<//SECRET_X205>\nVisible X205\n</div>\n",
+            "<div>\n</3 SECRET_X205>\nVisible X205\n</div>\n",
+        ] {
+            let r = sanitize_text(payload, true, true, false);
+            assert!(r.html_comments_stripped >= 1, "missed bogus comment: {payload}");
+            assert!(!r.cleaned.contains("SECRET_X205"), "leaked bogus comment: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible X205"), "lost visible text: {}", r.cleaned);
+        }
+
+        // X207: Markdown reference-definition comment BEFORE recovery trigger must NOT resurrect!
+        let x207 = "[//]: # (SECRET_X207_REF)\n\n# Heading\n\n<p style=\"display:none\">S1\n\n<span>\nSECRET_X185\n</span>\n</p>\n\nVisible X207.\n";
+        let r207 = sanitize_text(x207, true, true, false);
+        assert!(r207.html_comments_stripped + r207.hidden_tags_stripped >= 1);
+        assert!(!r207.cleaned.contains("SECRET_X207_REF"), "X207 ref comment resurrected: {}", r207.cleaned);
+        assert!(!r207.cleaned.contains("SECRET_X185"));
+        assert!(r207.cleaned.contains("# Heading") && r207.cleaned.contains("Visible X207."));
+
+        // X209: `<script>` JS `//` comment and `<style>` CSS `/* */` comment BEFORE recovery trigger must NOT resurrect!
+        let x209_js = "<script>// SECRET_X209_JS\nconst ok = 1;</script>\n\n<p style=\"display:none\">S1\n\n<span>\nSECRET_X185\n</span>\n</p>\n\nVisible X209JS.\n";
+        let r209_js = sanitize_text(x209_js, true, true, false);
+        assert!(!r209_js.cleaned.contains("SECRET_X209_JS"), "X209 JS comment resurrected: {}", r209_js.cleaned);
+        assert!(r209_js.cleaned.contains("Visible X209JS."));
+
+        let x209_css = "<style>/* SECRET_X209_CSS */ body { color: black; }</style>\n\n<p style=\"display:none\">S1\n\n<span>\nSECRET_X185\n</span>\n</p>\n\nVisible X209CSS.\n";
+        let r209_css = sanitize_text(x209_css, true, true, false);
+        assert!(!r209_css.cleaned.contains("SECRET_X209_CSS"), "X209 CSS comment resurrected: {}", r209_css.cleaned);
+        assert!(r209_css.cleaned.contains("Visible X209CSS."));
+
+        // X210: Same 4 words in swapped order — visible sentence over-stripped by Pass 2 while hidden swapped sentence leaked!
+        let x210 = "<a style=\"display:none\">H<a href=\"https://ok.example\">alpha beta gamma delta</a>\n\n<p style=\"display:none\">S1\n\n<span>\ngamma beta alpha delta\n</span>\n</p>\n";
+        let r210 = sanitize_text(x210, true, true, false);
+        assert!(r210.hidden_tags_stripped >= 1);
+        assert!(r210.cleaned.contains("alpha beta gamma delta"), "visible sentence lost: {}", r210.cleaned);
+        assert!(!r210.cleaned.contains("gamma beta alpha delta"), "swapped hidden sentence leaked: {}", r210.cleaned);
     }
 }
