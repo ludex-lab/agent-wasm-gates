@@ -2028,8 +2028,8 @@ mod tests {
         let cases = [
             ("<div><table><tr><td><p style=\"display:none\">a</div>SECRET_X175</p></td></tr></table></div>Visible.\n", "SECRET_X175", "Visible."),
             ("<h1><marquee><p style=\"display:none\">a</h2>SECRET_X174</p></marquee></h1>Visible.\n", "SECRET_X174", "Visible."),
-            ("<ul><ol><li style=\"display:none\">a</ul>SECRET_LI</li></ol></ul>Visible.\n", "SECRET_LI", "Visible."),
-            ("<div><b><p style=\"display:none\">a</div>SECRET_BS</p></b>Visible.\n", "SECRET_BS", "Visible."),
+            ("<ul><table><tr><td><li style=\"display:none\">a</ul>SECRET_LI</li></td></tr></table></ul>Visible.\n", "SECRET_LI", "Visible."),
+            ("<table><thead><tr><td><table><td style=\"display:none\">a</thead>SECRET_BS</td></table></td></tr></thead></table>Visible.\n", "SECRET_BS", "Visible."),
             ("<table><tr><td><p style=\"display:none\">SECRET_WF</td><td><p>Visible cell</p></td></tr></table>\n", "SECRET_WF", "<p>Visible cell</p>"),
         ];
         for (inp, drop, keep) in cases {
@@ -2053,6 +2053,23 @@ mod tests {
         ];
         for (inp, drop, keep) in cases {
             let r = run_pipeline(&ipi_args, inp).expect("v040 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
+        }
+    }
+
+    #[test]
+    fn test_v041_bidirectional_dom_and_fidelity_x193_to_x204() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let cases = [
+            ("<table><thead style=\"display:none\"><tr><th>SECRET_X193<tbody><tr><td>Visible X193</table>\n", "SECRET_X193", "Visible X193"),
+            ("<ruby>Base<rt style=\"display:none\">SECRET_X200<rt>Visible RT</ruby>\n", "SECRET_X200", "Visible RT"),
+            ("<a style=\"display:none\" href=\"https://bad\">SECRET_X196<a href=\"https://good.example\">Good</a>\n", "SECRET_X196", "https://good.example"),
+            ("# Head\n\n[Link](https://ex.org) **bold**\n\n<p style=\"display:none\">S1\n\n<span>\nSECRET_X203\n</span>\n</p>\n\n- [Tail](https://tail.org)\n", "SECRET_X203", "https://tail.org"),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v041 ok");
             assert_eq!(r.decision, "rewrite", "case {drop}");
             let t = r.rewritten_text.unwrap();
             assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
