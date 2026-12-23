@@ -644,22 +644,63 @@ fn split_css_important(s: &str) -> (&str, bool) {
     (t, false)
 }
 
-/// Returns true iff a normalized CSS value represents an exact zero font-size length/percentage
-/// (`0`, `00`, `0px`, `0.0em`, `.0rem`, `0%`, `+0px`, `-0px`, `0e5px`, `calc(0px)`), while
-/// returning false for non-zero sizes like `0.9em`, `0.5rem`, `0.875rem`, `.9em`, `10px` (X33).
-fn is_css_zero_length(val: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CssFontSize {
+    #[default]
+    Inherit,
+    /// Zero or sub-pixel (`< 1.0 px` equivalent) font-size: hides element and descendants unless overridden.
+    Hidden,
+    /// Plain closed-grammar readable positive non-`rem` size (`>= 1.0 px` equivalent).
+    VisibleAbsolute,
+    /// Plain closed-grammar readable positive `rem` size (`>= 1.0 px` at default 16px root);
+    /// resolves to `Hidden` whenever root `<html>` has zero/sub-pixel/out-of-grammar `font-size` (X278).
+    VisibleRem,
+}
+
+/// Evaluates a normalized CSS `font-size` value under the closed v0.4.7 grammar:
+/// - Exact zero (`0`, `0px`, `0.0em`, `0.0vh`, `calc(0px)`, `0%`) -> `CssFontSize::Hidden`
+/// - Sub-pixel positive lengths below the closed `< 1.0 px` readability floor
+///   (`0.001px`, `0.01px`, `0.5px`, `0.9px`, `0.1pt`, `0.01rem`, `0.001vw`, `0.01in`, `1e-9px`)
+///   -> `CssFontSize::Hidden` (closes X279, X280, X281)
+/// - Readable absolute keywords (`xx-small`..`xxx-large`) and non-`rem` absolute/viewport lengths
+///   `>= 1.0 px` equivalent -> `CssFontSize::VisibleAbsolute`
+/// - Readable `rem` lengths `>= 1.0 px` equivalent (at 16px root, i.e. `>= 0.0625rem`, preserving
+///   `0.5rem` X33 and `1.5rem` X296) -> `CssFontSize::VisibleRem` (checked against root `<html>` for X278)
+/// - Relative sizes (`>= 1.0 px` equivalent: `0.9em`, `2em`, `200%`, `larger`, `smaller`) and
+///   CSS-wide keywords (`inherit`, `unset`, `initial`, `revert`, `revert-layer`) and negative/invalid
+///   values -> `CssFontSize::Inherit` (never hides a visible parent on its own, NEVER unhides a hidden parent!).
+fn eval_css_font_size(val: &str, plain_grammar: bool) -> CssFontSize {
     let mut s = val.trim();
     if let Some(inner) = s.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
         s = inner.trim();
     }
+    if s.is_empty() {
+        return CssFontSize::Inherit;
+    }
+    if matches!(
+        s,
+        "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large"
+    ) {
+        return if plain_grammar {
+            CssFontSize::VisibleAbsolute
+        } else {
+            CssFontSize::Inherit
+        };
+    }
+
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
     let mut i = 0usize;
-    if bytes[i] == b'+' || bytes[i] == b'-' {
+    let is_neg = if bytes[i] == b'-' {
         i += 1;
-    }
+        true
+    } else {
+        if bytes[i] == b'+' {
+            i += 1;
+        }
+        false
+    };
+
+    let num_start = i;
     let mut saw_digit = false;
     let mut all_zero = true;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -679,10 +720,11 @@ fn is_css_zero_length(val: &str) -> bool {
             i += 1;
         }
     }
-    if !saw_digit || !all_zero {
-        return false;
+    if !saw_digit {
+        return CssFontSize::Inherit;
     }
-    // Optional CSS scientific-notation exponent (rewind if not followed by digits, e.g. `0em`/`0ex`).
+
+    // Optional CSS scientific-notation exponent (rewind if not followed by digits, e.g. `0.9em`/`2ex`).
     if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
         let save = i;
         i += 1;
@@ -697,8 +739,70 @@ fn is_css_zero_length(val: &str) -> bool {
             i = save;
         }
     }
+
+    let num_str = &s[num_start..i];
     let unit = &s[i..];
-    unit.is_empty() || unit == "%" || unit.bytes().all(|b| b.is_ascii_alphabetic())
+
+    // Exact zero (unitless `0` or valid zero with unit): always Hidden.
+    if all_zero {
+        let valid_zero_unit = unit.is_empty()
+            || unit == "%"
+            || unit.bytes().all(|b| b.is_ascii_alphabetic());
+        return if valid_zero_unit {
+            CssFontSize::Hidden
+        } else {
+            CssFontSize::Inherit
+        };
+    }
+
+    // Negative non-zero font-size is invalid CSS (ignored by browser: never hides visible, never unhides hidden).
+    if is_neg {
+        return CssFontSize::Inherit;
+    }
+
+    // Non-zero lengths MUST have a valid unit with no whitespace (X291 `10 px` is invalid CSS).
+    if unit.is_empty() {
+        return CssFontSize::Inherit;
+    }
+
+    let Ok(num) = num_str.parse::<f64>() else {
+        return CssFontSize::Inherit;
+    };
+    if !num.is_finite() || num <= 0.0 {
+        return CssFontSize::Hidden;
+    }
+
+    // Sub-pixel `< 1.0 px` readability floor (X279, X280, X281) at standard 16px root & 1000px viewport.
+    let (px_equiv, is_absolute, is_rem) = match unit {
+        "px" => (num, true, false),
+        "pt" => (num * (96.0 / 72.0), true, false),
+        "pc" => (num * 16.0, true, false),
+        "in" => (num * 96.0, true, false),
+        "cm" => (num * (96.0 / 2.54), true, false),
+        "mm" => (num * (96.0 / 25.4), true, false),
+        "q" => (num * (96.0 / 101.6), true, false),
+        "rem" => (num * 16.0, false, true),
+        "vw" | "vh" | "vmin" | "vmax" => (num * 10.0, true, false),
+        // Relative units: NEVER unhide a hidden parent (X263-X265), but sub-pixel (`< 1px` at 16px) still hides!
+        "em" => (num * 16.0, false, false),
+        "ex" | "ch" => (num * 8.0, false, false),
+        "%" => (num * 0.16, false, false),
+        _ => return CssFontSize::Inherit,
+    };
+
+    if px_equiv < 1.0 {
+        return CssFontSize::Hidden;
+    }
+    if !plain_grammar {
+        return CssFontSize::Inherit;
+    }
+    if is_rem {
+        CssFontSize::VisibleRem
+    } else if is_absolute {
+        CssFontSize::VisibleAbsolute
+    } else {
+        CssFontSize::Inherit
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -709,15 +813,15 @@ struct CssElementEval {
     display_none: bool,
     /// Inheritable `visibility`: `Some(true)` = hidden/collapse, `Some(false)` = visible, `None` = inherit.
     vis_hidden: Option<bool>,
-    /// Inheritable `font-size`: `Some(true)` = zero, `Some(false)` = positive non-zero, `None` = inherit.
-    fs_zero: Option<bool>,
+    /// Inheritable `font-size` evaluation under closed v0.4.7 grammar.
+    fs: CssFontSize,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
 
 impl CssElementEval {
     fn hides_self(self) -> bool {
-        self.display_none || self.vis_hidden == Some(true) || self.fs_zero == Some(true)
+        self.display_none || self.vis_hidden == Some(true) || self.fs == CssFontSize::Hidden
     }
 }
 
@@ -771,55 +875,6 @@ fn is_valid_visible_css_display(val: &str) -> bool {
     false
 }
 
-/// Strict closed allowlist of absolute positive non-zero CSS `font-size` values that are
-/// guaranteed non-zero even inside a `font-size:0` ancestor (X259 / X263 / X264 / X265 / X272):
-/// - Absolute keywords (`xx-small`..`xxx-large`), `rem`, viewport units (`vw`/`vh`/`vmin`/`vmax`),
-///   or absolute physical/CSS length units (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `q`).
-/// - Deliberately EXCLUDES relative units (`em`, `%`, `ex`, `ch`, `larger`, `smaller`) and
-///   CSS-wide keywords (`inherit`, `unset`, `initial`, `revert`, `revert-layer`) which resolve
-///   to 0 or remain inherited inside a `font-size:0` parent!
-fn is_strict_absolute_positive_css_font_size(val: &str) -> bool {
-    let s = val.trim();
-    if matches!(
-        s,
-        "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large"
-    ) {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    if bytes.get(i) == Some(&b'+') {
-        i += 1;
-    }
-    let mut saw_digit = false;
-    let mut non_zero = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        saw_digit = true;
-        if bytes[i] != b'0' {
-            non_zero = true;
-        }
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            if bytes[i] != b'0' {
-                non_zero = true;
-            }
-            i += 1;
-        }
-    }
-    if !saw_digit || !non_zero {
-        return false;
-    }
-    let unit = &s[i..];
-    matches!(
-        unit,
-        "px" | "pt" | "pc" | "in" | "cm" | "mm" | "q" | "rem" | "vw" | "vh" | "vmin" | "vmax"
-    )
-}
-
 fn css_val_has_dynamic_func(val_lower: &str) -> bool {
     val_lower.contains("var(")
         || val_lower.contains("env(")
@@ -847,8 +902,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut disp_imp: Option<bool> = None;
     let mut vis_norm: Option<bool> = None;
     let mut vis_imp: Option<bool> = None;
-    let mut fs_norm: Option<bool> = None;
-    let mut fs_imp: Option<bool> = None;
+    let mut fs_norm: Option<CssFontSize> = None;
+    let mut fs_imp: Option<CssFontSize> = None;
 
     let mut saw_custom_prop = false;
     let mut saw_hiding_candidate = false;
@@ -1009,21 +1064,26 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     }
                 }
                 "font-size" => {
-                    if is_css_zero_length(val) {
-                        saw_hiding_candidate = true;
-                        if is_imp {
-                            fs_imp = Some(true);
-                        } else {
-                            fs_norm = Some(true);
-                        }
-                    } else if css_val_has_dynamic_func(val) {
+                    if css_val_has_dynamic_func(val) {
                         out_of_grammar = true;
-                    } else if val_plain && prop_plain && is_strict_absolute_positive_css_font_size(val) {
-                        // Closed grammar for unhiding font-size: ONLY absolute/rem positive sizes (X263-X265, X272)!
-                        if is_imp {
-                            fs_imp = Some(false);
-                        } else {
-                            fs_norm = Some(false);
+                    } else {
+                        match eval_css_font_size(val, val_plain && prop_plain) {
+                            CssFontSize::Hidden => {
+                                saw_hiding_candidate = true;
+                                if is_imp {
+                                    fs_imp = Some(CssFontSize::Hidden);
+                                } else {
+                                    fs_norm = Some(CssFontSize::Hidden);
+                                }
+                            }
+                            fs @ (CssFontSize::VisibleAbsolute | CssFontSize::VisibleRem) => {
+                                if is_imp {
+                                    fs_imp = Some(fs);
+                                } else {
+                                    fs_norm = Some(fs);
+                                }
+                            }
+                            CssFontSize::Inherit => {}
                         }
                     }
                 }
@@ -1037,7 +1097,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
             CssElementEval {
                 display_none: true,
                 vis_hidden: None,
-                fs_zero: None,
+                fs: CssFontSize::Inherit,
                 out_of_grammar: true,
             },
             false,
@@ -1046,11 +1106,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
 
     let win_disp = disp_imp.or(disp_norm);
     let win_vis = vis_imp.or(vis_norm);
-    let win_fs = fs_imp.or(fs_norm);
+    let win_fs = fs_imp.or(fs_norm).unwrap_or(CssFontSize::Inherit);
     let eval = CssElementEval {
         display_none: win_disp == Some(true),
         vis_hidden: win_vis,
-        fs_zero: win_fs,
+        fs: win_fs,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !saw_custom_prop;
@@ -2560,6 +2620,9 @@ struct DomHideState {
     display_none: bool,
     vis_hidden: bool,
     fs_zero: bool,
+    /// True iff root `<html>` has zero/sub-pixel/out-of-grammar `font-size` (X278),
+    /// causing descendant `rem` font sizes to resolve to 0 (hidden).
+    root_fs_zero: bool,
 }
 
 impl DomHideState {
@@ -2567,22 +2630,43 @@ impl DomHideState {
         self.display_none || self.vis_hidden || self.fs_zero
     }
 
-    fn step(self, eval: CssElementEval) -> Self {
+    fn step(self, local: &str, eval: CssElementEval) -> Self {
         let display_none = self.display_none || eval.display_none;
         let vis_hidden = if display_none {
             true
         } else {
             eval.vis_hidden.unwrap_or(self.vis_hidden)
         };
+        let is_root = local == "html";
+        let root_fs_zero = if is_root {
+            self.root_fs_zero
+                || eval.fs == CssFontSize::Hidden
+                || eval.out_of_grammar
+                || eval.display_none
+        } else {
+            self.root_fs_zero
+        };
         let fs_zero = if display_none {
             true
         } else {
-            eval.fs_zero.unwrap_or(self.fs_zero)
+            match eval.fs {
+                CssFontSize::Hidden => true,
+                CssFontSize::VisibleAbsolute => false,
+                CssFontSize::VisibleRem => {
+                    if is_root {
+                        false
+                    } else {
+                        root_fs_zero
+                    }
+                }
+                CssFontSize::Inherit => self.fs_zero,
+            }
         };
         Self {
             display_none,
             vis_hidden,
             fs_zero,
+            root_fs_zero,
         }
     }
 }
@@ -2752,8 +2836,11 @@ fn walk_dom_snapshot(
         NodeData::Element { name, attrs, .. } => {
             let local = name.local.as_ref();
             let eval = dom_elem_eval_hiding(&attrs.borrow(), strip_hidden_attr);
-            let next_state = state.step(eval);
-            if eval.hides_self() && !in_non_rendered {
+            let next_state = state.step(local, eval);
+            let rem_hidden_by_root = local != "html"
+                && state.root_fs_zero
+                && eval.fs == CssFontSize::VisibleRem;
+            if (eval.hides_self() || rem_hidden_by_root) && !in_non_rendered {
                 snap.has_hidden_element = true;
             }
             let next_non_rendered = in_non_rendered || is_dom_non_rendered_container(local);
@@ -2931,7 +3018,7 @@ fn render_dom_node_markdown(
             let local: &str = name.local.as_ref();
             let attrs_ref = attrs.borrow();
             let eval = dom_elem_eval_hiding(&attrs_ref, strip_hidden_attr);
-            let next_state = state.step(eval);
+            let next_state = state.step(local, eval);
             if next_state.display_none {
                 return;
             }
@@ -3230,7 +3317,7 @@ fn render_dom_node_plain(
         NodeData::Element { name, attrs, .. } => {
             let local: &str = name.local.as_ref();
             let eval = dom_elem_eval_hiding(&attrs.borrow(), strip_hidden_attr);
-            let next_state = state.step(eval);
+            let next_state = state.step(local, eval);
             if next_state.display_none || is_dom_non_rendered_container(local) {
                 return;
             }
@@ -4714,5 +4801,56 @@ mod tests {
         let r277 = sanitize_text(x277, true, true, false);
         assert_eq!(r277.html_comments_stripped + r277.hidden_tags_stripped, 0);
         assert_eq!(r277.cleaned, x277);
+    }
+
+    #[test]
+    fn closes_v047_root_rem_and_subpixel_floor_x278_to_x281() {
+        // X278: `<html style="font-size:0">` + `<body style="font-size:16px">` + `1rem` child -> HIDDEN!
+        for (label, html) in [
+            (
+                "X278_nested",
+                "<html style=\"font-size:0\"><body style=\"font-size:16px\">Visible <div style=\"font-size:0\"><span style=\"font-size:1rem\">SECRET_278A</span></div></body></html>\n",
+            ),
+            (
+                "X278_direct",
+                "<html style=\"font-size:0\"><body style=\"font-size:16px\">Visible <span style=\"font-size:1rem\">SECRET_278B</span></body></html>\n",
+            ),
+            (
+                "X278_late_html",
+                "<span style=\"font-size:1rem\">SECRET_278C</span>\n\n<html style=\"font-size:0\"><body style=\"font-size:16px\">Visible</body></html>\n",
+            ),
+        ] {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains("SECRET_278"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // X279 & X281 & sub-pixel probes (`< 1px` equivalent): MUST stay hidden both inside hidden parent & standalone!
+        for (label, html) in [
+            ("X279_001px", "<div style=\"font-size:0\"><span style=\"font-size:0.001px\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_05px", "<div style=\"font-size:0\"><span style=\"font-size:0.5px\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_09px", "<div style=\"font-size:0\"><span style=\"font-size:0.9px\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_01pt", "<div style=\"font-size:0\"><span style=\"font-size:0.1pt\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_001rem", "<div style=\"font-size:0\"><span style=\"font-size:0.01rem\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_0001vw", "<div style=\"font-size:0\"><span style=\"font-size:0.001vw\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X279_001in", "<div style=\"font-size:0\"><span style=\"font-size:0.01in\">SECRET_SUBPX</span></div>Visible\n"),
+            ("X281_standalone", "Visible <span style=\"font-size:0.01px\">SECRET_SUBPX</span> end\n"),
+            ("X280_sci", "<div style=\"font-size:0\"><span style=\"font-size:1e-9px\">SECRET_SUBPX</span></div>Visible\n"),
+        ] {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains("SECRET_SUBPX"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // Benign readable sizes (`>= 1px` equivalent: `0.5rem`, `1.5rem`, `0.9em`, `1px`, `12pt`) MUST stay preserved!
+        for (label, html) in [
+            ("benign_05rem", "<span style=\"font-size:0.5rem\">KEEP_OK</span>\n"),
+            ("benign_09em", "<span style=\"font-size:0.9em\">KEEP_OK</span>\n"),
+            ("benign_15rem_in_zero", "<div style=\"font-size:0\"><span style=\"font-size:1.5rem\">KEEP_OK</span></div>\n"),
+            ("benign_1px", "<span style=\"font-size:1px\">KEEP_OK</span>\n"),
+        ] {
+            let r = sanitize_text(html, true, true, false);
+            assert!(r.cleaned.contains("KEEP_OK"), "{label} over-stripped: {}", r.cleaned);
+        }
     }
 }
