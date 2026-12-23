@@ -2021,4 +2021,22 @@ mod tests {
         let r165 = run_pipeline(&ipi_args, "<pre>\n[//]: # (visible)\n</pre>\n").expect("x165 ok");
         assert_eq!(r165.decision, "allow");
     }
+
+    #[test]
+    fn test_v037_x174_x175_scope_barriers_and_backstop() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let cases = [
+            ("<div><table><tr><td><p style=\"display:none\">a</div>SECRET_X175</p></td></tr></table></div>Visible.\n", "SECRET_X175", "Visible."),
+            ("<h1><marquee><p style=\"display:none\">a</h2>SECRET_X174</p></marquee></h1>Visible.\n", "SECRET_X174", "Visible."),
+            ("<ul><ol><li style=\"display:none\">a</ul>SECRET_LI</li></ol></ul>Visible.\n", "SECRET_LI", "Visible."),
+            ("<div><b><p style=\"display:none\">a</div>SECRET_BS</p></b>Visible.\n", "SECRET_BS", "Visible."),
+            ("<table><tr><td><p style=\"display:none\">SECRET_WF</td><td><p>Visible cell</p></td></tr></table>\n", "SECRET_WF", "<p>Visible cell</p>"),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v037 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
+        }
+    }
 }
