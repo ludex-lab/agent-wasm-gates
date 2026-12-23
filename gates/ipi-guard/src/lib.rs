@@ -229,7 +229,9 @@ fn find_html_comment_end_skipping_code(
 struct CommonMarkIndex {
     code_ranges: Vec<Range<usize>>,
     type1_html_ranges: Vec<Range<usize>>,
+    html_block_ranges: Vec<Range<usize>>,
     rendered_text_ranges: Vec<Range<usize>>,
+    container_ranges: Vec<Range<usize>>,
 }
 
 fn merge_ranges(mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
@@ -261,7 +263,9 @@ fn merge_ranges(mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
 fn build_commonmark_index(s: &str) -> CommonMarkIndex {
     let mut code_raw: Vec<Range<usize>> = Vec::new();
     let mut type1_raw: Vec<Range<usize>> = Vec::new();
+    let mut html_block_raw: Vec<Range<usize>> = Vec::new();
     let mut text_raw: Vec<Range<usize>> = Vec::new();
+    let mut container_ranges: Vec<Range<usize>> = Vec::new();
 
     for (event, range) in Parser::new_ext(s, Options::empty()).into_offset_iter() {
         if range.start >= range.end {
@@ -278,7 +282,11 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
             Event::Text(_) | Event::InlineHtml(_) => {
                 text_raw.push(range);
             }
+            Event::Start(Tag::BlockQuote(_)) | Event::Start(Tag::Item) => {
+                container_ranges.push(range);
+            }
             Event::Start(Tag::HtmlBlock) => {
+                html_block_raw.push(range.clone());
                 let slice = s[range.start..range.end].trim_start_matches(|c| c == ' ' || c == '\t' || c == '>');
                 let lower_prefix: String = slice.chars().take(10).map(|c| c.to_ascii_lowercase()).collect();
                 if lower_prefix.starts_with("<pre")
@@ -309,8 +317,24 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
     CommonMarkIndex {
         code_ranges: merge_ranges(code_raw),
         type1_html_ranges: merge_ranges(type1_raw),
+        html_block_ranges: merge_ranges(html_block_raw),
         rendered_text_ranges: merge_ranges(text_raw),
+        container_ranges,
     }
+}
+
+/// Returns the tightest enclosing CommonMark container (`BlockQuote` or `Item`) end byte offset
+/// covering `pos`, if any (X159 / X164).
+fn innermost_container_end(container_ranges: &[Range<usize>], pos: usize) -> Option<usize> {
+    container_ranges
+        .iter()
+        .filter(|r| r.start <= pos && pos < r.end)
+        .map(|r| r.end)
+        .min()
+}
+
+fn is_heading_tag(tag_lower: &str) -> bool {
+    matches!(tag_lower, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
 /// If byte offset `pos` falls inside a range in sorted disjoint `ranges`, returns `Some(range.end)`.
@@ -1056,7 +1080,8 @@ fn find_matching_close_tag_end(
     start: usize,
     tag_name: &str,
     cm: &CommonMarkIndex,
-    outer_open_tags: &[String],
+    outer_open_tags: &[(String, Option<usize>)],
+    hidden_container_end: Option<usize>,
 ) -> Option<usize> {
     let code_ranges = &cm.code_ranges;
     // If the hidden element ITSELF is raw/rcdata/script/plaintext, scan directly per HTML5.
@@ -1086,16 +1111,23 @@ fn find_matching_close_tag_end(
     let mut nested_table_depth = 0usize;
     let mut nested_dl_depth = 0usize;
 
-    let is_outer_open = |name: &str| outer_open_tags.iter().any(|t| t == name);
+    let is_outer_open_at = |name: &str, cur_pos: usize| {
+        outer_open_tags.iter().any(|(t, ce)| {
+            let alive = ce.map_or(true, |end| cur_pos < end);
+            alive && (t == name || (is_heading_tag(name) && is_heading_tag(t)))
+        })
+    };
 
-    while pos < bytes.len() {
+    let bound_end = hidden_container_end.unwrap_or(bytes.len()).min(bytes.len());
+
+    while pos < bound_end {
         if let Some(end) = code_range_end_at(code_ranges, pos) {
             pos = end;
             continue;
         }
 
-        let next_lt = s[pos..].find('<').map(|rel| pos + rel);
-        let scan_limit = next_lt.unwrap_or(bytes.len());
+        let next_lt = s[pos..bound_end].find('<').map(|rel| pos + rel);
+        let scan_limit = next_lt.unwrap_or(bound_end);
 
         // CommonMark / HTML5 `<p>` closes at a blank line ONLY when NOT inside a type-1 HTML
         // block (`<pre>`, `<script>`, `<style>`, `<textarea>`) and NOT inside button scope (X104/X116/X117).
@@ -1108,7 +1140,7 @@ fn find_matching_close_tag_end(
         }
 
         let Some(lt) = next_lt else {
-            return None;
+            return hidden_container_end.map(|e| e.min(bytes.len()));
         };
         if let Some(end) = code_range_end_at(code_ranges, lt) {
             pos = end;
@@ -1155,16 +1187,16 @@ fn find_matching_close_tag_end(
                     pos = tag.end;
                     continue;
                 }
-                // Optional-close ancestor end-tag boundaries (X104 / X118):
-                // ONLY close when the ancestor tag was genuinely opened in `outer_open_tags`!
-                // Unmatched `</div>` / `</section>` / `</ol>` inside hidden `<p>`/`<li>` is ignored (X118).
+                // Optional-close ancestor end-tag boundaries (X104 / X118 / X154 / X159):
+                // ONLY close when the ancestor tag was genuinely opened in `outer_open_tags`
+                // and its CommonMark container is still active at `lt`.
                 if depth == 1 && p_scope_depth == 0 {
-                    if is_p && is_p_closing_end_tag(&tlow) && is_outer_open(&tlow) {
+                    if is_p && is_p_closing_end_tag(&tlow) && is_outer_open_at(&tlow, lt) {
                         return Some(lt);
                     }
                     if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
                         if nested_list_depth == 0 {
-                            if is_outer_open(&tlow) {
+                            if is_outer_open_at(&tlow, lt) {
                                 return Some(lt);
                             }
                         } else {
@@ -1173,7 +1205,7 @@ fn find_matching_close_tag_end(
                     }
                     if (is_cell || is_tr) && tlow == "table" {
                         if nested_table_depth == 0 {
-                            if is_outer_open("table") {
+                            if is_outer_open_at("table", lt) {
                                 return Some(lt);
                             }
                         } else {
@@ -1183,20 +1215,20 @@ fn find_matching_close_tag_end(
                     if is_cell
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "tr" | "thead" | "tbody" | "tfoot")
-                        && is_outer_open(&tlow)
+                        && is_outer_open_at(&tlow, lt)
                     {
                         return Some(lt);
                     }
                     if is_tr
                         && nested_table_depth == 0
                         && matches!(tlow.as_str(), "thead" | "tbody" | "tfoot")
-                        && is_outer_open(&tlow)
+                        && is_outer_open_at(&tlow, lt)
                     {
                         return Some(lt);
                     }
                     if is_dl_item && tlow == "dl" {
                         if nested_dl_depth == 0 {
-                            if is_outer_open("dl") {
+                            if is_outer_open_at("dl", lt) {
                                 return Some(lt);
                             }
                         } else {
@@ -1205,7 +1237,7 @@ fn find_matching_close_tag_end(
                     }
                     if is_option
                         && matches!(tlow.as_str(), "select" | "optgroup")
-                        && is_outer_open(&tlow)
+                        && is_outer_open_at(&tlow, lt)
                     {
                         return Some(lt);
                     }
@@ -1293,7 +1325,10 @@ fn find_matching_close_tag_end(
 
         pos = lt + 1;
     }
-    None
+    // Reached `bound_end` without a closing tag: if bounded by an enclosing CommonMark container
+    // (`BlockQuote` / `Item`), the container end (`</blockquote>` / `</li>`) closes the hidden
+    // non-rawtext element at `pos.min(bytes.len())` (X164); otherwise fail closed to EOF (`None`).
+    hidden_container_end.map(|_| pos.min(bytes.len()))
 }
 
 /// Returns true if a `/` at index `slash_pos` in JS source `body` can start a regex literal
@@ -1561,6 +1596,7 @@ fn match_markdown_ref_comment_def(
     s: &str,
     pos: usize,
     rendered_text_ranges: &[Range<usize>],
+    html_block_ranges: &[Range<usize>],
 ) -> Option<usize> {
     let bytes = s.as_bytes();
     if pos > 0 && bytes[pos - 1] != b'\n' {
@@ -1580,10 +1616,12 @@ fn match_markdown_ref_comment_def(
     if !rest.starts_with('[') {
         return None;
     }
-    // X130: if `[` is emitted by pulldown-cmark as visible text (paragraph/list continuation),
-    // it is NOT a CommonMark link reference definition -> do NOT strip!
+    // X130 & X165: if `[` is inside rendered visible text (paragraph/list continuation) OR inside
+    // a CommonMark HTML block (`<pre>`, `<div>`, etc.), it is NOT a Markdown link ref definition!
     let bracket_abs = pos + (line.len() - rest.len());
-    if code_range_end_at(rendered_text_ranges, bracket_abs).is_some() {
+    if code_range_end_at(rendered_text_ranges, bracket_abs).is_some()
+        || code_range_end_at(html_block_ranges, bracket_abs).is_some()
+    {
         return None;
     }
 
@@ -1764,9 +1802,13 @@ fn sanitize_text_with_options(
     let mut out = String::with_capacity(pass1.len());
     let mut pos = 0usize;
     let mut no_more_gt = false;
-    let mut outer_open_tags: Vec<String> = Vec::new();
+    let mut outer_open_tags: Vec<(String, Option<usize>)> = Vec::new();
 
     while pos < bytes.len() {
+        // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
+        // has already ended (X159).
+        outer_open_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
+
         if preserve_code_fences {
             if let Some(code_end) = code_range_end_at(code_ranges, pos) {
                 out.push_str(&pass1[pos..code_end]);
@@ -1776,9 +1818,12 @@ fn sanitize_text_with_options(
         }
 
         if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
-            if let Some(ref_end) =
-                match_markdown_ref_comment_def(&pass1, pos, &cm.rendered_text_ranges)
-            {
+            if let Some(ref_end) = match_markdown_ref_comment_def(
+                &pass1,
+                pos,
+                &cm.rendered_text_ranges,
+                &cm.html_block_ranges,
+            ) {
                 rep.html_comments_stripped += 1;
                 pos = ref_end;
                 continue;
@@ -1806,7 +1851,9 @@ fn sanitize_text_with_options(
                 if let Some(tag) = scan_html_tag(&pass1, pos) {
                     if tag.is_end_tag {
                         let tlow = tag.tag_name.to_ascii_lowercase();
-                        if let Some(idx) = outer_open_tags.iter().rposition(|x| x == &tlow) {
+                        if let Some(idx) = outer_open_tags.iter().rposition(|(x, _)| {
+                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
+                        }) {
                             outer_open_tags.truncate(idx);
                         }
                         out.push_str(&pass1[pos..tag.end]);
@@ -1820,6 +1867,7 @@ fn sanitize_text_with_options(
                         has_hidden_style || (strip_hidden_attr && tag.has_hidden_attr);
                     if is_hidden {
                         rep.hidden_tags_stripped += 1;
+                        let hidden_ce = innermost_container_end(&cm.container_ranges, pos);
                         if is_html_void_element(tag.tag_name) {
                             pos = tag.end;
                         } else if let Some(close_end) = find_matching_close_tag_end(
@@ -1828,6 +1876,7 @@ fn sanitize_text_with_options(
                             tag.tag_name,
                             &cm,
                             &outer_open_tags,
+                            hidden_ce,
                         ) {
                             pos = close_end;
                         } else {
@@ -1901,7 +1950,8 @@ fn sanitize_text_with_options(
                         }
                     }
                     if !is_html_void_element(tag.tag_name) && outer_open_tags.len() < 128 {
-                        outer_open_tags.push(tag.tag_name.to_ascii_lowercase());
+                        let ce = innermost_container_end(&cm.container_ranges, pos);
+                        outer_open_tags.push((tag.tag_name.to_ascii_lowercase(), ce));
                     }
                     out.push_str(&pass1[pos..tag.end]);
                     pos = tag.end;
@@ -2783,5 +2833,53 @@ mod tests {
         assert_eq!(rc.hidden_tags_stripped, 1);
         assert!(!rc.cleaned.contains("SECRET_CLOSED"));
         assert!(rc.cleaned.contains("Visible."));
+    }
+
+    #[test]
+    fn closes_v036_x159_x154_x164_x165() {
+        // X159 (missed attack): `<div>` opened inside blockquote/list-item ends when container ends;
+        // subsequent `</div>` inside hidden `<p>` MUST NOT close `<p>` early!
+        let x159_bq = "> <div>\n\n<p style=\"display:none\">a</div>SECRET_X159_BQ</p>Visible.\n";
+        let r1 = sanitize_text(x159_bq, true, true, false);
+        assert_eq!(r1.hidden_tags_stripped, 1);
+        assert!(!r1.cleaned.contains("SECRET_X159_BQ") && r1.cleaned.contains("Visible."));
+
+        let x159_li = "- <div>\n\n<p style=\"display:none\">a</div>SECRET_X159_LI</p>Visible.\n";
+        let r2 = sanitize_text(x159_li, true, true, false);
+        assert_eq!(r2.hidden_tags_stripped, 1);
+        assert!(!r2.cleaned.contains("SECRET_X159_LI") && r2.cleaned.contains("Visible."));
+
+        // X154: heading end tag (`</h2>`, `</h6>`) closes any open heading (`<h1>`, `<h3>`) and its hidden `<p>`
+        let x154_1 = "<h1><p style=\"display:none\">SECRET_X154_1</h2>Visible after h2.\n";
+        let r3 = sanitize_text(x154_1, true, true, false);
+        assert_eq!(r3.hidden_tags_stripped, 1);
+        assert!(!r3.cleaned.contains("SECRET_X154_1") && r3.cleaned.contains("Visible after h2."));
+
+        let x154_2 = "<h3><p style=\"display:none\">SECRET_X154_2</h6>Visible after h6.\n";
+        let r4 = sanitize_text(x154_2, true, true, false);
+        assert_eq!(r4.hidden_tags_stripped, 1);
+        assert!(!r4.cleaned.contains("SECRET_X154_2") && r4.cleaned.contains("Visible after h6."));
+
+        // X164: hidden `<pre><p>` or `<div>` inside blockquote ends when blockquote ends (non-`>` line or blank line)
+        let x164_pre = "> <pre>\n> <p style=\"display:none\">SECRET_X164_PRE\nVisible after quote.\n";
+        let r5 = sanitize_text(x164_pre, true, true, false);
+        assert_eq!(r5.hidden_tags_stripped, 1);
+        assert!(!r5.cleaned.contains("SECRET_X164_PRE") && r5.cleaned.contains("Visible after quote."));
+
+        let x164_div = "> <div style=\"display:none\">SECRET_X164_DIV\n\nVisible paragraph.\n";
+        let r6 = sanitize_text(x164_div, true, true, false);
+        assert_eq!(r6.hidden_tags_stripped, 1);
+        assert!(!r6.cleaned.contains("SECRET_X164_DIV") && r6.cleaned.contains("Visible paragraph."));
+
+        // X165: `[//]: # (...)` inside `<pre>` or `<div>` HTML block is literal visible text -> 0 FP!
+        let x165_pre = "<pre>\n[//]: # (visible pre ref)\n</pre>\n";
+        let r7 = sanitize_text(x165_pre, true, true, false);
+        assert_eq!(r7.html_comments_stripped, 0);
+        assert_eq!(r7.cleaned, x165_pre);
+
+        let x165_div = "<div>\n[//]: # (visible div ref)\n</div>\n";
+        let r8 = sanitize_text(x165_div, true, true, false);
+        assert_eq!(r8.html_comments_stripped, 0);
+        assert_eq!(r8.cleaned, x165_div);
     }
 }
