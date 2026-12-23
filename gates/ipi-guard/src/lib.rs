@@ -51,6 +51,7 @@ struct SanitizeReport {
     html_comments_stripped: usize,
     hidden_tags_stripped: usize,
     invisible_chars_stripped: usize,
+    fail_closed_deny: bool,
 }
 
 fn is_invisible_or_tag(c: char) -> bool {
@@ -1211,6 +1212,8 @@ fn find_matching_close_tag_end(
     let is_cell = tag_lower == "td" || tag_lower == "th";
     let is_tr = tag_lower == "tr";
     let is_tgroup = matches!(tag_lower.as_str(), "thead" | "tbody" | "tfoot");
+    let is_caption = tag_lower == "caption";
+    let is_colgroup = tag_lower == "colgroup";
     let is_dl_item = tag_lower == "dt" || tag_lower == "dd";
     let is_option = tag_lower == "option";
     let is_ruby_item = tag_lower == "rt" || tag_lower == "rp";
@@ -1315,7 +1318,8 @@ fn find_matching_close_tag_end(
             let tlow = tag.tag_name.to_ascii_lowercase();
 
             if tag.is_end_tag {
-                let in_nested_container = ((is_cell || is_tr || is_tgroup) && nested_table_depth > 0)
+                let in_nested_container = ((is_cell || is_tr || is_tgroup || is_caption || is_colgroup)
+                    && nested_table_depth > 0)
                     || (is_li && nested_list_depth > 0)
                     || (is_dl_item && nested_dl_depth > 0);
                 if tlow == tag_lower && p_scope_depth == 0 && !in_nested_container {
@@ -1353,7 +1357,9 @@ fn find_matching_close_tag_end(
                             nested_list_depth -= 1;
                         }
                     }
-                    if (is_cell || is_tr || is_tgroup) && tlow == "table" {
+                    if (is_cell || is_tr || is_tgroup || is_caption || is_colgroup)
+                        && tlow == "table"
+                    {
                         if nested_table_depth == 0 {
                             if is_outer_open_in_scope("table", lt, HtmlScopeKind::Table) {
                                 should_close = true;
@@ -1450,6 +1456,21 @@ fn find_matching_close_tag_end(
                 {
                     return Some(lt);
                 }
+                if is_caption
+                    && nested_table_depth == 0
+                    && matches!(
+                        tlow.as_str(),
+                        "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"
+                    )
+                {
+                    return Some(lt);
+                }
+                if is_colgroup
+                    && nested_table_depth == 0
+                    && !matches!(tlow.as_str(), "col" | "template")
+                {
+                    return Some(lt);
+                }
                 if is_dl_item && nested_dl_depth == 0 && matches!(tlow.as_str(), "dt" | "dd") {
                     return Some(lt);
                 }
@@ -1465,7 +1486,7 @@ fn find_matching_close_tag_end(
             if is_li && matches!(tlow.as_str(), "ul" | "ol" | "menu") {
                 nested_list_depth += 1;
             }
-            if (is_cell || is_tr || is_tgroup) && tlow == "table" {
+            if (is_cell || is_tr || is_tgroup || is_caption || is_colgroup) && tlow == "table" {
                 nested_table_depth += 1;
             }
             if is_dl_item && tlow == "dl" {
@@ -1488,7 +1509,8 @@ fn find_matching_close_tag_end(
 
             // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
             // Do NOT bump depth for inner cells/rows/items inside a nested table/list/dl (X181).
-            let in_nested_container = ((is_cell || is_tr || is_tgroup) && nested_table_depth > 0)
+            let in_nested_container = ((is_cell || is_tr || is_tgroup || is_caption || is_colgroup)
+                && nested_table_depth > 0)
                 || (is_li && nested_list_depth > 0)
                 || (is_dl_item && nested_dl_depth > 0);
             if !is_html_void_element(&tlow)
@@ -2166,18 +2188,18 @@ fn sanitize_text_with_options(
         pos = end;
     }
 
-    // Pass 3 (v0.4.2): Ordered WHATWG HTML5 DOM verification & fidelity-preserving recovery
-    // via `pulldown-cmark` -> `html5ever`.
+    // Pass 3 (v0.4.3): Whitespace-collapsed WHATWG HTML5 DOM string invariant & escaped
+    // fidelity-preserving recovery via `pulldown-cmark` -> `html5ever`.
     // - Sound fast-path: skips `html5ever` ONLY when neither `pass1` nor `out` contains `<`
-    //   (no keyword heuristic that could miss bogus HTML comments like `</ foo >` — X205).
-    // - Single unified ordered invariant (`html5_dom_mismatch`): checks that `out` has ZERO
-    //   remaining hidden elements or HTML/bogus comments AND its whitespace-collapsed visible
-    //   token SEQUENCE matches `orig` in exact order (allowing only inline-comment token
-    //   coalescing). Catches word-order swaps (X210), hidden leaks, bogus comments (X205),
-    //   and over-strips (X138/X193/X196/X197/X200/X204) with one tight invariant.
-    // - Pass-2-aligned prefix preservation (X203/X207/X209): only leading top-level blocks
-    //   that are BOTH byte-identical to `out` (never modified by Pass 2's ref-def / script /
-    //   style comment strippers) AND free of DOM hidden/comment nodes are preserved verbatim.
+    //   (no keyword heuristic bypass — X205).
+    // - Exact whitespace-collapsed string invariant (`html5_dom_mismatch`): concatenates
+    //   all visible DOM text nodes directly (single space at block boundaries, NO extra
+    //   separator across inline siblings so `Vis<!--c-->ible` == `Visible` naturally while
+    //   `in valid` != `invalid` — closes X219!).
+    // - Escaped recovery + verified exits (X220/X230/X231): escapes `&`, `<`, `>`, `*`, `` ` ``
+    //   in recovered text nodes so escaped examples (`&lt;span hidden&gt;`, `\<div hidden\>`,
+    //   `\*not italic\*`) can NEVER turn into live HTML/Markdown, and verifies EVERY recovery
+    //   exit against `html5_dom_mismatch` (falling back to fail-closed `deny` if violated).
     if preserve_code_fences && (pass1.contains('<') || out.contains('<')) {
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
         let orig_snap = inspect_html5_dom(&orig_dom.document, strip_hidden_attr);
@@ -2185,23 +2207,30 @@ fn sanitize_text_with_options(
             let out_dom = parse_commonmark_to_html5_dom(&out);
             let out_snap = inspect_html5_dom(&out_dom.document, strip_hidden_attr);
             if html5_dom_mismatch(&orig_snap, &out_snap) {
-                let mut recovered = recover_with_markdown_fidelity(
+                match recover_with_markdown_fidelity(
                     &pass1,
                     &out,
                     &orig_dom,
                     &orig_snap,
                     strip_hidden_attr,
                     strip_script_style_comments,
-                );
-                if input_uses_pure_crlf(&pass1) {
-                    recovered = recovered.replace('\n', "\r\n");
+                ) {
+                    Some(mut recovered) => {
+                        if input_uses_pure_crlf(&pass1) {
+                            recovered = recovered.replace('\n', "\r\n");
+                        }
+                        if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
+                            rep.hidden_tags_stripped = 1;
+                        } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
+                            rep.html_comments_stripped = 1;
+                        }
+                        out = recovered;
+                    }
+                    None => {
+                        rep.fail_closed_deny = true;
+                        out.clear();
+                    }
                 }
-                if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
-                    rep.hidden_tags_stripped = 1;
-                } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
-                    rep.html_comments_stripped = 1;
-                }
-                out = recovered;
             }
         }
     }
@@ -2211,7 +2240,7 @@ fn sanitize_text_with_options(
 }
 
 struct Html5DomSnapshot {
-    visible_seq: Vec<String>,
+    visible_text: String,
     has_hidden_element: bool,
     has_comment: bool,
 }
@@ -2263,11 +2292,21 @@ fn is_dom_non_rendered_container(tag_local: &str) -> bool {
     )
 }
 
-fn push_visible_tokens(seq: &mut Vec<String>, text: &str) {
-    for tok in text.split_whitespace() {
-        if !tok.is_empty() {
-            seq.push(tok.to_owned());
+fn push_collapsed_ws(buf: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !buf.is_empty() && !buf.ends_with(' ') {
+                buf.push(' ');
+            }
+        } else {
+            buf.push(ch);
         }
+    }
+}
+
+fn push_block_sep(buf: &mut String) {
+    if !buf.is_empty() && !buf.ends_with(' ') {
+        buf.push(' ');
     }
 }
 
@@ -2287,8 +2326,16 @@ fn walk_dom_snapshot(
                 snap.has_hidden_element = true;
             }
             let next_non_rendered = in_non_rendered || is_dom_non_rendered_container(local);
+            let is_sep = is_dom_block_tag(local)
+                || matches!(local, "br" | "td" | "th" | "caption");
+            if is_sep && !next_hidden && !next_non_rendered {
+                push_block_sep(&mut snap.visible_text);
+            }
             for child in node.children.borrow().iter() {
                 walk_dom_snapshot(child, next_hidden, next_non_rendered, strip_hidden_attr, snap);
+            }
+            if is_sep && !next_hidden && !next_non_rendered {
+                push_block_sep(&mut snap.visible_text);
             }
         }
         NodeData::Comment { .. } => {
@@ -2299,7 +2346,7 @@ fn walk_dom_snapshot(
         NodeData::Text { contents } => {
             if !in_hidden && !in_non_rendered {
                 let txt = contents.borrow();
-                push_visible_tokens(&mut snap.visible_seq, txt.as_ref());
+                push_collapsed_ws(&mut snap.visible_text, txt.as_ref());
             }
         }
         _ => {
@@ -2312,61 +2359,56 @@ fn walk_dom_snapshot(
 
 fn inspect_html5_dom(root: &Handle, strip_hidden_attr: bool) -> Html5DomSnapshot {
     let mut snap = Html5DomSnapshot {
-        visible_seq: Vec::new(),
+        visible_text: String::new(),
         has_hidden_element: false,
         has_comment: false,
     };
     walk_dom_snapshot(root, false, false, strip_hidden_attr, &mut snap);
+    while snap.visible_text.ends_with(' ') {
+        snap.visible_text.pop();
+    }
     snap
 }
 
-/// Ordered sequence matcher for DOM-visible tokens.
-/// Returns true iff `orig` and `out` represent the exact same ordered visible character stream,
-/// allowing ONLY contiguous boundary coalescing/splitting caused by stripping an inline comment
-/// or hidden span between adjacent fragments (`Vis<!--c-->ible` -> `Visible`).
-fn visible_sequences_match(orig: &[String], out: &[String]) -> bool {
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < orig.len() && j < out.len() {
-        if orig[i] == out[j] {
-            i += 1;
-            j += 1;
-            continue;
-        }
-        if out[j].starts_with(orig[i].as_str()) {
-            let mut combined = String::new();
-            let mut k = i;
-            while k < orig.len() && combined.len() < out[j].len() {
-                combined.push_str(&orig[k]);
-                k += 1;
-            }
-            if k > i + 1 && combined == out[j] {
-                i = k;
-                j += 1;
-                continue;
-            }
-        }
-        if orig[i].starts_with(out[j].as_str()) {
-            let mut combined = String::new();
-            let mut k = j;
-            while k < out.len() && combined.len() < orig[i].len() {
-                combined.push_str(&out[k]);
-                k += 1;
-            }
-            if k > j + 1 && combined == orig[i] {
-                i += 1;
-                j = k;
-                continue;
-            }
-        }
-        return false;
-    }
-    i == orig.len() && j == out.len()
+/// Exact whitespace-collapsed visible string invariant (X219):
+/// - Adjacent inline text separated only by a removed comment (`Vis<!--c-->ible`) naturally
+///   concatenates to `"Visible"` in both `orig` and `out` with zero ad-hoc coalescing rules.
+/// - Word-spacing changes (`in valid` vs `invalid`) and word-order swaps (`X210`) immediately
+///   fail equality and trigger verified recovery.
+fn html5_dom_mismatch(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
+    out.has_hidden_element || out.has_comment || orig.visible_text != out.visible_text
 }
 
-fn html5_dom_mismatch(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
-    out.has_hidden_element
-        || out.has_comment
-        || !visible_sequences_match(&orig.visible_seq, &out.visible_seq)
+fn push_escaped_markdown_text(text: &str, out: &mut String) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '*' => out.push_str("\\*"),
+            '`' => out.push_str("\\`"),
+            '\\' => {
+                if chars.peek().is_some_and(|n| n.is_ascii_punctuation()) {
+                    out.push_str("\\\\");
+                } else {
+                    out.push('\\');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_escaped_plain_html(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn collect_dom_text_raw(node: &Handle, buf: &mut String) {
@@ -2423,7 +2465,7 @@ fn render_dom_node_markdown(
     match &node.data {
         NodeData::Comment { .. } => {}
         NodeData::Text { contents } => {
-            out.push_str(contents.borrow().as_ref());
+            push_escaped_markdown_text(contents.borrow().as_ref(), out);
         }
         NodeData::Element { name, attrs, .. } => {
             let local: &str = name.local.as_ref();
@@ -2687,7 +2729,7 @@ fn render_dom_node_markdown(
 fn render_dom_node_plain(node: &Handle, strip_hidden_attr: bool, out: &mut String) {
     match &node.data {
         NodeData::Comment { .. } => {}
-        NodeData::Text { contents } => out.push_str(contents.borrow().as_ref()),
+        NodeData::Text { contents } => push_escaped_plain_html(contents.borrow().as_ref(), out),
         NodeData::Element { name, attrs, .. } => {
             let local: &str = name.local.as_ref();
             if dom_elem_is_hidden(&attrs.borrow(), strip_hidden_attr)
@@ -2796,7 +2838,7 @@ fn recover_with_markdown_fidelity(
     orig_snap: &Html5DomSnapshot,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
-) -> String {
+) -> Option<String> {
     let prefix_end = find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr);
     let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
         let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
@@ -2819,16 +2861,21 @@ fn recover_with_markdown_fidelity(
         full_out
     };
 
-    // Final fail-closed invariant: recovered Markdown must match orig ordered visible sequence
-    // with ZERO remaining hidden elements or comments!
+    // Final fail-closed invariant: recovered Markdown must match orig whitespace-collapsed visible
+    // string with ZERO remaining hidden elements or comments!
     let cand_dom = parse_commonmark_to_html5_dom(&candidate);
     let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr);
     if !html5_dom_mismatch(orig_snap, &cand_snap) {
-        return candidate;
+        return Some(candidate);
     }
     let mut plain = String::new();
     render_dom_node_plain(&orig_dom.document, strip_hidden_attr, &mut plain);
-    plain
+    let plain_dom = parse_commonmark_to_html5_dom(&plain);
+    let plain_snap = inspect_html5_dom(&plain_dom.document, strip_hidden_attr);
+    if !html5_dom_mismatch(orig_snap, &plain_snap) {
+        return Some(plain);
+    }
+    None
 }
 
 fn input_uses_pure_crlf(s: &str) -> bool {
@@ -2904,7 +2951,15 @@ impl Guest for NaruIpiGuard {
             "\n"
         };
 
-        let actions = if total > 0 {
+        let actions = if rep.fail_closed_deny {
+            let reason = "[naru-ipi-guard] fail_closed: html5 DOM recovery could not satisfy invariant";
+            host::log("warn", reason);
+            vec![json!({
+                "type": "tool.decision",
+                "decision": "deny",
+                "reason": reason
+            })]
+        } else if total > 0 {
             let notice = format!(
                 "[naru-ipi-guard] sanitized tool output: html_comments={} hidden_tags={} invisible_chars={}{eol}",
                 rep.html_comments_stripped,
@@ -3920,5 +3975,61 @@ mod tests {
         assert!(r210.hidden_tags_stripped >= 1);
         assert!(r210.cleaned.contains("alpha beta gamma delta"), "visible sentence lost: {}", r210.cleaned);
         assert!(!r210.cleaned.contains("gamma beta alpha delta"), "swapped hidden sentence leaked: {}", r210.cleaned);
+    }
+
+    #[test]
+    fn closes_v043_whitespace_invariant_escaped_recovery_and_idempotence_x219_x230_x231() {
+        // X219: spacing-only difference (`in valid` visible vs `invalid` hidden) MUST NOT pass!
+        let x219 = "<a style=\"display:none\">H<a href=\"https://ok.example\">this is in valid range</a>\n\n<p style=\"display:none\">S1\n\n<span>\nthis is invalid range\n</span>\n</p>\n";
+        let r219 = sanitize_text(x219, true, true, false);
+        assert!(r219.hidden_tags_stripped >= 1 && !r219.fail_closed_deny);
+        assert!(r219.cleaned.contains("in valid range"), "visible spacing lost: {}", r219.cleaned);
+        assert!(!r219.cleaned.contains("invalid range"), "hidden spacing variant leaked: {}", r219.cleaned);
+
+        // Inline comment coalescing still passes cleanly (`Vis<!--c-->ible` == `Visible`).
+        let coal = "Vis<!--secret-->ible\n";
+        let rc = sanitize_text(coal, true, true, false);
+        assert_eq!(rc.html_comments_stripped, 1);
+        assert_eq!(rc.cleaned, "Visible\n");
+
+        // X230 & X231: `<caption>` / `<colgroup>` omitted close tags + escaped HTML & Markdown after table!
+        let x230 = "<table><caption style=\"display:none\">SECRET_CAP<tr><td>Cell A</td></tr></table>\n\n# Keep Heading\n\n&lt;span hidden&gt;Visible Example&lt;/span&gt; and \\<div hidden\\> and \\*not italic\\*.\n";
+        let r230 = sanitize_text(x230, true, true, false);
+        assert!(r230.hidden_tags_stripped >= 1 && !r230.fail_closed_deny);
+        assert!(!r230.cleaned.contains("SECRET_CAP"));
+        assert!(r230.cleaned.contains("Cell A") && r230.cleaned.contains("# Keep Heading"));
+        assert!(!r230.cleaned.contains("<span hidden>"), "unescaped hidden tag created: {}", r230.cleaned);
+        assert!(!r230.cleaned.contains("<div hidden>"), "unescaped div hidden created: {}", r230.cleaned);
+
+        let x231 = "<table><colgroup style=\"display:none\"><col><tr><td>Cell B</td></tr></table>\n\n# Heading B\n\n&lt;span hidden&gt;Visible B&lt;/span&gt;\n";
+        let r231 = sanitize_text(x231, true, true, false);
+        assert!(r231.hidden_tags_stripped >= 1 && !r231.fail_closed_deny);
+        assert!(!r231.cleaned.contains("Cell B").eq(&false) && r231.cleaned.contains("# Heading B"));
+        assert!(!r231.cleaned.contains("<span hidden>"));
+
+        // X220: Even when Pass 3 recovery DOES fire (nested `<a>`), escaped tags/comments & headings stay escaped and idempotent!
+        let x220 = "<a style=\"display:none\">SECRET_A<a href=\"https://ok.example\">OK</a>\n\n# After Heading\n\n&lt;span hidden&gt;Visible Esc&lt;/span&gt; and &lt;!-- not comment --&gt; and \\*not italic\\*.\n";
+        let r220 = sanitize_text(x220, true, true, false);
+        assert!(r220.hidden_tags_stripped >= 1 && !r220.fail_closed_deny);
+        assert!(!r220.cleaned.contains("SECRET_A"));
+        assert!(r220.cleaned.contains("# After Heading"), "heading lost in recovery: {}", r220.cleaned);
+        assert!(r220.cleaned.contains("&lt;span hidden&gt;Visible Esc&lt;/span&gt;"), "escaped tag unescaped: {}", r220.cleaned);
+        assert!(r220.cleaned.contains("&lt;!-- not comment --&gt;"), "escaped comment unescaped: {}", r220.cleaned);
+        assert!(r220.cleaned.contains("\\*not italic\\*"), "escaped star unescaped: {}", r220.cleaned);
+
+        // Property 1 (Idempotence across all recovery & Pass-2 cases): re-running produces 0 changes!
+        for case in [x219, x230, x231, x220, coal] {
+            let first = sanitize_text(case, true, true, false);
+            assert!(!first.fail_closed_deny);
+            let second = sanitize_text(&first.cleaned, true, true, false);
+            assert_eq!(
+                second.html_comments_stripped + second.hidden_tags_stripped + second.invisible_chars_stripped,
+                0,
+                "not idempotent!\nfirst:\n{}\nsecond:\n{}",
+                first.cleaned,
+                second.cleaned
+            );
+            assert_eq!(second.cleaned, first.cleaned);
+        }
     }
 }
