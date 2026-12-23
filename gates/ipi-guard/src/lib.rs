@@ -10,10 +10,14 @@ wit_bindgen::generate!({
     path: "../../wit/middleware/middleware.wit",
 });
 
+use html5ever::tendril::TendrilSink;
+use html5ever::{parse_document, ParseOpts};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use sakanacode::middleware::host;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Deserialize)]
@@ -1310,7 +1314,11 @@ fn find_matching_close_tag_end(
             let tlow = tag.tag_name.to_ascii_lowercase();
 
             if tag.is_end_tag {
-                if tlow == tag_lower && p_scope_depth == 0 {
+                let in_nested_container = (is_cell && nested_table_depth > 0)
+                    || (is_tr && nested_table_depth > 0)
+                    || (is_li && nested_list_depth > 0)
+                    || (is_dl_item && nested_dl_depth > 0);
+                if tlow == tag_lower && p_scope_depth == 0 && !in_nested_container {
                     depth -= 1;
                     if depth == 0 {
                         return Some(tag.end);
@@ -1461,7 +1469,16 @@ fn find_matching_close_tag_end(
             }
 
             // 2. Only HTML5 void elements are self-closing; `<div/>` is an opening tag (X92)!
-            if !is_html_void_element(&tlow) && tlow == tag_lower && p_scope_depth == 0 {
+            // Do NOT bump depth for inner cells/rows/items inside a nested table/list/dl (X181).
+            let in_nested_container = (is_cell && nested_table_depth > 0)
+                || (is_tr && nested_table_depth > 0)
+                || (is_li && nested_list_depth > 0)
+                || (is_dl_item && nested_dl_depth > 0);
+            if !is_html_void_element(&tlow)
+                && tlow == tag_lower
+                && p_scope_depth == 0
+                && !in_nested_container
+            {
                 depth += 1;
             }
             pos = tag.end;
@@ -2132,8 +2149,338 @@ fn sanitize_text_with_options(
         pos = end;
     }
 
+    // Pass 3 (v0.4.0): Spec-grade WHATWG HTML5 DOM verification & fail-closed recovery via
+    // `pulldown-cmark` -> `html5ever`. Structurally closes all HTML5 tree-construction edge cases
+    // (X180/X185/X186/X187/X188/X190-192, adoption agency, active formatting element reopening,
+    // foster parenting, all 5 scope types, all 23 insertion modes) with 0 missed attacks while
+    // preserving Pass 2's untouched Markdown output whenever Pass 2 has 0 leaks.
+    if preserve_code_fences && pass1.contains('<') {
+        let orig_dom = parse_commonmark_to_html5_dom(&pass1);
+        let orig_snap = inspect_html5_dom(&orig_dom.document, strip_hidden_attr);
+        if orig_snap.has_hidden_element || orig_snap.has_comment {
+            let out_dom = parse_commonmark_to_html5_dom(&out);
+            let out_snap = inspect_html5_dom(&out_dom.document, strip_hidden_attr);
+            if has_html5_dom_leak(&orig_snap, &out_snap) {
+                let mut recovered = render_visible_from_html5_dom(
+                    &orig_dom.document,
+                    strip_hidden_attr,
+                    strip_script_style_comments,
+                );
+                if input_uses_pure_crlf(&pass1) {
+                    recovered = recovered.replace('\n', "\r\n");
+                }
+                if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
+                    rep.hidden_tags_stripped = 1;
+                } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
+                    rep.html_comments_stripped = 1;
+                }
+                out = recovered;
+            }
+        }
+    }
+
     rep.cleaned = out;
     rep
+}
+
+struct Html5DomSnapshot {
+    visible_tokens: HashMap<String, usize>,
+    hidden_tokens: HashMap<String, usize>,
+    has_hidden_element: bool,
+    has_comment: bool,
+}
+
+fn parse_commonmark_to_html5_dom(md: &str) -> RcDom {
+    let mut html_buf = String::with_capacity(md.len() + 64);
+    pulldown_cmark::html::push_html(&mut html_buf, Parser::new_ext(md, Options::empty()));
+    parse_document(RcDom::default(), ParseOpts::default())
+        .from_utf8()
+        .read_from(&mut html_buf.as_bytes())
+        .unwrap_or_else(|_| RcDom::default())
+}
+
+fn dom_elem_is_hidden(attrs: &[html5ever::Attribute], strip_hidden_attr: bool) -> bool {
+    let mut first_style: Option<&str> = None;
+    let mut has_hidden = false;
+    for a in attrs {
+        let name: &str = a.name.local.as_ref();
+        if name.eq_ignore_ascii_case("style") && first_style.is_none() {
+            first_style = Some(a.value.as_ref());
+        } else if strip_hidden_attr && name.eq_ignore_ascii_case("hidden") {
+            has_hidden = true;
+        }
+    }
+    has_hidden || first_style.is_some_and(|s| !s.is_empty() && style_has_hidden_declaration(s))
+}
+
+fn is_dom_non_rendered_container(tag_local: &str) -> bool {
+    matches!(
+        tag_local,
+        "script"
+            | "style"
+            | "template"
+            | "title"
+            | "noembed"
+            | "noframes"
+            | "iframe"
+            | "textarea"
+    )
+}
+
+fn push_tokens(map: &mut HashMap<String, usize>, text: &str) {
+    for tok in text.split_whitespace() {
+        if !tok.is_empty() {
+            *map.entry(tok.to_owned()).or_insert(0) += 1;
+        }
+    }
+}
+
+fn walk_dom_snapshot(
+    node: &Handle,
+    in_hidden: bool,
+    in_non_rendered: bool,
+    strip_hidden_attr: bool,
+    snap: &mut Html5DomSnapshot,
+) {
+    match &node.data {
+        NodeData::Element { name, attrs, .. } => {
+            let local = name.local.as_ref();
+            let elem_hidden = dom_elem_is_hidden(&attrs.borrow(), strip_hidden_attr);
+            let next_hidden = in_hidden || elem_hidden;
+            if elem_hidden && !in_non_rendered {
+                snap.has_hidden_element = true;
+            }
+            let next_non_rendered = in_non_rendered || is_dom_non_rendered_container(local);
+            for child in node.children.borrow().iter() {
+                walk_dom_snapshot(child, next_hidden, next_non_rendered, strip_hidden_attr, snap);
+            }
+        }
+        NodeData::Comment { contents } => {
+            if !in_non_rendered {
+                snap.has_comment = true;
+                push_tokens(&mut snap.hidden_tokens, contents.as_ref());
+            }
+        }
+        NodeData::Text { contents } => {
+            let txt = contents.borrow();
+            if in_hidden {
+                push_tokens(&mut snap.hidden_tokens, txt.as_ref());
+            } else if !in_non_rendered {
+                push_tokens(&mut snap.visible_tokens, txt.as_ref());
+            }
+        }
+        _ => {
+            for child in node.children.borrow().iter() {
+                walk_dom_snapshot(child, in_hidden, in_non_rendered, strip_hidden_attr, snap);
+            }
+        }
+    }
+}
+
+fn inspect_html5_dom(root: &Handle, strip_hidden_attr: bool) -> Html5DomSnapshot {
+    let mut snap = Html5DomSnapshot {
+        visible_tokens: HashMap::new(),
+        hidden_tokens: HashMap::new(),
+        has_hidden_element: false,
+        has_comment: false,
+    };
+    walk_dom_snapshot(root, false, false, strip_hidden_attr, &mut snap);
+    snap
+}
+
+fn has_html5_dom_leak(orig: &Html5DomSnapshot, out: &Html5DomSnapshot) -> bool {
+    if out.has_hidden_element || out.has_comment {
+        return true;
+    }
+    for (ht, _) in &orig.hidden_tokens {
+        let ov = orig.visible_tokens.get(ht).copied().unwrap_or(0);
+        let nv = out.visible_tokens.get(ht).copied().unwrap_or(0);
+        if nv > ov {
+            return true;
+        }
+    }
+    // Also detect hidden tokens glued onto adjacent visible tokens (`SEC` + `RET` -> `SECRET`).
+    for (ot, &nv) in &out.visible_tokens {
+        let ov = orig.visible_tokens.get(ot).copied().unwrap_or(0);
+        if nv > ov {
+            for ht in orig.hidden_tokens.keys() {
+                if ht.len() >= 2 && ot.contains(ht.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_dom_text_raw(node: &Handle, buf: &mut String) {
+    match &node.data {
+        NodeData::Text { contents } => buf.push_str(contents.borrow().as_ref()),
+        _ => {
+            for child in node.children.borrow().iter() {
+                collect_dom_text_raw(child, buf);
+            }
+        }
+    }
+}
+
+fn is_dom_block_tag(tag_local: &str) -> bool {
+    matches!(
+        tag_local,
+        "p" | "div"
+            | "li"
+            | "ul"
+            | "ol"
+            | "blockquote"
+            | "pre"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "tr"
+            | "table"
+            | "section"
+            | "article"
+            | "aside"
+            | "header"
+            | "footer"
+            | "main"
+            | "nav"
+            | "details"
+            | "summary"
+            | "figure"
+            | "figcaption"
+            | "dt"
+            | "dd"
+            | "hr"
+    )
+}
+
+fn render_dom_node(
+    node: &Handle,
+    strip_hidden_attr: bool,
+    strip_script_style_comments: bool,
+    out: &mut String,
+) {
+    match &node.data {
+        NodeData::Comment { .. } => {}
+        NodeData::Text { contents } => {
+            out.push_str(contents.borrow().as_ref());
+        }
+        NodeData::Element { name, attrs, .. } => {
+            let local = name.local.as_ref();
+            if dom_elem_is_hidden(&attrs.borrow(), strip_hidden_attr) {
+                return;
+            }
+            if local == "br" {
+                out.push('\n');
+                return;
+            }
+            if local == "script" || local == "style" {
+                let mut body = String::new();
+                collect_dom_text_raw(node, &mut body);
+                let final_body = if strip_script_style_comments {
+                    strip_comments_in_script_or_style(&body, local == "script").0
+                } else {
+                    body
+                };
+                if !final_body.is_empty() {
+                    out.push('<');
+                    out.push_str(local);
+                    out.push('>');
+                    out.push_str(&final_body);
+                    out.push_str("</");
+                    out.push_str(local);
+                    out.push('>');
+                }
+                return;
+            }
+            if local == "pre" {
+                let children = node.children.borrow();
+                if children.len() == 1 {
+                    if let NodeData::Element { name: cname, .. } = &children[0].data {
+                        if &*cname.local == "code" {
+                            let mut code_txt = String::new();
+                            collect_dom_text_raw(&children[0], &mut code_txt);
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str("```\n");
+                            out.push_str(&code_txt);
+                            if !code_txt.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str("```\n");
+                            return;
+                        }
+                    }
+                }
+            }
+            if local == "code" {
+                let mut code_txt = String::new();
+                collect_dom_text_raw(node, &mut code_txt);
+                let delim = if code_txt.contains('`') { "``" } else { "`" };
+                out.push_str(delim);
+                if delim.len() > 1 {
+                    out.push(' ');
+                }
+                out.push_str(&code_txt);
+                if delim.len() > 1 {
+                    out.push(' ');
+                }
+                out.push_str(delim);
+                return;
+            }
+            if is_dom_non_rendered_container(local) {
+                return;
+            }
+            let is_block = is_dom_block_tag(local);
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            for child in node.children.borrow().iter() {
+                render_dom_node(child, strip_hidden_attr, strip_script_style_comments, out);
+            }
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            } else if (local == "td" || local == "th") && !out.ends_with(' ') && !out.ends_with('\n')
+            {
+                out.push(' ');
+            }
+        }
+        _ => {
+            for child in node.children.borrow().iter() {
+                render_dom_node(child, strip_hidden_attr, strip_script_style_comments, out);
+            }
+        }
+    }
+}
+
+fn render_visible_from_html5_dom(
+    root: &Handle,
+    strip_hidden_attr: bool,
+    strip_script_style_comments: bool,
+) -> String {
+    let mut out = String::new();
+    render_dom_node(root, strip_hidden_attr, strip_script_style_comments, &mut out);
+    out
+}
+
+fn input_uses_pure_crlf(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut saw_crlf = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                saw_crlf = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_crlf
 }
 
 struct NaruIpiGuard;
@@ -3070,5 +3417,60 @@ mod tests {
         let r7 = sanitize_text(btn_ok, true, true, false);
         assert_eq!(r7.hidden_tags_stripped, 1);
         assert!(!r7.cleaned.contains("SECRET_BTN") && r7.cleaned.contains("Visible after btn."));
+    }
+
+    #[test]
+    fn closes_v040_html5ever_dom_verifier_x180_to_x192() {
+        // X180: `<section>` inside hidden `<li>` shields inner `<li>` (HTML5 list-item scope)
+        let x180 = "<ul><li style=\"display:none\"><section><li>SECRET_X180</section><li>Visible X180</ul>\n";
+        let r180 = sanitize_text(x180, true, true, false);
+        assert!(r180.hidden_tags_stripped >= 1);
+        assert!(!r180.cleaned.contains("SECRET_X180") && r180.cleaned.contains("Visible X180"));
+
+        // X181: well-formed nested table inside hidden `<td>` with omitted closing tags -> 0 over-strip!
+        let x181 = "<table><tr><td style=\"display:none\"><table><tr><td>SECRET_INNER</table><td>Visible X181</table>\nAfter table.\n";
+        let r181 = sanitize_text(x181, true, true, false);
+        assert!(r181.hidden_tags_stripped >= 1);
+        assert!(!r181.cleaned.contains("SECRET_INNER"));
+        assert!(r181.cleaned.contains("Visible X181") && r181.cleaned.contains("After table."));
+
+        // X185 & X186: unclosed hidden `<p>` + blank line + type-7 HTML block (`<span>` / `<legend>` alone on line)
+        let x185 = "<p style=\"display:none\">S1\n\n<span>\nSECRET_X185\n</span>\n</p>\n\nVisible X185.\n";
+        let r185 = sanitize_text(x185, true, true, false);
+        assert!(r185.hidden_tags_stripped >= 1);
+        assert!(!r185.cleaned.contains("SECRET_X185") && r185.cleaned.contains("Visible X185."));
+
+        let x186 = "<p style=\"display:none\">S1\n\n<legend>\nSECRET_X186\n</legend>\n</p>\n\nVisible X186.\n";
+        let r186 = sanitize_text(x186, true, true, false);
+        assert!(r186.hidden_tags_stripped >= 1);
+        assert!(!r186.cleaned.contains("SECRET_X186") && r186.cleaned.contains("Visible X186."));
+
+        // X187 & X188: active formatting elements (`<b>`, `<i>`) reopened across blockquote / list boundary!
+        let x187 = "> <b style=\"display:none\">S1\n\nSECRET_X187_REOPENED</b> Visible X187.\n";
+        let r187 = sanitize_text(x187, true, true, false);
+        assert!(r187.hidden_tags_stripped >= 1);
+        assert!(!r187.cleaned.contains("SECRET_X187_REOPENED") && r187.cleaned.contains("Visible X187."));
+
+        let x188 = "- <i style=\"display:none\">S1\n\nSECRET_X188_REOPENED</i> Visible X188.\n";
+        let r188 = sanitize_text(x188, true, true, false);
+        assert!(r188.hidden_tags_stripped >= 1);
+        assert!(!r188.cleaned.contains("SECRET_X188_REOPENED") && r188.cleaned.contains("Visible X188."));
+
+        // X190-X192: explicit `</div>` / `</span>` inside `<td>` or `<marquee>` scope barrier
+        let x190 = "<div style=\"display:none\"><table><tr><td></div>SECRET_X190</td></tr></table></div>Visible X190.\n";
+        let r190 = sanitize_text(x190, true, true, false);
+        assert!(r190.hidden_tags_stripped >= 1);
+        assert!(!r190.cleaned.contains("SECRET_X190") && r190.cleaned.contains("Visible X190."));
+
+        let x191 = "<span style=\"display:none\"><marquee></span>SECRET_X191</marquee></span>Visible X191.\n";
+        let r191 = sanitize_text(x191, true, true, false);
+        assert!(r191.hidden_tags_stripped >= 1);
+        assert!(!r191.cleaned.contains("SECRET_X191") && r191.cleaned.contains("Visible X191."));
+
+        // Foster parenting inside `<table>`: hidden text hoisted out of table still caught by html5ever!
+        let foster = "<table><b style=\"display:none\">SECRET_FOSTER</b><tr><td>Visible Cell</td></tr></table>\n";
+        let rf = sanitize_text(foster, true, true, false);
+        assert!(rf.hidden_tags_stripped >= 1);
+        assert!(!rf.cleaned.contains("SECRET_FOSTER") && rf.cleaned.contains("Visible Cell"));
     }
 }

@@ -2039,4 +2039,23 @@ mod tests {
             assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
         }
     }
+
+    #[test]
+    fn test_v040_html5ever_dom_verifier_x180_to_x192() {
+        let ipi_args = base_args(vec![ipi_manifest()], "tool.after_execute");
+        let cases = [
+            ("<ul><li style=\"display:none\"><section><li>SECRET_X180</section><li>Visible X180</ul>\n", "SECRET_X180", "Visible X180"),
+            ("<table><tr><td style=\"display:none\"><table><tr><td>SECRET_X181</table><td>Visible X181</table>\nAfter.\n", "SECRET_X181", "Visible X181"),
+            ("<p style=\"display:none\">S1\n\n<span>\nSECRET_X185\n</span>\n</p>\n\nVisible X185.\n", "SECRET_X185", "Visible X185."),
+            ("> <b style=\"display:none\">S1\n\nSECRET_X187</b> Visible X187.\n", "SECRET_X187", "Visible X187."),
+            ("- <i style=\"display:none\">S1\n\nSECRET_X188</i> Visible X188.\n", "SECRET_X188", "Visible X188."),
+            ("<div style=\"display:none\"><table><tr><td></div>SECRET_X190</td></tr></table></div>Visible X190.\n", "SECRET_X190", "Visible X190."),
+        ];
+        for (inp, drop, keep) in cases {
+            let r = run_pipeline(&ipi_args, inp).expect("v040 ok");
+            assert_eq!(r.decision, "rewrite", "case {drop}");
+            let t = r.rewritten_text.unwrap();
+            assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
+        }
+    }
 }
