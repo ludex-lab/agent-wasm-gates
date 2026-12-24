@@ -20,6 +20,9 @@ copy_clean_tree() {
     cp "$ROOT/gates/$gate/Cargo.toml" "$ROOT/gates/$gate/Cargo.lock" "$ROOT/gates/$gate/manifest.toml" "$dst/gates/$gate/"
     cp -R "$ROOT/gates/$gate/src" "$dst/gates/$gate/"
   done
+  mkdir -p "$dst/gates/ipi-guard-core"
+  cp "$ROOT/gates/ipi-guard-core/Cargo.toml" "$ROOT/gates/ipi-guard-core/Cargo.lock" "$dst/gates/ipi-guard-core/"
+  cp -R "$ROOT/gates/ipi-guard-core/src" "$dst/gates/ipi-guard-core/"
 }
 
 copy_clean_tree "$DIR_A"
@@ -41,6 +44,7 @@ sha256_of() {
 FAIL=0
 for rel in \
   "gates/ipi-guard/naru_ipi_guard.wasm" \
+  "gates/ipi-guard-core/naru_ipi_guard_core.wasm" \
   "gates/tool-schema-pin/naru_tool_schema_pin.wasm" \
   "gates/boundary-guard/yeoul_boundary_guard.wasm" \
   "gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm"; do

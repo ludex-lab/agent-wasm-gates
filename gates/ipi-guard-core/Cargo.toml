@@ -1,0 +1,21 @@
+[package]
+name = "naru-ipi-guard-core"
+version = "0.4.9"
+edition = "2021"
+license = "Apache-2.0"
+description = "Import-0 core WASM build of @naru/ipi-guard for wasmi / AI OS kernel (wasm32-unknown-unknown)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
