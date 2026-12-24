@@ -17,18 +17,20 @@ jobs:
       - name: Checkout (preserve LF per .gitattributes)
         uses: actions/checkout@v4
 
-      - name: Install Rust stable + wasm32-wasip2
+      - name: Install Rust stable + wasm32-wasip2 + wasm32-unknown-unknown
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2,wasm32-unknown-unknown
 
-      - name: Build WASM gates (wasm32-wasip2)
+      - name: Build WASM gates (wasm32-wasip2 + import-0 core wasm32-unknown-unknown)
         shell: bash
         run: |
           for gate in ipi-guard tool-schema-pin boundary-guard output-hygiene-guard; do
             (cd "gates/$gate" && cargo build --locked --target wasm32-wasip2 --release)
           done
+          (cd gates/ipi-guard-core && cargo build --locked --target wasm32-unknown-unknown --release)
           cp gates/ipi-guard/target/wasm32-wasip2/release/naru_ipi_guard.wasm gates/ipi-guard/naru_ipi_guard.wasm
+          cp gates/ipi-guard-core/target/wasm32-unknown-unknown/release/naru_ipi_guard_core.wasm gates/ipi-guard-core/naru_ipi_guard_core.wasm
           cp gates/tool-schema-pin/target/wasm32-wasip2/release/naru_tool_schema_pin.wasm gates/tool-schema-pin/naru_tool_schema_pin.wasm
           cp gates/boundary-guard/target/wasm32-wasip2/release/yeoul_boundary_guard.wasm gates/boundary-guard/yeoul_boundary_guard.wasm
           cp gates/output-hygiene-guard/target/wasm32-wasip2/release/yeoul_output_hygiene_guard.wasm gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm

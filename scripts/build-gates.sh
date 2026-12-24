@@ -64,7 +64,19 @@ build_gate() {
   )
 }
 
+build_core_gate() {
+  local dir="$1"
+  local artifact="$2"
+  echo "==> Building import-0 core WASM gate: $dir ($artifact) [reproducible remap-path-prefix]"
+  (
+    cd "$ROOT/gates/$dir"
+    CARGO_BUILD_JOBS="$JOBS" cargo build --locked --target wasm32-unknown-unknown --release
+    cp "target/wasm32-unknown-unknown/release/$artifact" "./$artifact"
+  )
+}
+
 build_gate "ipi-guard" "naru_ipi_guard.wasm"
+build_core_gate "ipi-guard-core" "naru_ipi_guard_core.wasm"
 build_gate "tool-schema-pin" "naru_tool_schema_pin.wasm"
 build_gate "boundary-guard" "yeoul_boundary_guard.wasm"
 build_gate "output-hygiene-guard" "yeoul_output_hygiene_guard.wasm"
@@ -74,6 +86,7 @@ echo "==> Built WASM SHA-256 (rustc: $(rustc --version)):"
   cd "$ROOT"
   sha256_cmd \
     gates/ipi-guard/naru_ipi_guard.wasm \
+    gates/ipi-guard-core/naru_ipi_guard_core.wasm \
     gates/tool-schema-pin/naru_tool_schema_pin.wasm \
     gates/boundary-guard/yeoul_boundary_guard.wasm \
     gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm \
