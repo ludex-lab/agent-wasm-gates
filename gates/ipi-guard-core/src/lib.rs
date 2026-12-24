@@ -12,8 +12,8 @@ use std::cell::UnsafeCell;
 
 /// ABI version 1.
 const ABI_VERSION: u32 = 1;
-/// Gate version encoded as `(major << 16) | (minor << 8) | patch` -> `0.4.9` = `0x0000_0409`.
-const GATE_VERSION: u32 = (0 << 16) | (4 << 8) | 9;
+/// Gate version encoded as `(major << 16) | (minor << 8) | patch` -> `0.4.10` = `0x0000_040a`.
+const GATE_VERSION: u32 = (0 << 16) | (4 << 8) | 10;
 
 /// Flags bitmask for `inspect(ptr, len, flags)`. Pass `0` for standard defaults.
 const FLAG_NO_PRESERVE_CODE_FENCES: u32 = 1 << 0;
@@ -139,7 +139,8 @@ pub extern "C" fn inspect(ptr: u32, len: u32, flags: u32) -> u32 {
 
     let total = rep.invisible_chars_stripped
         + rep.html_comments_stripped
-        + rep.hidden_tags_stripped;
+        + rep.hidden_tags_stripped
+        + rep.css_out_of_grammar_stripped;
 
     let (verdict, out_ptr, out_len) = if rep.fail_closed_deny {
         (2u32, 0u32, 0u32)

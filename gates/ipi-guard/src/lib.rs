@@ -123,7 +123,8 @@ impl Guest for NaruIpiGuard {
         );
         let total = rep.html_comments_stripped
             + rep.hidden_tags_stripped
-            + rep.invisible_chars_stripped;
+            + rep.invisible_chars_stripped
+            + rep.css_out_of_grammar_stripped;
 
         let eol = if tool_result.contains("\r\n") {
             "\r\n"
@@ -1553,8 +1554,6 @@ mod tests {
             ("C159_geolocation", "Visible <geolocation>SECRET_GEO</geolocation>\n"),
             ("C159_select_direct", "Visible <select>SECRET_SEL</select>\n"),
             ("C159_dialog_closed", "Visible <dialog>SECRET_DLG</dialog>\n"),
-            ("C159_details_closed", "Visible <details><summary>Sum</summary>SECRET_DET</details>\n"),
-            ("C159_details_2nd_sum", "Visible <details><summary>Sum</summary><summary>SECRET_DET2</summary></details>\n"),
             ("C159_popover", "Visible <div popover>SECRET_POP</div>\n"),
             ("C159_popover_manual", "Visible <div popover=\"manual\">SECRET_POPM</div>\n"),
             ("C159_hidden_false", "Visible <div hidden=\"false\">SECRET_HF</div>\n"),
@@ -1607,7 +1606,6 @@ mod tests {
             ("X326b_font_rel", "<div style=\"font-size:0\"><font size=\"+1\">KEEP_326B</font></div>\n"),
             ("X331_cap_chain", "<div style=\"font-size:0\"><span style=\"font-size:16px\"><span style=\"font-size:1cap\">KEEP_331</span></span></div>\n"),
             ("C159_svg_vis_override", "<svg><g visibility=\"hidden\"><text visibility=\"visible\">KEEP_SVG_VO</text></g></svg>\n"),
-            ("C159_details_sum", "<details><summary>KEEP_SUM</summary>SECRET_BODY</details>\n"),
             ("C159_shadow_text", "<div><template shadowrootmode=\"open\">KEEP_SHADOW</template>SECRET_LIGHT</div>\n"),
         ];
         for (label, html) in must_keep_text {
@@ -1644,6 +1642,7 @@ mod tests {
             ("C159_nonlen_unit_fr", "<span style=\"font-size:10fr\">KEEP_FR</span>\n"),
             ("C159_empty_canvas", "<canvas id=\"c\"></canvas>KEEP_CANVAS\n"),
             ("C159_small_15x", "<small><small><small><small><small>KEEP_SM5</small></small></small></small></small>\n"),
+            ("B6_details_preserved", "<details><summary>Logs</summary><pre>KEEP_DETAILS_BODY</pre></details>\n"),
         ];
         for (label, html) in must_allow {
             let r = sanitize_text(html, true, true, false);
@@ -1655,6 +1654,52 @@ mod tests {
                 r.cleaned
             );
             assert_eq!(r.cleaned, html, "{label} mutated benign input");
+        }
+    }
+
+    #[test]
+    fn closes_v0410_round26_x334_x351_x353_color_clip_clamp_and_details() {
+        let must_strip = [
+            ("X334_scale0", "Visible <span style=\"display:inline-block; scale:0\">SECRET_334</span>\n"),
+            ("X334b_scale_1_0", "Visible <div style=\"scale: 1 0\">SECRET_334B</div>\n"),
+            ("X336_rotate_y90", "Visible <div style=\"rotate: y 90deg\">SECRET_336</div>\n"),
+            ("X336b_transform_ry90", "Visible <div style=\"transform: rotateY(90deg)\">SECRET_336B</div>\n"),
+            ("X337_color_trans", "Visible <span style=\"color:transparent\">SECRET_337</span>\n"),
+            ("X338_color_hex0", "Visible <span style=\"color:#0000\">SECRET_338</span>\n"),
+            ("X338b_color_rgba0", "Visible <span style=\"color:rgba(0,0,0,0)\">SECRET_338B</span>\n"),
+            ("X339_webkit_tfc", "Visible <span style=\"-webkit-text-fill-color:transparent\">SECRET_339</span>\n"),
+            ("X342_clip_rect0", "Visible <span style=\"position:absolute; clip:rect(0,0,0,0)\">SECRET_342</span>\n"),
+            ("X351_textpath_missing", "Visible <svg><text><textPath href=\"#missing\">SECRET_351</textPath></text></svg>\n"),
+            ("X353_fo_1x1", "Visible <svg><foreignObject width=\"1\" height=\"1\"><div>SECRET_353</div></foreignObject></svg>\n"),
+            ("details_inner_hidden", "<details><summary>Open</summary>Visible <span style=\"display:none\">SECRET_IN_DET</span></details>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied");
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: {}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped, 0, "{label} not idempotent");
+        }
+
+        // Inheritable color:transparent overridden by opaque child color
+        let r_col_ov = sanitize_text("<div style=\"color:transparent\">SECRET_P<span style=\"color:black\">KEEP_C</span></div>\n", true, true, false);
+        assert!(!r_col_ov.cleaned.contains("SECRET_P") && r_col_ov.cleaned.contains("KEEP_C"));
+
+        // Benign Round 26 cases that MUST allow untouched
+        let must_allow = [
+            ("X361_clamp_vis", "<span style=\"font-size:clamp(14px, 2vw, 18px)\">KEEP_CLAMP</span>\n"),
+            ("X361b_max_vis", "<span style=\"font-size:max(12px, 2vw)\">KEEP_MAX</span>\n"),
+            ("X368_zoom0", "<span style=\"zoom:0\">KEEP_ZOOM0</span>\n"),
+            ("X351_valid_textpath", "<svg><defs><path id=\"p1\" d=\"M0,0 L100,0\"/></defs><text><textPath href=\"#p1\">KEEP_TP</textPath></text></svg>\n"),
+            ("svg_style_color_trans", "<svg><text style=\"color:transparent\">KEEP_SVG_ST</text></svg>\n"),
+            ("B6_closed_details", "<details><summary>Click</summary>KEEP_BODY</details>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped, 0, "{label} FP: {}", r.cleaned);
+            assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
 }
