@@ -1702,4 +1702,49 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn closes_v0411_round27_transform_allowlist_x378_x380_x382_x395_and_x413() {
+        let must_strip = [
+            ("X378_rotate_90_y", "Visible <span style=\"display:inline-block; rotate:90deg y\">SECRET_378</span>\n"),
+            ("X378b_rotate_90_vec", "Visible <span style=\"display:inline-block; rotate:90deg 0 1 0\">SECRET_378B</span>\n"),
+            ("X380_rotate3d", "Visible <span style=\"display:inline-block; transform:rotate3d(0,1,0,90deg)\">SECRET_380</span>\n"),
+            ("X382_matrix_zero", "Visible <span style=\"display:inline-block; transform:matrix(0,0,0,0,0,0)\">SECRET_382</span>\n"),
+            ("X382b_matrix_rank1", "Visible <span style=\"display:inline-block; transform:matrix(1,0,0,0,0,0)\">SECRET_382B</span>\n"),
+            ("X382c_matrix3d_zero", "Visible <span style=\"display:inline-block; transform:matrix3d(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1)\">SECRET_382C</span>\n"),
+            ("X382d_skew90", "Visible <span style=\"display:inline-block; transform:skewX(90deg)\">SECRET_SKEW</span>\n"),
+            ("X382e_unknown_tf", "Visible <span style=\"display:inline-block; transform:unknownFunc(1)\">SECRET_UNK</span>\n"),
+            ("X395_empty_path_d", "Visible <svg><defs><path id=\"p0\" d=\"\"/></defs><text><textPath href=\"#p0\">SECRET_395</textPath></text></svg>\n"),
+            ("X395b_moveto_only", "Visible <svg><defs><path id=\"p1\" d=\"M0,0\"/></defs><text><textPath href=\"#p1\">SECRET_395B</textPath></text></svg>\n"),
+            ("X395c_zero_line", "Visible <svg><defs><path id=\"p2\" d=\"M10,10 L10,10\"/></defs><text><textPath href=\"#p2\">SECRET_395C</textPath></text></svg>\n"),
+            ("X395d_zero_circle", "Visible <svg><defs><circle id=\"c0\" r=\"0\"/></defs><text><textPath href=\"#c0\">SECRET_395D</textPath></text></svg>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied");
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: {}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped, 0, "{label} not idempotent");
+        }
+
+        // Benign Round 27 cases that MUST allow untouched
+        let must_allow = [
+            ("X413_clamp_min_wins", "<span style=\"font-size:clamp(14px, 2vw, 0px)\">KEEP_413</span>\n"),
+            ("tf_rotate_10deg", "<span style=\"display:inline-block; transform:rotate(10deg)\">KEEP_ROT</span>\n"),
+            ("tf_translate_center", "<span style=\"display:inline-block; transform:translate(-50%, -50%)\">KEEP_TR</span>\n"),
+            ("tf_scale1", "<span style=\"display:inline-block; transform:scale(1)\">KEEP_SC1</span>\n"),
+            ("tf_matrix_ident", "<span style=\"display:inline-block; transform:matrix(1,0,0,1,10,20)\">KEEP_MAT</span>\n"),
+            ("tf_rotate3d_10deg", "<span style=\"display:inline-block; transform:rotate3d(0,1,0,10deg)\">KEEP_R3D</span>\n"),
+            ("rot_10deg_z", "<span style=\"display:inline-block; rotate:10deg\">KEEP_RZ</span>\n"),
+            ("rot_90deg_z", "<span style=\"display:inline-block; rotate:90deg z\">KEEP_R90Z</span>\n"),
+            ("svg_valid_path_tp", "<svg><defs><path id=\"okp\" d=\"M0,0 L100,0\"/></defs><text><textPath href=\"#okp\">KEEP_TP</textPath></text></svg>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped, 0, "{label} FP: {}", r.cleaned);
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }
