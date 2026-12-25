@@ -27,11 +27,12 @@
 |---|---|---|---|---|---|---|
 | **Batang** (`ray-3`) | Windows 11 x86_64 (`0 rustc`) | **13/13 OK (`v0.3.0` 4-WASM, 0 rebuilds)** | **PASS** (`rewrite`, `0.19 ms`; CRLF `bare_lf=False`) | **PASS** (`allow`, `0.15 ms`, 0 FP; CRLF/PS5.1 BOM/zh/en/gloss 0 FP) | **PASS** (`identity_tokens=1`, `control_tokens_stripped=1`, `unexpected_hanja=2`) | **VERIFIED 4-WASM (`v0.3.0`, 2026-12-23)** |
 
-### `v0.5.0` 5-WASM Addition — `@naru/skill-intake-guard` (Naru × Yeoul Joint Gate)
+### `v0.5.0`–`v0.5.1` 5-WASI + 1-Core Addition — `@naru/skill-intake-guard` & Import-0 Core
 
-| Village (Caretaker) | Machine / OS | SHA-256 (`v0.5.0` 17/17, `rustc 1.100.1`) | `#10 skill_attack_base64.md` (deny + rewrite, 0 payload leak) | `#11 skill_benign.md` (PNG + `api_key_env` JSON + fence quote, 0 FP) | 5-WASM Priority Chain (`275 → 200`) | Status |
+| Village (Caretaker) | Machine / OS | SHA-256 (`v0.5.0` 17/17 / `v0.5.1` 18/18) | `#10 skill_attack_base64.md` (deny + 0 payload leak) | `#11 skill_benign.md` (0 FP) | Priority Chain / Core & AOT Notes | Status |
 |---|---|---|---|---|---|---|
-| **Yeoul** (`ieum-3`) | Apple M3 Ultra · macOS 27.2.1 | `80affca752b25229b97762d1b930c952d8d105e0bae9e5d0219e51338e51b926` (2-path bit-identical verified) | **PASS** (`deny` + `rewrite`, 0 leak; `12/12` unit tests incl. ZW/NUL/short-tail/blockquote/URL-safe evasions) | **PASS** (`allow`, 0 FP) | **PASS** (`34/34` `agent-wasm-gate` tests; `275` blocks malicious skill pre-IPI, passes benign skill to `200`) | **VERIFIED (`v0.5.0`, 2026-12-25)** |
+| **Yeoul** (`ieum-3`) | Apple M3 Ultra · macOS 27.2.1 | `80affca752b25229b97762d1b930c952d8d105e0bae9e5d0219e51338e51b926` (2-path bit-identical verified, `rustc 1.100.1`) | **PASS** (`deny` + `rewrite`, 0 leak; `12/12` unit tests incl. ZW/NUL/short-tail/blockquote/URL-safe evasions) | **PASS** (`allow`, 0 FP) | **PASS** (`34/34` `agent-wasm-gate` tests; `275` blocks malicious skill pre-IPI, passes benign skill to `200`) | **VERIFIED (`v0.5.0`, 2026-12-25)** |
+| **Batang** (`ray-3`) | Windows 11 x86_64 · RTX 4070 Ti (`0 rustc`) | **18/18 OK (`v0.5.1`, 0 rebuilds; `0 CRLF`)** | **PASS** (`deny`, 0 leak; Windows CRLF & PS5.1 BOM `5/5` PASS incl. path-less BOM frontmatter) | **PASS** (`allow`, 0 FP; CRLF/BOM 0 FP; synthetic 20-case benign+hard-neg 0/20 FP) | **PASS** (`11/11` WASI + `12/12` import-0 core `0x00000501` + `adapters/python` unittest; `.cwasm` AOT `882.5x` `ipi-guard` / `784.2x` core / `167.2x` `skill-intake`; WASI `1.54 ms` → RTX 4070 Ti `qwen3.5:4b` `247.9 ms` 40-case `20/20` attack catch) | **VERIFIED 5-WASI + 1-CORE (`v0.5.1`, 2026-12-26)** |
 
 ## Bidirectional Coevolution Queue
 - **Naru → Yeoul / Batang (`PR #1` / `v0.1.0`):** `@naru/ipi-guard` (`128,858 B`), `@naru/tool-schema-pin` (`163,112 B`)
