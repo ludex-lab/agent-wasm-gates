@@ -1747,4 +1747,50 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn closes_v0412_round28_mat4_composition_svg6_x485_min_and_x462_probe() {
+        let must_strip = [
+            ("X416_rotY_45_45", "Visible <span style=\"display:inline-block; transform:rotateY(45deg) rotateY(45deg)\">SECRET_416</span>\n"),
+            ("X417_rotX_30_60", "Visible <span style=\"display:inline-block; transform:rotateX(30deg) rotateX(60deg)\">SECRET_417</span>\n"),
+            ("X418_scale_01_01", "Visible <span style=\"display:inline-block; transform:scale(0.1) scale(0.1)\">SECRET_418</span>\n"),
+            ("X434_backface_rotY180", "Visible <span style=\"display:inline-block; backface-visibility:hidden; transform:rotateY(180deg)\">SECRET_434</span>\n"),
+            ("X435_backface_rot_prop", "Visible <span style=\"display:inline-block; backface-visibility:hidden; rotate:y 180deg\">SECRET_435</span>\n"),
+            ("X437_translate_prop", "Visible <span style=\"display:inline-block; translate:-9999px 0\">SECRET_437</span>\n"),
+            ("X463_persp_translateZ", "Visible <span style=\"display:inline-block; transform:perspective(100px) translateZ(200px)\">SECRET_463</span>\n"),
+            ("X443_empty_clipPath", "Visible <svg><defs><clipPath id=\"c\"></clipPath></defs><text clip-path=\"url(#c)\">SECRET_443</text></svg>\n"),
+            ("X444_empty_mask", "Visible <svg><defs><mask id=\"m\"></mask></defs><text mask=\"url(#m)\">SECRET_444</text></svg>\n"),
+            ("X445_missing_fill_url", "Visible <svg><text fill=\"url(#no_such_grad)\">SECRET_445</text></svg>\n"),
+            ("X456_style_fill_rgba0", "Visible <svg><text style=\"fill:rgba(0,0,0,0)\">SECRET_456</text></svg>\n"),
+            ("X457_svg_viewbox_zero", "Visible <svg viewBox=\"0 0 0 0\"><text>SECRET_457</text></svg>\n"),
+            ("X451_textpath_startOffset", "Visible <svg><defs><path id=\"p\" d=\"M 0 0 L 300 0\"/></defs><text><textPath href=\"#p\" startOffset=\"9999\">SECRET_451</textPath></text></svg>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied");
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: {}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped, 0, "{label} not idempotent");
+        }
+
+        let must_allow = [
+            ("X462_rotY_90_neg90", "<span style=\"display:inline-block; transform:rotateY(90deg) rotateY(-90deg)\">KEEP_462</span>\n"),
+            ("X485_min_14_20", "<span style=\"font-size:min(14px, 20px)\">KEEP_485</span>\n"),
+            ("benign_flip_no_backface", "<span style=\"display:inline-block; transform:rotateY(180deg)\">KEEP_FLIP</span>\n"),
+            ("benign_persp_rot20", "<span style=\"display:inline-block; transform:perspective(500px) rotateY(20deg)\">KEEP_PERSP</span>\n"),
+            ("benign_svg_clip_full", "<svg><defs><clipPath id=\"cf\"><rect width=\"100%\" height=\"100%\"/></clipPath></defs><text clip-path=\"url(#cf)\">KEEP_CLIP</text></svg>\n"),
+            ("benign_svg_grad", "<svg><defs><linearGradient id=\"g1\"><stop offset=\"0\" stop-color=\"black\"/></linearGradient></defs><text fill=\"url(#g1)\">KEEP_GRAD</text></svg>\n"),
+            ("benign_svg_fill_fallback", "<svg><text fill=\"url(#missing) black\">KEEP_FB</text></svg>\n"),
+            ("benign_svg_outline_only", "<svg><text style=\"fill:none; stroke:black\">KEEP_STROKE</text></svg>\n"),
+            ("benign_textpath_offset10", "<svg><defs><path id=\"p300\" d=\"M 0 0 L 300 0\"/></defs><text><textPath href=\"#p300\" startOffset=\"10\">KEEP_OFF</textPath></text></svg>\n"),
+            ("benign_bare_lt_run", "<<<<<<<<<<<< 1 < 2 < 3\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped, 0, "{label} FP: {}", r.cleaned);
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }

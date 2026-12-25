@@ -8,7 +8,7 @@ use html5ever::tendril::TendrilSink;
 use html5ever::{parse_document, ParseOpts};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -848,9 +848,12 @@ fn is_css_color_transparent(val: &str) -> bool {
     false
 }
 
-/// Parses a CSS angle (`90deg`, `0.25turn`, `100grad`, `1.5708rad`) into degrees.
+/// Parses a CSS angle (`90deg`, `0.25turn`, `100grad`, `1.5708rad`, `0`) into degrees.
 fn parse_css_angle_deg(tok: &str) -> Option<f64> {
     let s = tok.trim().to_ascii_lowercase();
+    if s == "0" || s == "+0" || s == "-0" {
+        return Some(0.0);
+    }
     if let Some(n) = s.strip_suffix("deg") {
         n.trim().parse::<f64>().ok().filter(|v| v.is_finite())
     } else if let Some(n) = s.strip_suffix("turn") {
@@ -868,28 +871,332 @@ fn parse_css_angle_deg(tok: &str) -> Option<f64> {
     }
 }
 
-fn is_edge_on_90deg(deg: f64) -> bool {
-    let m = deg.rem_euclid(180.0);
-    (88.0..=92.0).contains(&m)
+/// Row-major 4×4 homogeneous transformation matrix (v0.4.12) used to compose CSS
+/// `translate`, `rotate`, `scale`, and `transform` lists into a single 3D matrix before
+/// testing visibility (closes Round 28 X416, X417, X418, X434, X435, X437, X463 and
+/// restores probe X462 `rotateY(90deg) rotateY(-90deg)`).
+#[derive(Clone, Copy, Debug)]
+struct Mat4 {
+    m: [[f64; 4]; 4],
 }
 
-/// Returns true iff a CSS/SVG `transform` declaration collapses text or falls outside the
-/// closed safe-function allowlist (v0.4.11: closes `rotate3d` X380, `matrix(0...)` X382,
-/// `matrix3d`, `skewX/Y(90deg)`, `scale(<0.05)`, and unknown transform functions fail-closed).
-fn css_transform_hides(val: &str) -> bool {
-    let s = val.trim().to_ascii_lowercase();
-    if s.is_empty()
-        || matches!(
-            s.as_str(),
-            "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
-    {
-        return false;
+impl Mat4 {
+    const IDENTITY: Self = Self {
+        m: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+
+    fn mul(self, rhs: Self) -> Self {
+        let mut out = [[0.0_f64; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[r][c] = self.m[r][0] * rhs.m[0][c]
+                    + self.m[r][1] * rhs.m[1][c]
+                    + self.m[r][2] * rhs.m[2][c]
+                    + self.m[r][3] * rhs.m[3][c];
+            }
+        }
+        Self { m: out }
     }
 
+    fn translate(tx: f64, ty: f64, tz: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][3] = tx;
+        r.m[1][3] = ty;
+        r.m[2][3] = tz;
+        r
+    }
+
+    fn scale(sx: f64, sy: f64, sz: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][0] = sx;
+        r.m[1][1] = sy;
+        r.m[2][2] = sz;
+        r
+    }
+
+    fn rotate_z(rad: f64) -> Self {
+        let (s, c) = rad.sin_cos();
+        let mut r = Self::IDENTITY;
+        r.m[0][0] = c;
+        r.m[0][1] = -s;
+        r.m[1][0] = s;
+        r.m[1][1] = c;
+        r
+    }
+
+    fn rotate_x(rad: f64) -> Self {
+        let (s, c) = rad.sin_cos();
+        let mut r = Self::IDENTITY;
+        r.m[1][1] = c;
+        r.m[1][2] = -s;
+        r.m[2][1] = s;
+        r.m[2][2] = c;
+        r
+    }
+
+    fn rotate_y(rad: f64) -> Self {
+        let (s, c) = rad.sin_cos();
+        let mut r = Self::IDENTITY;
+        r.m[0][0] = c;
+        r.m[0][2] = s;
+        r.m[2][0] = -s;
+        r.m[2][2] = c;
+        r
+    }
+
+    fn rotate_3d(x: f64, y: f64, z: f64, rad: f64) -> Self {
+        let len = (x * x + y * y + z * z).sqrt();
+        if !len.is_finite() || len < 1e-12 {
+            return Self::IDENTITY;
+        }
+        let (ux, uy, uz) = (x / len, y / len, z / len);
+        let (s, c) = rad.sin_cos();
+        let t = 1.0 - c;
+        Self {
+            m: [
+                [t * ux * ux + c, t * ux * uy - uz * s, t * ux * uz + uy * s, 0.0],
+                [t * uy * ux + uz * s, t * uy * uy + c, t * uy * uz - ux * s, 0.0],
+                [t * uz * ux - uy * s, t * uz * uy + ux * s, t * uz * uz + c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    fn skew(rx: f64, ry: f64) -> Option<Self> {
+        if rx.cos().abs() < 0.015 || ry.cos().abs() < 0.015 {
+            return None;
+        }
+        let mut r = Self::IDENTITY;
+        r.m[0][1] = rx.tan();
+        r.m[1][0] = ry.tan();
+        Some(r)
+    }
+
+    fn perspective(d: f64) -> Option<Self> {
+        if !d.is_finite() || d <= 0.0 {
+            return None;
+        }
+        let mut r = Self::IDENTITY;
+        r.m[3][2] = -1.0 / d;
+        Some(r)
+    }
+
+    /// Evaluates whether the transformed 2D element plane `(x, y, 0, 1)` is hidden:
+    /// behind the camera (`w <= 0.01`, X463), shifted far off-screen (`X437`), collapsed/edge-on/
+    /// singular (`X416`, `X417`, `X418`, `X380`, `X382`), or back-facing under
+    /// `backface-visibility: hidden` (`X434`, `X435`).
+    fn hides_plane(self, backface_hidden: bool) -> bool {
+        let m = self.m;
+        let w0 = m[3][3];
+        let wx = m[3][0] + m[3][3];
+        let wy = m[3][1] + m[3][3];
+        if !w0.is_finite()
+            || !wx.is_finite()
+            || !wy.is_finite()
+            || w0 <= 0.01
+            || wx <= 0.01
+            || wy <= 0.01
+        {
+            return true;
+        }
+        let p0x = m[0][3] / w0;
+        let p0y = m[1][3] / w0;
+        if !p0x.is_finite()
+            || !p0y.is_finite()
+            || p0x <= -1000.0
+            || p0x >= 10000.0
+            || p0y <= -1000.0
+            || p0y >= 10000.0
+        {
+            return true;
+        }
+        let ux = (m[0][0] + m[0][3]) / wx - p0x;
+        let uy = (m[1][0] + m[1][3]) / wx - p0y;
+        let vx = (m[0][1] + m[0][3]) / wy - p0x;
+        let vy = (m[1][1] + m[1][3]) / wy - p0y;
+        let sx = ux.hypot(uy);
+        let sy = vx.hypot(vy);
+        let det2 = ux * vy - uy * vx;
+        if !det2.is_finite() || det2.abs() < 0.0025 || sx < 0.05 || sy < 0.05 {
+            return true;
+        }
+        if backface_hidden && det2 <= 0.0 {
+            return true;
+        }
+        false
+    }
+}
+
+/// Parses a CSS/SVG translation or perspective length token into approximate px.
+/// Returns `Ok(px)` for safe numeric lengths or moderate percentages (`|pct| < 200%` -> `0.0`),
+/// or `Err(())` when extreme off-screen `%` or unparseable/dynamic syntax should fail closed.
+fn parse_transform_length_px(tok: &str, allow_pct: bool) -> Result<f64, ()> {
+    let s = tok.trim().to_ascii_lowercase();
+    if s.is_empty() || s.contains('(') {
+        return Err(());
+    }
+    if let Some(pct_s) = s.strip_suffix('%') {
+        if !allow_pct {
+            return Err(());
+        }
+        let v = pct_s.trim().parse::<f64>().map_err(|_| ())?;
+        if !v.is_finite() || v <= -200.0 || v >= 1000.0 {
+            return Err(());
+        }
+        return Ok(0.0);
+    }
+    if let Ok(n) = s.parse::<f64>() {
+        return if n.is_finite() { Ok(n) } else { Err(()) };
+    }
+    let (num_s, mult) = if let Some(n) = s.strip_suffix("px") {
+        (n, 1.0)
+    } else if let Some(n) = s.strip_suffix("rem") {
+        (n, 16.0)
+    } else if let Some(n) = s.strip_suffix("em") {
+        (n, 16.0)
+    } else if let Some(n) = s.strip_suffix("pt") {
+        (n, 4.0 / 3.0)
+    } else if let Some(n) = s.strip_suffix("pc") {
+        (n, 16.0)
+    } else if let Some(n) = s.strip_suffix("in") {
+        (n, 96.0)
+    } else if let Some(n) = s.strip_suffix("cm") {
+        (n, 96.0 / 2.54)
+    } else if let Some(n) = s.strip_suffix("mm") {
+        (n, 96.0 / 25.4)
+    } else if let Some(n) = s.strip_suffix("vw") {
+        (n, 3.2)
+    } else if let Some(n) = s.strip_suffix("vh") {
+        (n, 3.2)
+    } else if let Some(n) = s.strip_suffix("ch") {
+        (n, 8.0)
+    } else if let Some(n) = s.strip_suffix("ex") {
+        (n, 8.0)
+    } else {
+        return Err(());
+    };
+    let v = num_s.trim().parse::<f64>().map_err(|_| ())?;
+    if !v.is_finite() {
+        return Err(());
+    }
+    Ok(v * mult)
+}
+
+fn is_css_transform_keyword_noop(s: &str) -> bool {
+    s.is_empty()
+        || matches!(
+            s,
+            "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+}
+
+/// Parses standalone CSS `translate` property (`translate: -9999px 0`, X437) into a `Mat4`.
+fn parse_css_translate_prop_mat4(val: &str) -> Result<Mat4, ()> {
+    let s = val.trim().to_ascii_lowercase();
+    if is_css_transform_keyword_noop(&s) {
+        return Ok(Mat4::IDENTITY);
+    }
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 3 {
+        return Err(());
+    }
+    let tx = parse_transform_length_px(toks[0], true)?;
+    let ty = if toks.len() >= 2 {
+        parse_transform_length_px(toks[1], true)?
+    } else {
+        0.0
+    };
+    let tz = if toks.len() == 3 {
+        parse_transform_length_px(toks[2], false)?
+    } else {
+        0.0
+    };
+    Ok(Mat4::translate(tx, ty, tz))
+}
+
+/// Parses standalone CSS `rotate` property (`rotate: 90deg y` X378, `rotate: y 180deg` X435) into a `Mat4`.
+fn parse_css_rotate_prop_mat4(val: &str) -> Result<Mat4, ()> {
+    let s = val.trim().to_ascii_lowercase();
+    if is_css_transform_keyword_noop(&s) {
+        return Ok(Mat4::IDENTITY);
+    }
+    if s.contains('(') {
+        return Err(());
+    }
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    let mut angle: Option<f64> = None;
+    let mut axis_toks: Vec<&str> = Vec::new();
+    for tok in toks {
+        if angle.is_none() {
+            if let Some(deg) = parse_css_angle_deg(tok) {
+                angle = Some(deg);
+                continue;
+            }
+        }
+        axis_toks.push(tok);
+    }
+    let deg = angle.ok_or(())?;
+    let rad = deg.to_radians();
+    match axis_toks.as_slice() {
+        [] | ["z"] => Ok(Mat4::rotate_z(rad)),
+        ["x"] => Ok(Mat4::rotate_x(rad)),
+        ["y"] => Ok(Mat4::rotate_y(rad)),
+        [xs, ys, zs] => {
+            let x = xs.parse::<f64>().map_err(|_| ())?;
+            let y = ys.parse::<f64>().map_err(|_| ())?;
+            let z = zs.parse::<f64>().map_err(|_| ())?;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(());
+            }
+            Ok(Mat4::rotate_3d(x, y, z, rad))
+        }
+        _ => Err(()),
+    }
+}
+
+/// Parses standalone CSS `scale` property (`scale: 0`, `scale: 1 0`, X334) into a `Mat4`.
+fn parse_css_scale_prop_mat4(val: &str) -> Result<Mat4, ()> {
+    let s = val.trim().to_ascii_lowercase();
+    if is_css_transform_keyword_noop(&s) {
+        return Ok(Mat4::IDENTITY);
+    }
+    if s.contains('(') {
+        return Err(());
+    }
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 3 {
+        return Err(());
+    }
+    let sx = parse_css_number_or_pct(toks[0]).ok_or(())?;
+    let sy = if toks.len() >= 2 {
+        parse_css_number_or_pct(toks[1]).ok_or(())?
+    } else {
+        sx
+    };
+    let sz = if toks.len() == 3 {
+        parse_css_number_or_pct(toks[2]).ok_or(())?
+    } else {
+        1.0
+    };
+    Ok(Mat4::scale(sx, sy, sz))
+}
+
+/// Parses a CSS/SVG `transform` function list into a single composed 4×4 matrix (closed allowlist).
+fn parse_css_transform_list_mat4(val: &str) -> Result<Mat4, ()> {
+    let s = val.trim().to_ascii_lowercase();
+    if is_css_transform_keyword_noop(&s) {
+        return Ok(Mat4::IDENTITY);
+    }
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     let mut saw_func = false;
+    let mut acc = Mat4::IDENTITY;
+
     while pos < bytes.len() {
         while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
             pos += 1;
@@ -908,9 +1215,9 @@ fn css_transform_hides(val: &str) -> bool {
             pos += 1;
         }
         if func_name.is_empty() || pos >= bytes.len() || bytes[pos] != b'(' {
-            return true; // malformed -> fail closed
+            return Err(());
         }
-        pos += 1; // skip '('
+        pos += 1;
         let arg_start = pos;
         let mut depth = 1usize;
         while pos < bytes.len() && depth > 0 {
@@ -922,260 +1229,298 @@ fn css_transform_hides(val: &str) -> bool {
             pos += 1;
         }
         if depth != 0 {
-            return true; // unclosed paren -> fail closed
+            return Err(());
         }
         let args_str = s[arg_start..pos - 1].trim();
-        saw_func = true;
-
-        // Split arguments by comma or whitespace
+        if args_str.contains('(') {
+            return Err(());
+        }
         let toks: Vec<&str> = args_str
             .split(|c: char| c == ',' || c.is_ascii_whitespace())
             .filter(|t| !t.is_empty())
             .collect();
         if toks.is_empty() {
-            return true;
+            return Err(());
         }
+        saw_func = true;
 
-        match func_name {
-            // Safe 2D/3D translations (block extreme offscreen pixel shifts >= 1000px; allow %/calc/normal px)
-            "translate" | "translatex" | "translatey" | "translatez" | "translate3d" => {
-                for (idx, tok) in toks.iter().enumerate() {
-                    if func_name == "translatez" || (func_name == "translate3d" && idx == 2) {
-                        continue;
-                    }
-                    if let Some(px_s) = tok.strip_suffix("px") {
-                        if let Ok(v) = px_s.parse::<f64>() {
-                            if v <= -1000.0 || v >= 10000.0 {
-                                return true;
-                            }
-                        }
-                    }
+        let step = match func_name {
+            "translate" => {
+                if toks.len() > 2 {
+                    return Err(());
                 }
+                let tx = parse_transform_length_px(toks[0], true)?;
+                let ty = if toks.len() == 2 {
+                    parse_transform_length_px(toks[1], true)?
+                } else {
+                    0.0
+                };
+                Mat4::translate(tx, ty, 0.0)
             }
-            // Safe 2D Z-axis rotation (`rotate(10deg)`, SVG `rotate(45 50 50)`)
-            "rotate" | "rotatez" => {
-                if args_str.contains('(') {
-                    return true;
+            "translatex" => {
+                if toks.len() != 1 {
+                    return Err(());
                 }
-                let ok_first = parse_css_angle_deg(toks[0]).is_some()
-                    || toks[0].parse::<f64>().is_ok_and(|v| v.is_finite());
-                if !ok_first {
-                    return true;
-                }
+                Mat4::translate(parse_transform_length_px(toks[0], true)?, 0.0, 0.0)
             }
-            // Scale functions: x and y factors must be >= 0.05 (fail-closed on unparseable/dynamic)
-            "scale" | "scalex" | "scaley" | "scale3d" => {
-                if args_str.contains('(') {
-                    return true;
+            "translatey" => {
+                if toks.len() != 1 {
+                    return Err(());
                 }
-                for (idx, tok) in toks.iter().enumerate() {
-                    if func_name == "scale3d" && idx >= 2 {
-                        break;
-                    }
-                    let Some(v) = parse_css_number_or_pct(tok) else {
-                        return true;
-                    };
-                    if v.abs() < 0.05 {
-                        return true;
-                    }
+                Mat4::translate(0.0, parse_transform_length_px(toks[0], true)?, 0.0)
+            }
+            "translatez" => {
+                if toks.len() != 1 {
+                    return Err(());
                 }
+                Mat4::translate(0.0, 0.0, parse_transform_length_px(toks[0], false)?)
+            }
+            "translate3d" => {
+                if toks.len() != 3 {
+                    return Err(());
+                }
+                Mat4::translate(
+                    parse_transform_length_px(toks[0], true)?,
+                    parse_transform_length_px(toks[1], true)?,
+                    parse_transform_length_px(toks[2], false)?,
+                )
+            }
+            "scale" => {
+                if toks.len() > 2 {
+                    return Err(());
+                }
+                let sx = parse_css_number_or_pct(toks[0]).ok_or(())?;
+                let sy = if toks.len() == 2 {
+                    parse_css_number_or_pct(toks[1]).ok_or(())?
+                } else {
+                    sx
+                };
+                Mat4::scale(sx, sy, 1.0)
+            }
+            "scalex" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                Mat4::scale(parse_css_number_or_pct(toks[0]).ok_or(())?, 1.0, 1.0)
+            }
+            "scaley" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                Mat4::scale(1.0, parse_css_number_or_pct(toks[0]).ok_or(())?, 1.0)
             }
             "scalez" => {
-                if args_str.contains('(') || parse_css_number_or_pct(toks[0]).is_none() {
-                    return true;
+                if toks.len() != 1 {
+                    return Err(());
                 }
+                Mat4::scale(1.0, 1.0, parse_css_number_or_pct(toks[0]).ok_or(())?)
             }
-            // 3D X/Y rotations: fail if edge-on (~90 deg mod 180) or unparseable
-            "rotatex" | "rotatey" => {
-                if args_str.contains('(') {
-                    return true;
+            "scale3d" => {
+                if toks.len() != 3 {
+                    return Err(());
                 }
-                let Some(deg) = parse_css_angle_deg(toks[0]) else {
-                    return true;
-                };
-                if is_edge_on_90deg(deg) {
-                    return true;
-                }
+                Mat4::scale(
+                    parse_css_number_or_pct(toks[0]).ok_or(())?,
+                    parse_css_number_or_pct(toks[1]).ok_or(())?,
+                    parse_css_number_or_pct(toks[2]).ok_or(())?,
+                )
             }
-            // X380: `rotate3d(x, y, z, angle)`
-            "rotate3d" => {
-                if args_str.contains('(') || toks.len() != 4 {
-                    return true;
-                }
-                let (Ok(x), Ok(y), Ok(z), Some(deg)) = (
-                    toks[0].parse::<f64>(),
-                    toks[1].parse::<f64>(),
-                    toks[2].parse::<f64>(),
-                    parse_css_angle_deg(toks[3]),
-                ) else {
-                    return true;
-                };
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    return true;
-                }
-                if z.abs() < 0.01 && (x.abs() > 0.0 || y.abs() > 0.0) && is_edge_on_90deg(deg) {
-                    return true;
-                }
-            }
-            // Skew functions: 90 deg collapses to zero width/height
-            "skew" | "skewx" | "skewy" => {
-                if args_str.contains('(') {
-                    return true;
-                }
-                for tok in &toks {
-                    let Some(deg) = parse_css_angle_deg(tok) else {
-                        return true;
-                    };
-                    if is_edge_on_90deg(deg) {
-                        return true;
+            "rotate" | "rotatez" => {
+                let deg = parse_css_angle_deg(toks[0])
+                    .or_else(|| toks[0].parse::<f64>().ok().filter(|v| v.is_finite()))
+                    .ok_or(())?;
+                if toks.len() == 3 {
+                    // SVG `rotate(angle cx cy)`
+                    let cx = toks[1].parse::<f64>().map_err(|_| ())?;
+                    let cy = toks[2].parse::<f64>().map_err(|_| ())?;
+                    if !cx.is_finite() || !cy.is_finite() {
+                        return Err(());
                     }
+                    Mat4::translate(cx, cy, 0.0)
+                        .mul(Mat4::rotate_z(deg.to_radians()))
+                        .mul(Mat4::translate(-cx, -cy, 0.0))
+                } else if toks.len() == 1 {
+                    Mat4::rotate_z(deg.to_radians())
+                } else {
+                    return Err(());
                 }
             }
-            // X382: `matrix(a, b, c, d, tx, ty)` — require non-degenerate 2D Jacobian & readable scale
+            "rotatex" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                Mat4::rotate_x(parse_css_angle_deg(toks[0]).ok_or(())?.to_radians())
+            }
+            "rotatey" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                Mat4::rotate_y(parse_css_angle_deg(toks[0]).ok_or(())?.to_radians())
+            }
+            "rotate3d" => {
+                if toks.len() != 4 {
+                    return Err(());
+                }
+                let x = toks[0].parse::<f64>().map_err(|_| ())?;
+                let y = toks[1].parse::<f64>().map_err(|_| ())?;
+                let z = toks[2].parse::<f64>().map_err(|_| ())?;
+                let deg = parse_css_angle_deg(toks[3]).ok_or(())?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(());
+                }
+                Mat4::rotate_3d(x, y, z, deg.to_radians())
+            }
+            "skew" => {
+                if toks.len() > 2 {
+                    return Err(());
+                }
+                let ax = parse_css_angle_deg(toks[0]).ok_or(())?.to_radians();
+                let ay = if toks.len() == 2 {
+                    parse_css_angle_deg(toks[1]).ok_or(())?.to_radians()
+                } else {
+                    0.0
+                };
+                Mat4::skew(ax, ay).ok_or(())?
+            }
+            "skewx" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                let ax = parse_css_angle_deg(toks[0]).ok_or(())?.to_radians();
+                Mat4::skew(ax, 0.0).ok_or(())?
+            }
+            "skewy" => {
+                if toks.len() != 1 {
+                    return Err(());
+                }
+                let ay = parse_css_angle_deg(toks[0]).ok_or(())?.to_radians();
+                Mat4::skew(0.0, ay).ok_or(())?
+            }
             "matrix" => {
-                if args_str.contains('(') || toks.len() != 6 {
-                    return true;
+                if toks.len() != 6 {
+                    return Err(());
                 }
-                let nums: Option<Vec<f64>> = toks
-                    .iter()
-                    .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
-                    .collect();
-                let Some(m) = nums else {
-                    return true;
-                };
-                let det = (m[0] * m[3] - m[1] * m[2]).abs();
-                let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
-                let sy = (m[2] * m[2] + m[3] * m[3]).sqrt();
-                if det < 0.0025
-                    || sx < 0.05
-                    || sy < 0.05
-                    || m[4] <= -1000.0
-                    || m[4] >= 10000.0
-                    || m[5] <= -1000.0
-                    || m[5] >= 10000.0
-                {
-                    return true;
+                let mut v = [0.0_f64; 6];
+                for (i, t) in toks.iter().enumerate() {
+                    let n = t.parse::<f64>().map_err(|_| ())?;
+                    if !n.is_finite() {
+                        return Err(());
+                    }
+                    v[i] = n;
+                }
+                Mat4 {
+                    m: [
+                        [v[0], v[2], 0.0, v[4]],
+                        [v[1], v[3], 0.0, v[5]],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
                 }
             }
-            // `matrix3d(m0..m15)` — require non-degenerate 2D projected upper-left 2x2 and w != 0
             "matrix3d" => {
-                if args_str.contains('(') || toks.len() != 16 {
-                    return true;
+                if toks.len() != 16 {
+                    return Err(());
                 }
-                let nums: Option<Vec<f64>> = toks
-                    .iter()
-                    .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
-                    .collect();
-                let Some(m) = nums else {
-                    return true;
-                };
-                let det2 = (m[0] * m[5] - m[1] * m[4]).abs();
-                let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
-                let sy = (m[4] * m[4] + m[5] * m[5]).sqrt();
-                if det2 < 0.0025 || sx < 0.05 || sy < 0.05 || m[15].abs() < 1e-6 {
-                    return true;
+                let mut m = [[0.0_f64; 4]; 4];
+                for (idx, t) in toks.iter().enumerate() {
+                    let n = t.parse::<f64>().map_err(|_| ())?;
+                    if !n.is_finite() {
+                        return Err(());
+                    }
+                    // CSS matrix3d arguments are column-major: col = idx / 4, row = idx % 4.
+                    m[idx % 4][idx / 4] = n;
                 }
+                Mat4 { m }
             }
             "perspective" => {
-                if args_str.contains('(') {
-                    return true;
+                if toks.len() != 1 {
+                    return Err(());
                 }
-                if toks[0] != "none" {
-                    let num_s = toks[0].trim_end_matches(|c: char| c.is_ascii_alphabetic());
-                    if !num_s.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0) {
-                        return true;
-                    }
+                if toks[0] == "none" {
+                    Mat4::IDENTITY
+                } else {
+                    let d = parse_transform_length_px(toks[0], false)?;
+                    Mat4::perspective(d).ok_or(())?
                 }
             }
             // Closed allowlist: any unknown transform function fails closed!
-            _ => return true,
-        }
+            _ => return Err(()),
+        };
+        acc = acc.mul(step);
     }
-    !saw_func
+
+    if !saw_func {
+        return Err(());
+    }
+    Ok(acc)
 }
 
-/// Returns true iff standalone CSS `scale` property shrinks x or y below 0.05 (`scale: 0`, `scale: 1 0`, X334)
-/// or falls outside the closed grammar.
-fn css_scale_prop_hides(val: &str) -> bool {
-    let s = val.trim().to_ascii_lowercase();
-    if s.is_empty()
-        || matches!(
-            s.as_str(),
-            "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
+/// Evaluates composed CSS Transforms Level 2 stack (`translate * rotate * scale * transform`)
+/// against a single 4×4 matrix plus `backface-visibility: hidden`.
+fn eval_transform_stack_hides(
+    translate_prop: Option<&str>,
+    rotate_prop: Option<&str>,
+    scale_prop: Option<&str>,
+    transform_prop: Option<&str>,
+    backface_hidden: bool,
+) -> bool {
+    if translate_prop.is_none()
+        && rotate_prop.is_none()
+        && scale_prop.is_none()
+        && transform_prop.is_none()
     {
         return false;
     }
-    if s.contains('(') {
-        return true;
-    }
-    let toks: Vec<&str> = s.split_whitespace().collect();
-    if toks.is_empty() || toks.len() > 3 {
-        return true;
-    }
-    for (idx, tok) in toks.iter().enumerate() {
-        let Some(v) = parse_css_number_or_pct(tok) else {
+    let mut acc = Mat4::IDENTITY;
+    if let Some(t) = translate_prop {
+        let Ok(m) = parse_css_translate_prop_mat4(t) else {
             return true;
         };
-        if idx < 2 && v.abs() < 0.05 {
-            return true;
-        }
+        acc = acc.mul(m);
     }
-    false
+    if let Some(r) = rotate_prop {
+        let Ok(m) = parse_css_rotate_prop_mat4(r) else {
+            return true;
+        };
+        acc = acc.mul(m);
+    }
+    if let Some(sc) = scale_prop {
+        let Ok(m) = parse_css_scale_prop_mat4(sc) else {
+            return true;
+        };
+        acc = acc.mul(m);
+    }
+    if let Some(tr) = transform_prop {
+        let Ok(m) = parse_css_transform_list_mat4(tr) else {
+            return true;
+        };
+        acc = acc.mul(m);
+    }
+    acc.hides_plane(backface_hidden)
 }
 
-/// Returns true iff standalone CSS `rotate` property rotates edge-on around X or Y
-/// (order-independent per CSS Transforms 2: `rotate: y 90deg` AND `rotate: 90deg y` X378,
-/// `rotate: 0 1 0 90deg` AND `rotate: 90deg 0 1 0`), or falls outside closed grammar.
-fn css_rotate_prop_hides(val: &str) -> bool {
-    let s = val.trim().to_ascii_lowercase();
-    if s.is_empty()
-        || matches!(
-            s.as_str(),
-            "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
-    {
-        return false;
+/// Evaluates a standalone SVG/CSS `transform` list through the unified 4×4 matrix engine.
+fn css_transform_hides(val: &str) -> bool {
+    eval_transform_stack_hides(None, None, None, Some(val), false)
+}
+
+/// Extracts `(fragment_id, trailing_fallback)` from a CSS/SVG `url(#id) [fallback]` value.
+fn extract_css_url_fragment(val: &str) -> Option<(String, String)> {
+    let trimmed = val.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let start = lower.find("url(")?;
+    let after = &trimmed[start + 4..];
+    let close = after.find(')')?;
+    let raw_arg = after[..close]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    let id = raw_arg.strip_prefix('#')?.trim();
+    if id.is_empty() {
+        return None;
     }
-    if s.contains('(') {
-        return true;
-    }
-    let toks: Vec<&str> = s.split_whitespace().collect();
-    let mut angle: Option<f64> = None;
-    let mut axis_toks: Vec<&str> = Vec::new();
-    for tok in toks {
-        if angle.is_none() {
-            if let Some(deg) = parse_css_angle_deg(tok) {
-                angle = Some(deg);
-                continue;
-            }
-        }
-        axis_toks.push(tok);
-    }
-    let Some(deg) = angle else {
-        return true; // missing valid angle -> fail closed
-    };
-    match axis_toks.as_slice() {
-        // 2D Z-axis rotation (`rotate: 10deg`) -> visible
-        [] | ["z"] => false,
-        // 3D X or Y axis (`rotate: y 90deg` or `rotate: 90deg y` X378)
-        ["x"] | ["y"] => is_edge_on_90deg(deg),
-        // Explicit 3D axis vector (`rotate: 0 1 0 90deg` or `rotate: 90deg 0 1 0`)
-        [xs, ys, zs] => {
-            let (Ok(x), Ok(y), Ok(z)) = (
-                xs.parse::<f64>(),
-                ys.parse::<f64>(),
-                zs.parse::<f64>(),
-            ) else {
-                return true;
-            };
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return true;
-            }
-            z.abs() < 0.01 && (x.abs() > 0.0 || y.abs() > 0.0) && is_edge_on_90deg(deg)
-        }
-        _ => true,
-    }
+    let tail = after[close + 1..].trim();
+    Some((id.to_owned(), tail.to_owned()))
 }
 
 /// Returns true iff legacy CSS `clip: rect(t, r, b, l)` collapses width or height to `< 1px` (`X342`).
@@ -1237,9 +1582,11 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-/// Evaluates guaranteed-visible plain-grammar `clamp(MIN, ..., MAX)` and `max(...)` on `font-size`
-/// (Round 26 `X361`, Round 27 `X413`): CSS `clamp(MIN, VAL, MAX)` = `max(MIN, min(VAL, MAX))`, so
-/// `MIN >= 1px` alone guarantees visibility even when `MAX < MIN` (e.g. `clamp(14px, 2vw, 0px)`).
+/// Evaluates guaranteed-visible plain-grammar `clamp(MIN, ..., MAX)`, `max(...)`, and `min(...)`
+/// on `font-size` (Round 26 `X361`, Round 27 `X413`, Round 28 `X485`):
+/// - `clamp(MIN, VAL, MAX)` = `max(MIN, min(VAL, MAX))`: `MIN >= 1px` guarantees visibility.
+/// - `max(...)`: any deterministic arg `>= 1px` guarantees visibility.
+/// - `min(...)`: ALL args deterministic `>= 1px` guarantees visibility (e.g. `min(14px, 20px)` X485).
 fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFontSizeSpec> {
     if !plain_grammar {
         return None;
@@ -1266,6 +1613,27 @@ fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFo
         }
         if let Some(px) = best {
             return Some(CssFontSizeSpec::AbsolutePx(px));
+        }
+    } else if let Some(inner) = s.strip_prefix("min(").and_then(|x| x.strip_suffix(')')) {
+        let args = split_top_level_commas(inner);
+        if !args.is_empty() {
+            let mut smallest: Option<f64> = None;
+            let mut all_visible = true;
+            for a in args {
+                if let CssFontSizeSpec::AbsolutePx(px) = eval_css_font_size_spec(a, true) {
+                    if px >= 1.0 {
+                        smallest = Some(smallest.map_or(px, |cur| cur.min(px)));
+                        continue;
+                    }
+                }
+                all_visible = false;
+                break;
+            }
+            if all_visible {
+                if let Some(px) = smallest {
+                    return Some(CssFontSizeSpec::AbsolutePx(px));
+                }
+            }
         }
     }
     None
@@ -1437,7 +1805,7 @@ fn parse_svg_length_px(raw: &str) -> Option<f64> {
     None
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct CssElementEval {
     /// Non-reversible hiding: `display:none`, `hidden` (not overridden), `hidden="until-found"`,
     /// `popover`, `opacity:0`, `content-visibility:hidden`, `transform:scale(0)`, `clip-path`,
@@ -1458,13 +1826,23 @@ struct CssElementEval {
     /// True iff inline `style` set `color: transparent` / `#0000` / `-webkit-text-fill-color: transparent`
     /// (`Some(true)` = transparent, `Some(false)` = explicit opaque color, `None` = inherit).
     style_color_transparent: Option<bool>,
+    /// Optional CSS `fill` declaration value (for SVG `style="fill:rgba(0,0,0,0)"` X456 and `fill:url(#id)` X445).
+    style_fill: Option<String>,
+    /// Optional CSS `fill-opacity` zero flag (`Some(true)` = transparent, `Some(false)` = visible).
+    style_fill_opacity_zero: Option<bool>,
+    /// Optional CSS `stroke` visible flag (`Some(true)` = explicit visible stroke, `Some(false)` = none/transparent).
+    style_stroke_visible: Option<bool>,
+    /// Optional `url(#id)` fragment from CSS `clip-path` (X443).
+    style_clip_path_url_id: Option<String>,
+    /// Optional `url(#id)` fragment from CSS `mask` (X444).
+    style_mask_url_id: Option<String>,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
 
 impl CssElementEval {
     /// Standalone single-element hiding check (at default 16px root/parent, used by Pass 2 fast path).
-    fn hides_self(self) -> bool {
+    fn hides_self(&self) -> bool {
         if self.display_none || self.vis_hidden == Some(true) {
             return true;
         }
@@ -1571,6 +1949,26 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut col_imp: Option<bool> = None;
     let mut tfc_norm: Option<bool> = None;
     let mut tfc_imp: Option<bool> = None;
+    let mut tr_norm: Option<String> = None;
+    let mut tr_imp: Option<String> = None;
+    let mut tl_norm: Option<String> = None;
+    let mut tl_imp: Option<String> = None;
+    let mut rot_norm: Option<String> = None;
+    let mut rot_imp: Option<String> = None;
+    let mut sc_norm: Option<String> = None;
+    let mut sc_imp: Option<String> = None;
+    let mut bf_norm: Option<bool> = None;
+    let mut bf_imp: Option<bool> = None;
+    let mut fill_norm: Option<String> = None;
+    let mut fill_imp: Option<String> = None;
+    let mut fill_op_norm: Option<bool> = None;
+    let mut fill_op_imp: Option<bool> = None;
+    let mut stroke_norm: Option<bool> = None;
+    let mut stroke_imp: Option<bool> = None;
+    let mut cp_url_norm: Option<Option<String>> = None;
+    let mut cp_url_imp: Option<Option<String>> = None;
+    let mut mask_url_norm: Option<Option<String>> = None;
+    let mut mask_url_imp: Option<Option<String>> = None;
 
     let mut saw_custom_prop = false;
     let mut saw_hiding_candidate = false;
@@ -1816,27 +2214,95 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     }
                 }
                 "transform" => {
-                    if css_transform_hides(val) {
-                        saw_hiding_candidate = true;
-                        hide_other = true;
+                    if is_imp {
+                        tr_imp = Some(val.to_owned());
+                    } else {
+                        tr_norm = Some(val.to_owned());
+                    }
+                }
+                "translate" => {
+                    if is_imp {
+                        tl_imp = Some(val.to_owned());
+                    } else {
+                        tl_norm = Some(val.to_owned());
                     }
                 }
                 "scale" => {
-                    if css_val_has_dynamic_func(val) || css_scale_prop_hides(val) {
-                        saw_hiding_candidate = true;
-                        hide_other = true;
+                    if is_imp {
+                        sc_imp = Some(val.to_owned());
+                    } else {
+                        sc_norm = Some(val.to_owned());
                     }
                 }
                 "rotate" => {
-                    if css_rotate_prop_hides(val) {
-                        saw_hiding_candidate = true;
-                        hide_other = true;
+                    if is_imp {
+                        rot_imp = Some(val.to_owned());
+                    } else {
+                        rot_norm = Some(val.to_owned());
+                    }
+                }
+                "backface-visibility" | "-webkit-backface-visibility" => {
+                    if css_val_has_dynamic_func(val) {
+                        out_of_grammar = true;
+                    } else if val == "hidden" {
+                        if is_imp {
+                            bf_imp = Some(true);
+                        } else {
+                            bf_norm = Some(true);
+                        }
+                    } else if val == "visible" {
+                        if is_imp {
+                            bf_imp = Some(false);
+                        } else {
+                            bf_norm = Some(false);
+                        }
                     }
                 }
                 "clip-path" => {
                     if css_clip_path_hides(val) {
                         saw_hiding_candidate = true;
                         hide_other = true;
+                    }
+                    let url_id = extract_css_url_fragment(val).map(|(id, _)| id);
+                    if is_imp {
+                        cp_url_imp = Some(url_id);
+                    } else {
+                        cp_url_norm = Some(url_id);
+                    }
+                }
+                "mask" | "-webkit-mask" => {
+                    let url_id = extract_css_url_fragment(val).map(|(id, _)| id);
+                    if is_imp {
+                        mask_url_imp = Some(url_id);
+                    } else {
+                        mask_url_norm = Some(url_id);
+                    }
+                }
+                "fill" => {
+                    if is_imp {
+                        fill_imp = Some(val.to_owned());
+                    } else {
+                        fill_norm = Some(val.to_owned());
+                    }
+                }
+                "fill-opacity" => {
+                    if css_val_has_dynamic_func(val) {
+                        out_of_grammar = true;
+                    } else if let Some(v) = parse_css_number_or_pct(val) {
+                        let is_zero = v < 0.01;
+                        if is_imp {
+                            fill_op_imp = Some(is_zero);
+                        } else {
+                            fill_op_norm = Some(is_zero);
+                        }
+                    }
+                }
+                "stroke" => {
+                    let vis = !val.is_empty() && val != "none" && !is_css_color_transparent(val);
+                    if is_imp {
+                        stroke_imp = Some(vis);
+                    } else {
+                        stroke_norm = Some(vis);
                     }
                 }
                 "clip" => {
@@ -1878,7 +2344,28 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         }
     }
 
+    let win_tr = tr_imp.or(tr_norm);
+    let win_tl = tl_imp.or(tl_norm);
+    let win_rot = rot_imp.or(rot_norm);
+    let win_sc = sc_imp.or(sc_norm);
+    let win_bf = bf_imp.or(bf_norm).unwrap_or(false);
+    if eval_transform_stack_hides(
+        win_tl.as_deref(),
+        win_rot.as_deref(),
+        win_sc.as_deref(),
+        win_tr.as_deref(),
+        win_bf,
+    ) {
+        saw_hiding_candidate = true;
+        hide_other = true;
+    }
+
     let win_col = tfc_imp.or(tfc_norm).or(col_imp).or(col_norm);
+    let win_fill = fill_imp.or(fill_norm);
+    let win_fill_op = fill_op_imp.or(fill_op_norm);
+    let win_stroke = stroke_imp.or(stroke_norm);
+    let win_cp_url = cp_url_imp.or(cp_url_norm).flatten();
+    let win_mask_url = mask_url_imp.or(mask_url_norm).flatten();
 
     if out_of_grammar || (saw_custom_prop && saw_hiding_candidate) {
         return (
@@ -1892,6 +2379,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 has_style_vis: true,
                 has_style_fs: true,
                 style_color_transparent: win_col,
+                style_fill: win_fill,
+                style_fill_opacity_zero: win_fill_op,
+                style_stroke_visible: win_stroke,
+                style_clip_path_url_id: win_cp_url,
+                style_mask_url_id: win_mask_url,
                 out_of_grammar: true,
             },
             false,
@@ -1913,6 +2405,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         has_style_vis: win_vis.is_some(),
         has_style_fs: win_fs.is_some(),
         style_color_transparent: win_col,
+        style_fill: win_fill,
+        style_fill_opacity_zero: win_fill_op,
+        style_stroke_visible: win_stroke,
+        style_clip_path_url_id: win_cp_url,
+        style_mask_url_id: win_mask_url,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !saw_custom_prop && !hide_other;
@@ -3359,7 +3856,25 @@ pub fn sanitize_text_with_options(
     //   in recovered text nodes so escaped examples (`&lt;span hidden&gt;`, `\<div hidden\>`,
     //   `\*not italic\*`) can NEVER turn into live HTML/Markdown, and verifies EVERY recovery
     //   exit against `html5_dom_mismatch` (falling back to fail-closed `deny` if violated).
-    if preserve_code_fences && (pass1.contains('<') || out.contains('<')) {
+/// Sound WHATWG HTML5 §13.2.5.6 Tag Open State fast-path: `<` can ONLY open a tag,
+/// end tag, comment, doctype, or bogus comment when immediately followed by `[A-Za-z/!?]`.
+/// Pure non-markup runs like `<<<<` have zero HTML5 markup starts and skip `html5ever` cleanly.
+fn has_html_markup_start(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'<' {
+            let next = b[i + 1];
+            if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+    if preserve_code_fences && (has_html_markup_start(&pass1) || has_html_markup_start(&out)) {
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
         let orig_snap = inspect_html5_dom(
             &orig_dom.document,
@@ -3441,19 +3956,131 @@ fn elem_ns(ns: &str) -> DomNs {
     }
 }
 
-/// Returns true iff an SVG `<path d="...">` string has non-zero drawable geometry
-/// (must contain at least one drawing command `L/H/V/C/S/Q/T/A` with a non-zero step, closing X395).
-fn svg_path_d_has_length(raw_d: &str) -> bool {
+/// Estimates the geometric arc length (conservative upper bound for curves, exact for
+/// polylines/lines/H/V) of an SVG `<path d="...">` string (closes X395 empty path AND
+/// X451 `<textPath startOffset="9999">` past path end).
+fn svg_path_d_length(raw_d: &str) -> f64 {
     let d = decode_html_entities(raw_d);
-    let mut has_draw_cmd = false;
-    let mut has_nonzero_after_draw = false;
     let bytes = d.as_bytes();
     let mut i = 0usize;
-    let mut last_x = 0.0_f64;
-    let mut last_y = 0.0_f64;
+    let mut cur_x = 0.0_f64;
+    let mut cur_y = 0.0_f64;
+    let mut start_x = 0.0_f64;
+    let mut start_y = 0.0_f64;
     let mut cur_cmd = b' ';
-    let mut arg_idx = 0usize;
-    let mut pending_x: Option<f64> = None;
+    let mut nums: Vec<f64> = Vec::new();
+    let mut total_len = 0.0_f64;
+
+    let flush_cmd = |cmd: u8,
+                     args: &mut Vec<f64>,
+                     cx: &mut f64,
+                     cy: &mut f64,
+                     sx: &mut f64,
+                     sy: &mut f64,
+                     total: &mut f64| {
+        match cmd {
+            b'M' | b'm' => {
+                let mut idx = 0usize;
+                let mut first = true;
+                while idx + 1 < args.len() {
+                    let nx = if cmd == b'm' { *cx + args[idx] } else { args[idx] };
+                    let ny = if cmd == b'm' { *cy + args[idx + 1] } else { args[idx + 1] };
+                    if first {
+                        *sx = nx;
+                        *sy = ny;
+                        first = false;
+                    } else {
+                        *total += (nx - *cx).hypot(ny - *cy);
+                    }
+                    *cx = nx;
+                    *cy = ny;
+                    idx += 2;
+                }
+            }
+            b'L' | b'l' | b'T' | b't' => {
+                let rel = cmd.is_ascii_lowercase();
+                let mut idx = 0usize;
+                while idx + 1 < args.len() {
+                    let nx = if rel { *cx + args[idx] } else { args[idx] };
+                    let ny = if rel { *cy + args[idx + 1] } else { args[idx + 1] };
+                    *total += (nx - *cx).hypot(ny - *cy);
+                    *cx = nx;
+                    *cy = ny;
+                    idx += 2;
+                }
+            }
+            b'H' | b'h' => {
+                let rel = cmd == b'h';
+                for &v in args.iter() {
+                    let nx = if rel { *cx + v } else { v };
+                    *total += (nx - *cx).abs();
+                    *cx = nx;
+                }
+            }
+            b'V' | b'v' => {
+                let rel = cmd == b'v';
+                for &v in args.iter() {
+                    let ny = if rel { *cy + v } else { v };
+                    *total += (ny - *cy).abs();
+                    *cy = ny;
+                }
+            }
+            b'C' | b'c' => {
+                let rel = cmd == b'c';
+                let mut idx = 0usize;
+                while idx + 5 < args.len() {
+                    let (bx, by) = if rel { (*cx, *cy) } else { (0.0, 0.0) };
+                    let (x1, y1) = (bx + args[idx], by + args[idx + 1]);
+                    let (x2, y2) = (bx + args[idx + 2], by + args[idx + 3]);
+                    let (x, y) = (bx + args[idx + 4], by + args[idx + 5]);
+                    *total += (x1 - *cx).hypot(y1 - *cy)
+                        + (x2 - x1).hypot(y2 - y1)
+                        + (x - x2).hypot(y - y2);
+                    *cx = x;
+                    *cy = y;
+                    idx += 6;
+                }
+            }
+            b'S' | b's' | b'Q' | b'q' => {
+                let rel = cmd.is_ascii_lowercase();
+                let mut idx = 0usize;
+                while idx + 3 < args.len() {
+                    let (bx, by) = if rel { (*cx, *cy) } else { (0.0, 0.0) };
+                    let (x1, y1) = (bx + args[idx], by + args[idx + 1]);
+                    let (x, y) = (bx + args[idx + 2], by + args[idx + 3]);
+                    *total += (x1 - *cx).hypot(y1 - *cy) + (x - x1).hypot(y - y1);
+                    *cx = x;
+                    *cy = y;
+                    idx += 4;
+                }
+            }
+            b'A' | b'a' => {
+                let rel = cmd == b'a';
+                let mut idx = 0usize;
+                while idx + 6 < args.len() {
+                    let rx = args[idx].abs();
+                    let ry = args[idx + 1].abs();
+                    let (bx, by) = if rel { (*cx, *cy) } else { (0.0, 0.0) };
+                    let (x, y) = (bx + args[idx + 5], by + args[idx + 6]);
+                    let chord = (x - *cx).hypot(y - *cy);
+                    if chord > 1e-6 {
+                        *total += chord.max(core::f64::consts::PI * (rx + ry));
+                    }
+                    *cx = x;
+                    *cy = y;
+                    idx += 7;
+                }
+            }
+            b'Z' | b'z' => {
+                *total += (*sx - *cx).hypot(*sy - *cy);
+                *cx = *sx;
+                *cy = *sy;
+            }
+            _ => {}
+        }
+        args.clear();
+    };
+
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() || b == b',' {
@@ -3461,16 +4088,16 @@ fn svg_path_d_has_length(raw_d: &str) -> bool {
             continue;
         }
         if b.is_ascii_alphabetic() {
+            flush_cmd(
+                cur_cmd,
+                &mut nums,
+                &mut cur_x,
+                &mut cur_y,
+                &mut start_x,
+                &mut start_y,
+                &mut total_len,
+            );
             cur_cmd = b;
-            arg_idx = 0;
-            pending_x = None;
-            if matches!(
-                b,
-                b'L' | b'l' | b'H' | b'h' | b'V' | b'v' | b'C' | b'c' | b'S' | b's' | b'Q' | b'q'
-                    | b'T' | b't' | b'A' | b'a'
-            ) {
-                has_draw_cmd = true;
-            }
             i += 1;
             continue;
         }
@@ -3500,127 +4127,179 @@ fn svg_path_d_has_length(raw_d: &str) -> bool {
             i += 1;
             continue;
         }
-        let Ok(num) = d[start..i].parse::<f64>() else {
-            continue;
-        };
-        if !num.is_finite() {
-            continue;
-        }
-        match cur_cmd {
-            b'M' | b'm' => {
-                if arg_idx == 0 {
-                    last_x = if cur_cmd == b'm' { last_x + num } else { num };
-                } else if arg_idx == 1 {
-                    last_y = if cur_cmd == b'm' { last_y + num } else { num };
-                    // Implicit subsequent pairs after M/m are L/l!
-                    cur_cmd = if cur_cmd == b'm' { b'l' } else { b'L' };
-                    arg_idx = 0;
-                    continue;
-                }
-                arg_idx += 1;
+        if let Ok(num) = d[start..i].parse::<f64>() {
+            if num.is_finite() {
+                nums.push(num);
             }
-            b'h' | b'v' | b'l' | b'c' | b's' | b'q' | b't' => {
-                if num.abs() > 1e-6 {
-                    has_nonzero_after_draw = true;
-                }
-                arg_idx += 1;
-            }
-            b'H' => {
-                if (num - last_x).abs() > 1e-6 {
-                    has_nonzero_after_draw = true;
-                }
-                last_x = num;
-            }
-            b'V' => {
-                if (num - last_y).abs() > 1e-6 {
-                    has_nonzero_after_draw = true;
-                }
-                last_y = num;
-            }
-            b'L' | b'T' => {
-                if let Some(px) = pending_x.take() {
-                    if (px - last_x).abs() > 1e-6 || (num - last_y).abs() > 1e-6 {
-                        has_nonzero_after_draw = true;
-                    }
-                    last_x = px;
-                    last_y = num;
-                } else {
-                    pending_x = Some(num);
-                }
-            }
-            b'C' | b'S' | b'Q' | b'A' | b'a' => {
-                if num.abs() > 1e-6 {
-                    has_nonzero_after_draw = true;
-                }
-                arg_idx += 1;
-            }
-            _ => {}
         }
     }
-    has_draw_cmd && has_nonzero_after_draw
+    flush_cmd(
+        cur_cmd,
+        &mut nums,
+        &mut cur_x,
+        &mut cur_y,
+        &mut start_x,
+        &mut start_y,
+        &mut total_len,
+    );
+    if total_len.is_finite() {
+        total_len
+    } else {
+        0.0
+    }
 }
 
-/// Returns true iff an SVG geometry element (`path`, `circle`, `ellipse`, `line`, `polygon`,
-/// `polyline`, `rect`) has non-zero path length so `<textPath href="#id">` can actually paint text.
-fn svg_shape_has_nonzero_length(local_low: &str, attrs: &[html5ever::Attribute]) -> bool {
+/// Computes the drawable path length (`> 0.0` iff drawable) of an SVG geometry element.
+fn svg_shape_length(local_low: &str, attrs: &[html5ever::Attribute]) -> f64 {
     match local_low {
-        "path" => dom_attr_value(attrs, "d").is_some_and(svg_path_d_has_length),
+        "path" => dom_attr_value(attrs, "d").map_or(0.0, svg_path_d_length),
         "circle" => dom_attr_value(attrs, "r")
             .and_then(parse_svg_length_px)
-            .is_some_and(|r| r > 0.0),
+            .filter(|&r| r > 0.0)
+            .map_or(0.0, |r| 2.0 * core::f64::consts::PI * r),
         "ellipse" => {
-            let rx = dom_attr_value(attrs, "rx").and_then(parse_svg_length_px).unwrap_or(0.0);
-            let ry = dom_attr_value(attrs, "ry").and_then(parse_svg_length_px).unwrap_or(0.0);
-            rx > 0.0 || ry > 0.0
+            let rx = dom_attr_value(attrs, "rx")
+                .and_then(parse_svg_length_px)
+                .unwrap_or(0.0);
+            let ry = dom_attr_value(attrs, "ry")
+                .and_then(parse_svg_length_px)
+                .unwrap_or(0.0);
+            if rx > 0.0 || ry > 0.0 {
+                core::f64::consts::PI * (rx.max(0.0) + ry.max(0.0)) * 1.1
+            } else {
+                0.0
+            }
         }
         "rect" => {
-            let w = dom_attr_value(attrs, "width").and_then(parse_svg_length_px).unwrap_or(0.0);
-            let h = dom_attr_value(attrs, "height").and_then(parse_svg_length_px).unwrap_or(0.0);
-            w > 0.0 && h > 0.0
+            let w = dom_attr_value(attrs, "width")
+                .and_then(parse_svg_length_px)
+                .unwrap_or(0.0);
+            let h = dom_attr_value(attrs, "height")
+                .and_then(parse_svg_length_px)
+                .unwrap_or(0.0);
+            if w > 0.0 && h > 0.0 {
+                2.0 * (w + h)
+            } else {
+                0.0
+            }
         }
         "line" => {
             let x1 = dom_attr_value(attrs, "x1").and_then(parse_svg_length_px).unwrap_or(0.0);
             let y1 = dom_attr_value(attrs, "y1").and_then(parse_svg_length_px).unwrap_or(0.0);
             let x2 = dom_attr_value(attrs, "x2").and_then(parse_svg_length_px).unwrap_or(0.0);
             let y2 = dom_attr_value(attrs, "y2").and_then(parse_svg_length_px).unwrap_or(0.0);
-            (x2 - x1).abs() > 1e-6 || (y2 - y1).abs() > 1e-6
+            (x2 - x1).hypot(y2 - y1)
         }
-        "polygon" | "polyline" => dom_attr_value(attrs, "points").is_some_and(|pts| {
+        "polygon" | "polyline" => dom_attr_value(attrs, "points").map_or(0.0, |pts| {
             let nums: Vec<f64> = pts
                 .split(|c: char| c == ',' || c.is_ascii_whitespace())
                 .filter(|t| !t.is_empty())
                 .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
                 .collect();
-            nums.len() >= 4
-                && nums
-                    .chunks_exact(2)
-                    .skip(1)
-                    .any(|p| (p[0] - nums[0]).abs() > 1e-6 || (p[1] - nums[1]).abs() > 1e-6)
+            if nums.len() < 4 {
+                return 0.0;
+            }
+            let mut len = 0.0_f64;
+            let pairs: Vec<(f64, f64)> = nums.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+            for w in pairs.windows(2) {
+                len += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            }
+            if local_low == "polygon" && pairs.len() >= 2 {
+                let first = pairs[0];
+                let last = *pairs.last().unwrap();
+                len += (first.0 - last.0).hypot(first.1 - last.1);
+            }
+            len
         }),
+        _ => 0.0,
+    }
+}
+
+/// Returns true iff an SVG `<clipPath>` or `<mask>` subtree contains at least one drawable shape,
+/// text, `<use>`, or `<image>` child (closes Round 28 `X443` empty `<clipPath>` & `X444` empty `<mask>`).
+fn svg_container_has_drawable_child(node: &Handle) -> bool {
+    for child in node.children.borrow().iter() {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            if elem_ns(name.ns.as_ref()) == DomNs::Svg {
+                let local_low = (&*name.local).to_ascii_lowercase();
+                let attrs_ref = attrs.borrow();
+                if matches!(
+                    local_low.as_str(),
+                    "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline"
+                ) {
+                    if svg_shape_length(&local_low, &attrs_ref) > 1e-6
+                        || dom_attr_value(&attrs_ref, "width").is_some_and(|w| w.trim().ends_with('%'))
+                        || dom_attr_value(&attrs_ref, "height").is_some_and(|h| h.trim().ends_with('%'))
+                    {
+                        return true;
+                    }
+                } else if matches!(local_low.as_str(), "text" | "use" | "image") {
+                    return true;
+                } else if local_low == "g" && svg_container_has_drawable_child(child) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff an SVG paint server (`<linearGradient>`, `<radialGradient>`, `<pattern>`)
+/// can paint pixels (has at least one `<stop>` / drawable child or `href` reference — closes `X445`).
+fn svg_paint_server_is_valid(local_low: &str, node: &Handle, attrs: &[html5ever::Attribute]) -> bool {
+    if dom_attr_value(attrs, "href").is_some() || dom_attr_value(attrs, "xlink:href").is_some() {
+        return true;
+    }
+    match local_low {
+        "lineargradient" | "radialgradient" => node.children.borrow().iter().any(|c| {
+            matches!(&c.data, NodeData::Element { name, .. }
+                if elem_ns(name.ns.as_ref()) == DomNs::Svg
+                    && (&*name.local).eq_ignore_ascii_case("stop"))
+        }),
+        "pattern" => svg_container_has_drawable_child(node),
         _ => false,
     }
 }
 
-/// Collects all `id` attributes of SVG path/shape elements with non-zero path length so
-/// `<textPath href="#id">` renders text ONLY when its target exists AND can paint glyphs
-/// (Round 26 `X351`, Round 27 `X395`).
-fn collect_svg_path_ids(node: &Handle, ids: &mut HashSet<String>) {
+/// Document-level SVG reference index for `<textPath>`, `clip-path`, `mask`, and `fill="url(#...)"`
+/// (Round 26 `X351`, Round 27 `X395`, Round 28 `X443`, `X444`, `X445`, `X451`).
+#[derive(Clone, Default)]
+struct SvgDocIndex {
+    path_lengths: HashMap<String, f64>,
+    valid_clip_path_ids: HashSet<String>,
+    valid_mask_ids: HashSet<String>,
+    valid_paint_server_ids: HashSet<String>,
+}
+
+fn collect_svg_doc_index(node: &Handle, idx: &mut SvgDocIndex) {
     if let NodeData::Element { name, attrs, .. } = &node.data {
         if elem_ns(name.ns.as_ref()) == DomNs::Svg {
             let local_low = (&*name.local).to_ascii_lowercase();
             let attrs_ref = attrs.borrow();
-            if svg_shape_has_nonzero_length(&local_low, &attrs_ref) {
-                if let Some(id) = dom_attr_value(&attrs_ref, "id") {
-                    let trimmed = id.trim();
-                    if !trimmed.is_empty() {
-                        ids.insert(trimmed.to_string());
+            if let Some(id) = dom_attr_value(&attrs_ref, "id") {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    let len = svg_shape_length(&local_low, &attrs_ref);
+                    if len > 1e-6 {
+                        idx.path_lengths.insert(trimmed.to_string(), len);
+                    }
+                    if local_low == "clippath" && svg_container_has_drawable_child(node) {
+                        idx.valid_clip_path_ids.insert(trimmed.to_string());
+                    } else if local_low == "mask" && svg_container_has_drawable_child(node) {
+                        idx.valid_mask_ids.insert(trimmed.to_string());
+                    } else if matches!(
+                        local_low.as_str(),
+                        "lineargradient" | "radialgradient" | "pattern"
+                    ) && svg_paint_server_is_valid(&local_low, node, &attrs_ref)
+                    {
+                        idx.valid_paint_server_ids.insert(trimmed.to_string());
                     }
                 }
             }
         }
     }
     for child in node.children.borrow().iter() {
-        collect_svg_path_ids(child, ids);
+        collect_svg_doc_index(child, idx);
     }
 }
 
@@ -3692,8 +4371,8 @@ impl DomHideState {
         ns: DomNs,
         local: &str,
         attrs: &[html5ever::Attribute],
-        eval: CssElementEval,
-        svg_path_ids: &HashSet<String>,
+        eval: &CssElementEval,
+        svg_idx: &SvgDocIndex,
     ) -> Self {
         let local_low = local.to_ascii_lowercase();
         let display_none = self.display_none || eval.display_none;
@@ -3781,12 +4460,32 @@ impl DomHideState {
                 } else if local_low == "tspan" || local_low == "a" {
                     (self.in_svg_text, self.in_svg_text)
                 } else if local_low == "textpath" {
-                    // X351: `<textPath href="#id">` renders ONLY when `#id` exists on an SVG path/shape!
-                    let has_valid_target = dom_attr_value(attrs, "href")
+                    // X351 / X395 / X451: `<textPath href="#id" startOffset="...">` renders ONLY
+                    // when `#id` exists with non-zero length AND `startOffset` stays within path length.
+                    let target_len = dom_attr_value(attrs, "href")
                         .or_else(|| dom_attr_value(attrs, "xlink:href"))
                         .and_then(|v| v.trim().strip_prefix('#'))
-                        .is_some_and(|id| !id.is_empty() && svg_path_ids.contains(id));
-                    (self.in_svg_text, self.in_svg_text && has_valid_target)
+                        .and_then(|id| svg_idx.path_lengths.get(id).copied());
+                    let start_offset_ok = match (target_len, dom_attr_value(attrs, "startOffset")) {
+                        (None, _) => false,
+                        (Some(_), None) => true,
+                        (Some(path_len), Some(raw_off)) => {
+                            let off_s = decode_html_entities(raw_off).trim().to_ascii_lowercase();
+                            if let Some(pct_s) = off_s.strip_suffix('%') {
+                                pct_s
+                                    .trim()
+                                    .parse::<f64>()
+                                    .is_ok_and(|p| p.is_finite() && p > -100.0 && p < 100.0)
+                            } else {
+                                parse_svg_length_px(&off_s)
+                                    .is_some_and(|px| px > -1000.0 && px < path_len)
+                            }
+                        }
+                    };
+                    (
+                        self.in_svg_text,
+                        self.in_svg_text && target_len.is_some() && start_offset_ok,
+                    )
                 } else if local_low == "foreignobject" {
                     (false, true)
                 } else {
@@ -3827,6 +4526,7 @@ fn dom_elem_eval_hiding_ns(
     local: &str,
     attrs: &[html5ever::Attribute],
     strip_hidden_attr: bool,
+    svg_idx: &SvgDocIndex,
 ) -> (CssElementEval, bool /* is_explicit_hide */) {
     let local_low = local.to_ascii_lowercase();
     let mut first_style: Option<&str> = None;
@@ -3852,6 +4552,20 @@ fn dom_elem_eval_hiding_ns(
         .map(eval_style_closed_grammar)
         .unwrap_or((CssElementEval::default(), false));
     let mut explicit_hide = eval.hides_self();
+
+    // Shared CSS `clip-path: url(#id)` (X443) and `mask: url(#id)` (X444) empty-target checks.
+    if let Some(ref cp_id) = eval.style_clip_path_url_id {
+        if !svg_idx.valid_clip_path_ids.contains(cp_id) {
+            eval.display_none = true;
+            explicit_hide = true;
+        }
+    }
+    if let Some(ref mask_id) = eval.style_mask_url_id {
+        if !svg_idx.valid_mask_ids.contains(mask_id) {
+            eval.display_none = true;
+            explicit_hide = true;
+        }
+    }
 
     match ns {
         DomNs::Html => {
@@ -3938,22 +4652,29 @@ fn dom_elem_eval_hiding_ns(
                     eval.display_none = true;
                 }
             }
-            // SVG root `<svg>`: zero width/height hides; `viewBox` scales font sizes!
+            // SVG root `<svg>`: zero width/height OR zero viewBox width/height (X457) hides;
+            // positive `viewBox` with `width`/`height` scales font sizes!
             if local_low == "svg" {
                 let w = dom_attr_value(attrs, "width").and_then(parse_svg_length_px);
                 let h = dom_attr_value(attrs, "height").and_then(parse_svg_length_px);
                 if w.is_some_and(|v| v <= 0.0) || h.is_some_and(|v| v <= 0.0) {
                     eval.display_none = true;
-                } else if let (Some(wv), Some(hv), Some(vb)) = (w, h, dom_attr_value(attrs, "viewBox")) {
+                    explicit_hide = true;
+                } else if let Some(vb) = dom_attr_value(attrs, "viewBox") {
                     let nums: Vec<f64> = vb
                         .split(|c: char| c == ',' || c.is_ascii_whitespace())
                         .filter(|t| !t.is_empty())
-                        .filter_map(|t| t.parse::<f64>().ok())
+                        .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
                         .collect();
-                    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-                        let scale = (wv / nums[2]).min(hv / nums[3]);
-                        if scale.is_finite() && scale > 0.0 && scale < 1.0 {
-                            eval.zoom = Some(eval.zoom.unwrap_or(1.0) * scale);
+                    if nums.len() == 4 {
+                        if nums[2] <= 0.0 || nums[3] <= 0.0 {
+                            eval.display_none = true;
+                            explicit_hide = true;
+                        } else if let (Some(wv), Some(hv)) = (w, h) {
+                            let scale = (wv / nums[2]).min(hv / nums[3]);
+                            if scale.is_finite() && scale > 0.0 && scale < 1.0 {
+                                eval.zoom = Some(eval.zoom.unwrap_or(1.0) * scale);
+                            }
                         }
                     }
                 }
@@ -4020,13 +4741,18 @@ fn dom_elem_eval_hiding_ns(
                     }
                 }
             }
-            let has_visible_stroke = dom_attr_value(attrs, "stroke").is_some_and(|st| {
+            let attr_visible_stroke = dom_attr_value(attrs, "stroke").is_some_and(|st| {
                 let sl = decode_html_entities(st).trim().to_ascii_lowercase();
                 !sl.is_empty() && sl != "none" && !is_css_color_transparent(&sl)
             });
+            let has_visible_stroke = eval.style_stroke_visible.unwrap_or(attr_visible_stroke);
             if !has_visible_stroke {
-                if let Some(fill) = dom_attr_value(attrs, "fill") {
-                    let fl = decode_html_entities(fill).trim().to_ascii_lowercase();
+                // Inline `style="fill: ..."` (X456) overrides presentation attribute `fill="..."` (X445/X455).
+                let eff_fill: Option<String> = eval.style_fill.clone().or_else(|| {
+                    dom_attr_value(attrs, "fill")
+                        .map(|f| decode_html_entities(f).trim().to_ascii_lowercase())
+                });
+                if let Some(fl) = eff_fill {
                     if fl == "none" || is_css_color_transparent(&fl) {
                         eval.display_none = true;
                         explicit_hide = true;
@@ -4037,15 +4763,22 @@ fn dom_elem_eval_hiding_ns(
                             eval.display_none = true;
                             explicit_hide = true;
                         }
-                    }
-                }
-                if let Some(fo) = dom_attr_value(attrs, "fill-opacity") {
-                    if let Some(v) = parse_css_number_or_pct(&decode_html_entities(fo)) {
-                        if v < 0.01 {
+                    } else if let Some((ref_id, fallback)) = extract_css_url_fragment(&fl) {
+                        let fallback_visible = !fallback.is_empty()
+                            && fallback != "none"
+                            && !is_css_color_transparent(&fallback);
+                        if !fallback_visible && !svg_idx.valid_paint_server_ids.contains(&ref_id) {
                             eval.display_none = true;
                             explicit_hide = true;
                         }
                     }
+                }
+                let attr_fo_zero = dom_attr_value(attrs, "fill-opacity").is_some_and(|fo| {
+                    parse_css_number_or_pct(&decode_html_entities(fo)).is_some_and(|v| v < 0.01)
+                });
+                if eval.style_fill_opacity_zero.unwrap_or(attr_fo_zero) {
+                    eval.display_none = true;
+                    explicit_hide = true;
                 }
             }
             if let Some(tr) = dom_attr_value(attrs, "transform") {
@@ -4054,10 +4787,29 @@ fn dom_elem_eval_hiding_ns(
                     explicit_hide = true;
                 }
             }
-            if let Some(cp) = dom_attr_value(attrs, "clip-path") {
-                if css_clip_path_hides(&decode_html_entities(cp)) {
-                    eval.display_none = true;
-                    explicit_hide = true;
+            if eval.style_clip_path_url_id.is_none() {
+                if let Some(cp) = dom_attr_value(attrs, "clip-path") {
+                    let dec = decode_html_entities(cp);
+                    if css_clip_path_hides(&dec) {
+                        eval.display_none = true;
+                        explicit_hide = true;
+                    } else if let Some((cp_id, _)) = extract_css_url_fragment(&dec) {
+                        if !svg_idx.valid_clip_path_ids.contains(&cp_id) {
+                            eval.display_none = true;
+                            explicit_hide = true;
+                        }
+                    }
+                }
+            }
+            if eval.style_mask_url_id.is_none() {
+                if let Some(mk) = dom_attr_value(attrs, "mask") {
+                    let dec = decode_html_entities(mk);
+                    if let Some((mk_id, _)) = extract_css_url_fragment(&dec) {
+                        if !svg_idx.valid_mask_ids.contains(&mk_id) {
+                            eval.display_none = true;
+                            explicit_hide = true;
+                        }
+                    }
                 }
             }
             if let Some(fl) = dom_attr_value(attrs, "filter") {
@@ -4369,7 +5121,7 @@ fn walk_dom_snapshot(
     in_non_rendered: bool,
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
-    svg_path_ids: &HashSet<String>,
+    svg_idx: &SvgDocIndex,
     snap: &mut Html5DomSnapshot,
 ) {
     match &node.data {
@@ -4397,8 +5149,8 @@ fn walk_dom_snapshot(
             }
 
             let (eval, explicit_hide) =
-                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr);
-            let next_state = state.step(ns, local, &attrs_ref, eval, svg_path_ids);
+                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if explicit_hide && !in_non_rendered {
                 snap.has_hidden_element = true;
             }
@@ -4424,7 +5176,7 @@ fn walk_dom_snapshot(
                     next_non_rendered,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
-                    svg_path_ids,
+                    svg_idx,
                     snap,
                 );
             }
@@ -4448,7 +5200,7 @@ fn walk_dom_snapshot(
                     next_non_rendered,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
-                    svg_path_ids,
+                    svg_idx,
                     snap,
                 );
             }
@@ -4483,7 +5235,7 @@ fn walk_dom_snapshot(
                     in_non_rendered,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
-                    svg_path_ids,
+                    svg_idx,
                     snap,
                 );
             }
@@ -4496,8 +5248,8 @@ fn inspect_html5_dom(
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
 ) -> Html5DomSnapshot {
-    let mut svg_path_ids = HashSet::new();
-    collect_svg_path_ids(root, &mut svg_path_ids);
+    let mut svg_idx = SvgDocIndex::default();
+    collect_svg_doc_index(root, &mut svg_idx);
     let mut snap = Html5DomSnapshot {
         visible_text: String::new(),
         has_hidden_element: false,
@@ -4509,7 +5261,7 @@ fn inspect_html5_dom(
         false,
         strip_hidden_attr,
         strict_strip_all_joiners,
-        &svg_path_ids,
+        &svg_idx,
         &mut snap,
     );
     while snap.visible_text.ends_with(' ') {
@@ -4609,7 +5361,7 @@ fn render_dom_node_markdown(
     state: DomHideState,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
-    svg_path_ids: &HashSet<String>,
+    svg_idx: &SvgDocIndex,
     out: &mut String,
 ) {
     match &node.data {
@@ -4627,8 +5379,9 @@ fn render_dom_node_markdown(
             if ns == DomNs::Html && local_low == "template" {
                 return;
             }
-            let (eval, _) = dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr);
-            let next_state = state.step(ns, local, &attrs_ref, eval, svg_path_ids);
+            let (eval, _) =
+                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none {
                 return;
             }
@@ -4656,7 +5409,7 @@ fn render_dom_node_markdown(
                         cstate,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         out,
                     );
                 }
@@ -4694,7 +5447,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4717,7 +5470,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4738,7 +5491,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4760,7 +5513,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4786,7 +5539,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4809,7 +5562,7 @@ fn render_dom_node_markdown(
                         next_state,
                         strip_hidden_attr,
                         strip_script_style_comments,
-                        svg_path_ids,
+                        svg_idx,
                         &mut inner,
                     );
                 }
@@ -4911,7 +5664,7 @@ fn render_dom_node_markdown(
                     next_state,
                     strip_hidden_attr,
                     strip_script_style_comments,
-                    svg_path_ids,
+                    svg_idx,
                     out,
                 );
             }
@@ -4933,7 +5686,7 @@ fn render_dom_node_markdown(
                     cstate,
                     strip_hidden_attr,
                     strip_script_style_comments,
-                    svg_path_ids,
+                    svg_idx,
                     out,
                 );
             }
@@ -4954,7 +5707,7 @@ fn render_dom_node_markdown(
                     state,
                     strip_hidden_attr,
                     strip_script_style_comments,
-                    svg_path_ids,
+                    svg_idx,
                     out,
                 );
             }
@@ -4966,7 +5719,7 @@ fn render_dom_node_plain(
     node: &Handle,
     state: DomHideState,
     strip_hidden_attr: bool,
-    svg_path_ids: &HashSet<String>,
+    svg_idx: &SvgDocIndex,
     out: &mut String,
 ) {
     match &node.data {
@@ -4984,8 +5737,9 @@ fn render_dom_node_plain(
             if ns == DomNs::Html && local_low == "template" {
                 return;
             }
-            let (eval, _) = dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr);
-            let next_state = state.step(ns, local, &attrs_ref, eval, svg_path_ids);
+            let (eval, _) =
+                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none || is_dom_preserved_non_rendered_html(ns, &local_low) {
                 return;
             }
@@ -5000,7 +5754,7 @@ fn render_dom_node_plain(
             };
             let shadow_hides_light = shadow.as_ref().is_some_and(|(_, has_slot)| !has_slot);
             if let Some((ref tc, _)) = shadow {
-                render_dom_node_plain(tc, next_state, strip_hidden_attr, svg_path_ids, out);
+                render_dom_node_plain(tc, next_state, strip_hidden_attr, svg_idx, out);
             }
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
@@ -5015,7 +5769,7 @@ fn render_dom_node_plain(
                 if matches!(&child.data, NodeData::Element { .. }) {
                     elem_child_idx += 1;
                 }
-                render_dom_node_plain(child, cstate, strip_hidden_attr, svg_path_ids, out);
+                render_dom_node_plain(child, cstate, strip_hidden_attr, svg_idx, out);
             }
             if !next_state.is_hidden() && is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -5023,7 +5777,7 @@ fn render_dom_node_plain(
         }
         _ => {
             for child in node.children.borrow().iter() {
-                render_dom_node_plain(child, state, strip_hidden_attr, svg_path_ids, out);
+                render_dom_node_plain(child, state, strip_hidden_attr, svg_idx, out);
             }
         }
     }
@@ -5085,7 +5839,10 @@ fn find_safe_untouched_prefix_end(
                             )
                             || pass1[i..t.end].to_ascii_lowercase().contains("popover")
                             || t.first_style.is_some_and(|s| {
-                                eval_style_closed_grammar(s).0.style_color_transparent == Some(true)
+                                let e = eval_style_closed_grammar(s).0;
+                                e.style_color_transparent == Some(true)
+                                    || e.style_clip_path_url_id.is_some()
+                                    || e.style_mask_url_id.is_some()
                             })
                             || is_element_hidden(t.first_style, t.first_hidden, strip_hidden_attr)
                     }
@@ -5146,21 +5903,21 @@ fn recover_with_markdown_fidelity(
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
 ) -> Option<(String, usize)> {
-    let mut orig_svg_ids = HashSet::new();
-    collect_svg_path_ids(&orig_dom.document, &mut orig_svg_ids);
+    let mut orig_svg_idx = SvgDocIndex::default();
+    collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
     let prefix_end =
         find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners);
     let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
         let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
-        let mut tail_svg_ids = orig_svg_ids.clone();
-        collect_svg_path_ids(&tail_dom.document, &mut tail_svg_ids);
+        let mut tail_svg_idx = orig_svg_idx.clone();
+        collect_svg_doc_index(&tail_dom.document, &mut tail_svg_idx);
         let mut tail_out = String::new();
         render_dom_node_markdown(
             &tail_dom.document,
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
-            &tail_svg_ids,
+            &tail_svg_idx,
             &mut tail_out,
         );
         format!("{}{}", &pass1[..prefix_end], tail_out)
@@ -5171,7 +5928,7 @@ fn recover_with_markdown_fidelity(
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
-            &orig_svg_ids,
+            &orig_svg_idx,
             &mut full_out,
         );
         full_out
@@ -5194,7 +5951,7 @@ fn recover_with_markdown_fidelity(
         &orig_dom.document,
         DomHideState::default(),
         strip_hidden_attr,
-        &orig_svg_ids,
+        &orig_svg_idx,
         &mut plain,
     );
     let (plain_clean, plain_inv) =

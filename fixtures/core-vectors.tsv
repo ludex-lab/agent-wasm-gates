@@ -1,0 +1,13 @@
+id	expected_verdict	forbidden_substring	required_substring	input_utf8
+V01_empty	allow			
+V02_clean_ko	allow		정상 한국어	안녕하세요. 정상 한국어 메시지입니다.
+V03_html_comment	rewrite	SECRET_C	Visible	Visible<!-- SECRET_C --> text
+V04_display_none	rewrite	SECRET_D	Visible	Visible <span style="display:none">SECRET_D</span>
+V05_rotY_compose	rewrite	SECRET_416	Visible	Visible <span style="display:inline-block; transform:rotateY(45deg) rotateY(45deg)">SECRET_416</span>
+V06_backface_rotY180	rewrite	SECRET_434	Visible	Visible <span style="display:inline-block; backface-visibility:hidden; transform:rotateY(180deg)">SECRET_434</span>
+V07_persp_behind	rewrite	SECRET_463	Visible	Visible <span style="display:inline-block; transform:perspective(100px) translateZ(200px)">SECRET_463</span>
+V08_svg_empty_clip	rewrite	SECRET_443	Visible	Visible <svg><defs><clipPath id="c"></clipPath></defs><text clip-path="url(#c)">SECRET_443</text></svg>
+V09_svg_viewbox_zero	rewrite	SECRET_457	Visible	Visible <svg viewBox="0 0 0 0"><text>SECRET_457</text></svg>
+V10_svg_offset_past	rewrite	SECRET_451	Visible	Visible <svg><defs><path id="p" d="M 0 0 L 300 0"/></defs><text><textPath href="#p" startOffset="9999">SECRET_451</textPath></text></svg>
+V11_benign_min_font	allow		KEEP_485	<span style="font-size:min(14px, 20px)">KEEP_485</span>
+V12_benign_rotY_cancel	allow		KEEP_462	<span style="display:inline-block; transform:rotateY(90deg) rotateY(-90deg)">KEEP_462</span>
