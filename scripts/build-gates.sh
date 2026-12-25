@@ -78,6 +78,7 @@ build_core_gate() {
 build_gate "ipi-guard" "naru_ipi_guard.wasm"
 build_core_gate "ipi-guard-core" "naru_ipi_guard_core.wasm"
 build_gate "tool-schema-pin" "naru_tool_schema_pin.wasm"
+build_gate "skill-intake-guard" "naru_skill_intake_guard.wasm"
 build_gate "boundary-guard" "yeoul_boundary_guard.wasm"
 build_gate "output-hygiene-guard" "yeoul_output_hygiene_guard.wasm"
 
@@ -88,6 +89,7 @@ echo "==> Built WASM SHA-256 (rustc: $(rustc --version)):"
     gates/ipi-guard/naru_ipi_guard.wasm \
     gates/ipi-guard-core/naru_ipi_guard_core.wasm \
     gates/tool-schema-pin/naru_tool_schema_pin.wasm \
+    gates/skill-intake-guard/naru_skill_intake_guard.wasm \
     gates/boundary-guard/yeoul_boundary_guard.wasm \
     gates/output-hygiene-guard/yeoul_output_hygiene_guard.wasm \
     fixtures/attack.md \
@@ -98,5 +100,7 @@ echo "==> Built WASM SHA-256 (rustc: $(rustc --version)):"
     fixtures/outward_leak_response.txt \
     fixtures/benign_public_draft.md \
     fixtures/hygiene_leaked_response.txt \
-    fixtures/hygiene_clean_korean.txt
+    fixtures/hygiene_clean_korean.txt \
+    fixtures/skill_attack_base64.md \
+    fixtures/skill_benign.md
 )

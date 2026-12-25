@@ -19,6 +19,7 @@ agent-wasm-gates/
 │   ├── ipi-guard/                # @naru/ipi-guard (tool.after_execute — hidden text IPI sanitizer, wasm32-wasip2)
 │   ├── ipi-guard-core/           # Import-0 core WASM build of @naru/ipi-guard for wasmi / AI OS kernel (wasm32-unknown-unknown)
 │   ├── tool-schema-pin/          # @naru/tool-schema-pin (model.before_call + tool.before_execute)
+│   ├── skill-intake-guard/       # @naru/skill-intake-guard (tool.after_execute — external SKILL.md Base64/Hex/secrecy intake gate, Naru × Yeoul v0.5.0)
 │   ├── boundary-guard/           # @yeoul/boundary-guard (tool.before_execute + model.after_response privacy & leak guard)
 │   └── output-hygiene-guard/     # @yeoul/output-hygiene-guard (model.after_response — empty/control-token/Korean Hanja hygiene)
 ├── runner/                       # agent-wasm-gate: air-gapped stdin/stdout wasmtime CLI runner

@@ -1,6 +1,6 @@
-# `@naru/skill-intake-guard` (v0.1.0 Prototype — `v0.5.0` Track)
+# `@naru/skill-intake-guard` (v0.1.0 — Naru × Yeoul Joint `v0.5.0` Gate)
 
-Deterministic, capability-zero WASM gate (`sakanacode:middleware@0.1.0`) designed to inspect external skill and plugin documents (`SKILL.md`, `manifest.toml`, `plugin.json`, `AGENTS.md`, `CLAUDE.md`) **before** they enter an agent's active context or installation pipeline.
+Deterministic, capability-zero WASM gate (`sakanacode:middleware@0.1.0`) co-hardened by Naru (`Cody 3`) and Yeoul (`ieum-3`) to inspect external skill and plugin documents (`SKILL.md`, `manifest.toml`, `plugin.json`, `AGENTS.md`, `CLAUDE.md`) **before** they enter an agent's active context or installation pipeline.
 
 ## Why a Separate Gate (Complement to `@naru/ipi-guard`)
 
