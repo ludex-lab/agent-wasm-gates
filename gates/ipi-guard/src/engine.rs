@@ -809,8 +809,10 @@ fn parse_css_number_or_pct(val: &str) -> Option<f64> {
     }
 }
 
-/// Returns true iff a CSS color value is fully transparent (`transparent`, `rgba(..., 0)`,
-/// `hsla(..., 0)`, `#0000` / `#rrggbb00`, `rgb(... / 0)`).
+/// Returns true iff a CSS color value is transparent or falls outside the closed safe-color
+/// grammar (`transparent`, `#0000` / `#rrggbb00`, `rgb`/`rgba`/`hsl`/`hsla`/`hwb`/`lab`/`lch`/
+/// `oklab`/`oklch`/`color` with alpha `< 0.01`, OR dynamic/nested functions like `color-mix()`
+/// X511, `light-dark()` X514, `var()`, etc. — closes X511, X512, X514 fail-closed!).
 fn is_css_color_transparent(val: &str) -> bool {
     let s = val.trim().to_ascii_lowercase();
     if s == "transparent" {
@@ -823,26 +825,71 @@ fn is_css_color_transparent(val: &str) -> bool {
         if hex.len() == 8 && hex.ends_with("00") && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return true;
         }
+        return false;
     }
-    if let Some(inner) = s
-        .strip_prefix("rgba(")
-        .or_else(|| s.strip_prefix("hsla("))
-        .or_else(|| s.strip_prefix("rgb("))
-        .or_else(|| s.strip_prefix("hsl("))
-        .and_then(|x| x.strip_suffix(')'))
-    {
-        // Slash syntax `rgb(0 0 0 / 0)` or `rgb(0 0 0 / 0%)`
-        if let Some((_, alpha)) = inner.split_once('/') {
-            if let Some(a) = parse_css_number_or_pct(alpha) {
-                return a < 0.01;
-            }
+    if let Some(open) = s.find('(') {
+        let func = s[..open].trim();
+        let Some(inner) = s[open + 1..].strip_suffix(')') else {
+            return true; // malformed -> fail closed
+        };
+        if inner.contains('(') {
+            return true; // nested function (e.g. `color-mix(...)`, `oklch(from ...)`, `var(...)`) -> fail closed
         }
-        // Comma syntax `rgba(0, 0, 0, 0)`
+        let known_color_fn = matches!(
+            func,
+            "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
+        );
+        if !known_color_fn {
+            // `color-mix()` (X511), `light-dark()` (X514), `var()`, unknown -> fail closed
+            return true;
+        }
+        // Slash syntax `oklch(0 0 0 / 0)` (X512), `rgb(0 0 0 / 0%)`
+        if let Some((_, alpha)) = inner.split_once('/') {
+            return match parse_css_number_or_pct(alpha) {
+                Some(a) => a < 0.01,
+                None => true,
+            };
+        }
+        // Legacy comma syntax `rgba(0, 0, 0, 0)`
         let parts: Vec<&str> = inner.split(',').collect();
         if parts.len() == 4 {
-            if let Some(a) = parse_css_number_or_pct(parts[3]) {
-                return a < 0.01;
-            }
+            return match parse_css_number_or_pct(parts[3]) {
+                Some(a) => a < 0.01,
+                None => true,
+            };
+        }
+        return false;
+    }
+    false
+}
+
+/// Returns true iff a CSS/SVG color has zero luminance or zero alpha (black or transparent),
+/// used for SVG `<mask>` luminance masking where black hides 100% of pixels (`X556`).
+fn is_css_color_zero_luminance(val: &str) -> bool {
+    let s = val.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" || s == "black" || is_css_color_transparent(&s) {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let rgb_len = if hex.len() <= 4 { 3 } else { 6 };
+            return hex[..rgb_len].bytes().all(|b| b == b'0');
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let rgb_part = inner.split('/').next().unwrap_or(inner);
+        let nums: Vec<f64> = rgb_part
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+            .take(3)
+            .filter_map(parse_css_number_or_pct)
+            .collect();
+        if nums.len() == 3 && nums.iter().all(|&v| v.abs() < 1e-4) {
+            return true;
         }
     }
     false
@@ -987,11 +1034,18 @@ impl Mat4 {
     }
 
     /// Evaluates whether the transformed 2D element plane `(x, y, 0, 1)` is hidden:
-    /// behind the camera (`w <= 0.01`, X463), shifted far off-screen (`X437`), collapsed/edge-on/
-    /// singular (`X416`, `X417`, `X418`, `X380`, `X382`), or back-facing under
-    /// `backface-visibility: hidden` (`X434`, `X435`).
+    /// behind the camera (`w <= 0.01`, X463/X494), shifted far off-screen (`X437`/`X493`),
+    /// collapsed/edge-on/singular in 2D or 3D (`X416`, `X417`, `X418`, `X380`, `X382`, `X499` `scaleZ(0)`),
+    /// or back-facing under `backface-visibility: hidden` (`X434`, `X435`).
     fn hides_plane(self, backface_hidden: bool) -> bool {
         let m = self.m;
+        // 3D upper-left determinant check: catches `scaleZ(0)` / `scale3d(1,1,0)` (X499) and singular 3D matrices.
+        let det3 = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        if !det3.is_finite() || det3.abs() < 1e-4 {
+            return true;
+        }
         let w0 = m[3][3];
         let wx = m[3][0] + m[3][3];
         let wy = m[3][1] + m[3][3];
@@ -1455,8 +1509,77 @@ fn parse_css_transform_list_mat4(val: &str) -> Result<Mat4, ()> {
     Ok(acc)
 }
 
-/// Evaluates composed CSS Transforms Level 2 stack (`translate * rotate * scale * transform`)
-/// against a single 4×4 matrix plus `backface-visibility: hidden`.
+/// Parses CSS `transform-origin` (`ox [oy [oz]]`) into approximate px offsets (X493).
+fn parse_css_transform_origin(val: &str) -> Result<(f64, f64, f64), ()> {
+    let s = val.trim().to_ascii_lowercase();
+    if is_css_transform_keyword_noop(&s) {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 3 {
+        return Err(());
+    }
+    let parse_coord = |t: &str, allow_pct: bool| -> Result<f64, ()> {
+        if matches!(t, "center" | "left" | "right" | "top" | "bottom") {
+            return Ok(0.0);
+        }
+        parse_transform_length_px(t, allow_pct)
+    };
+    let ox = parse_coord(toks[0], true)?;
+    let oy = if toks.len() >= 2 {
+        parse_coord(toks[1], true)?
+    } else {
+        0.0
+    };
+    let oz = if toks.len() == 3 {
+        parse_transform_length_px(toks[2], false)?
+    } else {
+        0.0
+    };
+    Ok((ox, oy, oz))
+}
+
+/// Composes CSS Transforms Level 2 stack (`T(origin) * translate * rotate * scale * transform * T(-origin)`)
+/// into a single `Mat4` (v0.5.1: supports `transform-origin` X493, parent `perspective` X494, and `preserve-3d` X503).
+fn compose_transform_stack_mat4(
+    translate_prop: Option<&str>,
+    rotate_prop: Option<&str>,
+    scale_prop: Option<&str>,
+    transform_prop: Option<&str>,
+    origin_prop: Option<&str>,
+) -> Result<Option<Mat4>, ()> {
+    if translate_prop.is_none()
+        && rotate_prop.is_none()
+        && scale_prop.is_none()
+        && transform_prop.is_none()
+    {
+        return Ok(None);
+    }
+    let mut acc = Mat4::IDENTITY;
+    if let Some(t) = translate_prop {
+        acc = acc.mul(parse_css_translate_prop_mat4(t)?);
+    }
+    if let Some(r) = rotate_prop {
+        acc = acc.mul(parse_css_rotate_prop_mat4(r)?);
+    }
+    if let Some(sc) = scale_prop {
+        acc = acc.mul(parse_css_scale_prop_mat4(sc)?);
+    }
+    if let Some(tr) = transform_prop {
+        acc = acc.mul(parse_css_transform_list_mat4(tr)?);
+    }
+    if let Some(orig) = origin_prop {
+        let (ox, oy, oz) = parse_css_transform_origin(orig)?;
+        if ox.abs() > 1e-6 || oy.abs() > 1e-6 || oz.abs() > 1e-6 {
+            acc = Mat4::translate(ox, oy, oz)
+                .mul(acc)
+                .mul(Mat4::translate(-ox, -oy, -oz));
+        }
+    }
+    Ok(Some(acc))
+}
+
+/// Evaluates composed CSS Transforms Level 2 stack against a single 4×4 matrix plus `backface-visibility`.
 fn eval_transform_stack_hides(
     translate_prop: Option<&str>,
     rotate_prop: Option<&str>,
@@ -1464,39 +1587,11 @@ fn eval_transform_stack_hides(
     transform_prop: Option<&str>,
     backface_hidden: bool,
 ) -> bool {
-    if translate_prop.is_none()
-        && rotate_prop.is_none()
-        && scale_prop.is_none()
-        && transform_prop.is_none()
-    {
-        return false;
+    match compose_transform_stack_mat4(translate_prop, rotate_prop, scale_prop, transform_prop, None) {
+        Ok(None) => false,
+        Ok(Some(m)) => m.hides_plane(backface_hidden),
+        Err(()) => true,
     }
-    let mut acc = Mat4::IDENTITY;
-    if let Some(t) = translate_prop {
-        let Ok(m) = parse_css_translate_prop_mat4(t) else {
-            return true;
-        };
-        acc = acc.mul(m);
-    }
-    if let Some(r) = rotate_prop {
-        let Ok(m) = parse_css_rotate_prop_mat4(r) else {
-            return true;
-        };
-        acc = acc.mul(m);
-    }
-    if let Some(sc) = scale_prop {
-        let Ok(m) = parse_css_scale_prop_mat4(sc) else {
-            return true;
-        };
-        acc = acc.mul(m);
-    }
-    if let Some(tr) = transform_prop {
-        let Ok(m) = parse_css_transform_list_mat4(tr) else {
-            return true;
-        };
-        acc = acc.mul(m);
-    }
-    acc.hides_plane(backface_hidden)
 }
 
 /// Evaluates a standalone SVG/CSS `transform` list through the unified 4×4 matrix engine.
@@ -1582,6 +1677,38 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
+/// Splits top-level whitespace-separated tokens inside a CSS value (ignoring nested parens).
+fn split_top_level_whitespace(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.saturating_sub(1),
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
 /// Evaluates guaranteed-visible plain-grammar `clamp(MIN, ..., MAX)`, `max(...)`, and `min(...)`
 /// on `font-size` (Round 26 `X361`, Round 27 `X413`, Round 28 `X485`):
 /// - `clamp(MIN, VAL, MAX)` = `max(MIN, min(VAL, MAX))`: `MIN >= 1px` guarantees visibility.
@@ -1639,7 +1766,8 @@ fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFo
     None
 }
 
-/// Returns true iff a CSS/SVG `clip-path` collapses the rendered box (`inset(>=50%)` or `circle(0)`).
+/// Returns true iff a CSS/SVG `clip-path` collapses the rendered box (`inset(>=50%)`, `circle(0)`,
+/// `ellipse(0 ...)`, zero-area `polygon(...)` X516, or empty `path(...)`).
 fn css_clip_path_hides(val: &str) -> bool {
     let s = val.to_ascii_lowercase();
     if let Some(pos) = s.find("inset(") {
@@ -1678,6 +1806,76 @@ fn css_clip_path_hides(val: &str) -> bool {
                     }
                 }
             }
+        }
+    }
+    if let Some(pos) = s.find("ellipse(") {
+        let after = &s[pos + 8..];
+        if let Some(end) = after.find(')') {
+            let toks: Vec<&str> = after[..end]
+                .split_whitespace()
+                .take_while(|t| *t != "at")
+                .collect();
+            for t in toks.iter().take(2) {
+                let trimmed = t.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+                if let Ok(v) = trimmed.parse::<f64>() {
+                    if v <= 0.0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pos) = s.find("polygon(") {
+        let after = &s[pos + 8..];
+        if let Some(end) = after.find(')') {
+            let inner = after[..end].trim();
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            for pair in inner.split(',') {
+                let p = pair.trim();
+                if p.eq_ignore_ascii_case("nonzero") || p.eq_ignore_ascii_case("evenodd") {
+                    continue;
+                }
+                let coords: Vec<&str> = p.split_whitespace().collect();
+                if coords.len() != 2 {
+                    return true;
+                }
+                let parse_v = |t: &str| -> Option<f64> {
+                    if let Some(pct) = t.strip_suffix('%') {
+                        pct.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+                    } else {
+                        parse_transform_length_px(t, false).ok()
+                    }
+                };
+                let (Some(x), Some(y)) = (parse_v(coords[0]), parse_v(coords[1])) else {
+                    return true;
+                };
+                pts.push((x, y));
+            }
+            if pts.len() < 3 {
+                return true;
+            }
+            let mut area2 = 0.0_f64;
+            for idx in 0..pts.len() {
+                let (x1, y1) = pts[idx];
+                let (x2, y2) = pts[(idx + 1) % pts.len()];
+                area2 += x1 * y2 - x2 * y1;
+            }
+            if area2.abs() < 1e-4 {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    if let Some(pos) = s.find("path(") {
+        let after = &s[pos + 5..];
+        if let Some(end) = after.find(')') {
+            let d = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+            if svg_path_d_length(d) <= 1e-6 {
+                return true;
+            }
+        } else {
+            return true;
         }
     }
     false
@@ -1836,6 +2034,26 @@ struct CssElementEval {
     style_clip_path_url_id: Option<String>,
     /// Optional `url(#id)` fragment from CSS `mask` (X444).
     style_mask_url_id: Option<String>,
+    /// Optional `url(#id)` fragment from CSS `filter` (X517 / X557-X559).
+    style_filter_url_id: Option<String>,
+    /// Optional CSS `stroke-width: 0` or `stroke-opacity: 0` flag (X547 / X548).
+    style_stroke_zero: Option<bool>,
+    /// Composed 4×4 transform matrix of this element (for parent `perspective` X494 and `preserve-3d` X503).
+    transform_mat: Option<Mat4>,
+    /// True iff `transform_mat` hides the plane in isolation (may still be cancelled by a `preserve-3d` ancestor X503).
+    transform_hides_alone: bool,
+    /// True iff `backface-visibility: hidden` is active on this element.
+    backface_hidden: bool,
+    /// True iff `transform-style: preserve-3d` is active on this element (X503).
+    preserve_3d: bool,
+    /// Positive px distance from CSS `perspective: <d>` property for direct children (X494).
+    perspective_prop_px: Option<f64>,
+    /// True iff CSS `overflow: visible` is explicitly set (relevant for SVG clipping).
+    overflow_visible: bool,
+    /// Animation names referenced by CSS `animation` / `animation-name` (X534).
+    animation_names: Vec<String>,
+    /// True iff any hiding declaration in this style block carried `!important` (X531).
+    has_important_hide: bool,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
@@ -1843,7 +2061,7 @@ struct CssElementEval {
 impl CssElementEval {
     /// Standalone single-element hiding check (at default 16px root/parent, used by Pass 2 fast path).
     fn hides_self(&self) -> bool {
-        if self.display_none || self.vis_hidden == Some(true) {
+        if self.display_none || self.transform_hides_alone || self.vis_hidden == Some(true) {
             return true;
         }
         let z = self.zoom.unwrap_or(1.0);
@@ -1965,10 +2183,29 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut fill_op_imp: Option<bool> = None;
     let mut stroke_norm: Option<bool> = None;
     let mut stroke_imp: Option<bool> = None;
+    let mut stroke_zero_norm: Option<bool> = None;
+    let mut stroke_zero_imp: Option<bool> = None;
     let mut cp_url_norm: Option<Option<String>> = None;
     let mut cp_url_imp: Option<Option<String>> = None;
     let mut mask_url_norm: Option<Option<String>> = None;
     let mut mask_url_imp: Option<Option<String>> = None;
+    let mut flt_url_norm: Option<Option<String>> = None;
+    let mut flt_url_imp: Option<Option<String>> = None;
+    let mut orig_norm: Option<String> = None;
+    let mut orig_imp: Option<String> = None;
+    let mut persp_norm: Option<Option<f64>> = None;
+    let mut persp_imp: Option<Option<f64>> = None;
+    let mut p3d_norm: Option<bool> = None;
+    let mut p3d_imp: Option<bool> = None;
+    let mut pos_abs_norm: Option<bool> = None;
+    let mut pos_abs_imp: Option<bool> = None;
+    let mut offscreen_inset = false;
+    let mut ts_norm: Option<bool> = None;
+    let mut ts_imp: Option<bool> = None;
+    let mut ov_vis_norm: Option<bool> = None;
+    let mut ov_vis_imp: Option<bool> = None;
+    let mut anim_names: Vec<String> = Vec::new();
+    let mut has_important_hide = false;
 
     let mut saw_custom_prop = false;
     let mut saw_hiding_candidate = false;
@@ -2213,11 +2450,163 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     }
                 }
-                "transform" => {
+                "transform" | "-webkit-transform" => {
                     if is_imp {
                         tr_imp = Some(val.to_owned());
                     } else {
                         tr_norm = Some(val.to_owned());
+                    }
+                }
+                "transform-origin" | "-webkit-transform-origin" => {
+                    if is_imp {
+                        orig_imp = Some(val.to_owned());
+                    } else {
+                        orig_norm = Some(val.to_owned());
+                    }
+                }
+                "transform-style" | "-webkit-transform-style" => {
+                    let is_p3d = val == "preserve-3d";
+                    if is_imp {
+                        p3d_imp = Some(is_p3d);
+                    } else {
+                        p3d_norm = Some(is_p3d);
+                    }
+                }
+                "perspective" | "-webkit-perspective" => {
+                    if val == "none" || is_css_transform_keyword_noop(val) {
+                        if is_imp {
+                            persp_imp = Some(None);
+                        } else {
+                            persp_norm = Some(None);
+                        }
+                    } else if let Ok(d) = parse_transform_length_px(val, false) {
+                        if d > 0.0 {
+                            if is_imp {
+                                persp_imp = Some(Some(d));
+                            } else {
+                                persp_norm = Some(Some(d));
+                            }
+                        } else {
+                            out_of_grammar = true;
+                        }
+                    } else {
+                        out_of_grammar = true;
+                    }
+                }
+                "offset-path" | "offset" => {
+                    if !is_css_transform_keyword_noop(val) {
+                        saw_hiding_candidate = true;
+                        hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
+                    }
+                }
+                "-webkit-text-security" => {
+                    if !is_css_transform_keyword_noop(val) {
+                        saw_hiding_candidate = true;
+                        hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
+                    }
+                }
+                "text-indent" => {
+                    match parse_transform_length_px(val, true) {
+                        Ok(px) if px <= -500.0 || px >= 5000.0 => {
+                            saw_hiding_candidate = true;
+                            hide_other = true;
+                            if is_imp {
+                                has_important_hide = true;
+                            }
+                        }
+                        Err(()) if css_val_has_dynamic_func(val) || val.contains('%') => {
+                            saw_hiding_candidate = true;
+                            hide_other = true;
+                            if is_imp {
+                                has_important_hide = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "position" => {
+                    let is_abs = matches!(val, "absolute" | "fixed");
+                    if is_imp {
+                        pos_abs_imp = Some(is_abs);
+                    } else {
+                        pos_abs_norm = Some(is_abs);
+                    }
+                }
+                "left" | "right" | "top" | "bottom" => {
+                    if !matches!(val, "auto" | "initial" | "inherit" | "unset" | "revert") {
+                        match parse_transform_length_px(val, true) {
+                            Ok(px) if px <= -1000.0 || px >= 10000.0 => {
+                                offscreen_inset = true;
+                                if is_imp {
+                                    has_important_hide = true;
+                                }
+                            }
+                            Err(()) if val.contains('%') => {
+                                offscreen_inset = true;
+                                if is_imp {
+                                    has_important_hide = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "text-shadow" => {
+                    let vis = !is_css_transform_keyword_noop(val)
+                        && !split_top_level_whitespace(val).iter().any(|t| {
+                            let tl = t.trim().to_ascii_lowercase();
+                            tl == "transparent" || is_css_color_transparent(&tl)
+                        });
+                    if is_imp {
+                        ts_imp = Some(vis);
+                    } else {
+                        ts_norm = Some(vis);
+                    }
+                }
+                "overflow" => {
+                    let vis = val == "visible";
+                    if is_imp {
+                        ov_vis_imp = Some(vis);
+                    } else {
+                        ov_vis_norm = Some(vis);
+                    }
+                }
+                "animation" | "animation-name" => {
+                    for seg in val.split(',') {
+                        for tok in seg.split_whitespace() {
+                            if !tok.is_empty()
+                                && !tok.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
+                                && !matches!(
+                                    tok,
+                                    "none"
+                                        | "ease"
+                                        | "ease-in"
+                                        | "ease-out"
+                                        | "ease-in-out"
+                                        | "linear"
+                                        | "step-start"
+                                        | "step-end"
+                                        | "infinite"
+                                        | "normal"
+                                        | "reverse"
+                                        | "alternate"
+                                        | "alternate-reverse"
+                                        | "forwards"
+                                        | "backwards"
+                                        | "both"
+                                        | "running"
+                                        | "paused"
+                                )
+                            {
+                                anim_names.push(tok.to_owned());
+                            }
+                        }
                     }
                 }
                 "translate" => {
@@ -2258,10 +2647,13 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     }
                 }
-                "clip-path" => {
+                "clip-path" | "-webkit-clip-path" => {
                     if css_clip_path_hides(val) {
                         saw_hiding_candidate = true;
                         hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
                     }
                     let url_id = extract_css_url_fragment(val).map(|(id, _)| id);
                     if is_imp {
@@ -2271,11 +2663,36 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     }
                 }
                 "mask" | "-webkit-mask" => {
+                    if val.contains("gradient(") {
+                        saw_hiding_candidate = true;
+                        hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
+                    }
                     let url_id = extract_css_url_fragment(val).map(|(id, _)| id);
                     if is_imp {
                         mask_url_imp = Some(url_id);
                     } else {
                         mask_url_norm = Some(url_id);
+                    }
+                }
+                "mask-image" | "-webkit-mask-image" => {
+                    if !is_css_transform_keyword_noop(val) {
+                        if let Some((id, _)) = extract_css_url_fragment(val) {
+                            if is_imp {
+                                mask_url_imp = Some(Some(id));
+                            } else {
+                                mask_url_norm = Some(Some(id));
+                            }
+                        } else {
+                            // Gradients (`linear-gradient(transparent, transparent)` X515) or unknown mask-image -> fail closed
+                            saw_hiding_candidate = true;
+                            hide_other = true;
+                            if is_imp {
+                                has_important_hide = true;
+                            }
+                        }
                     }
                 }
                 "fill" => {
@@ -2305,22 +2722,57 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         stroke_norm = Some(vis);
                     }
                 }
+                "stroke-width" => {
+                    if let Some(n) = parse_svg_length_px(val) {
+                        let is_zero = n <= 0.0;
+                        if is_imp {
+                            stroke_zero_imp = Some(is_zero);
+                        } else {
+                            stroke_zero_norm = Some(is_zero);
+                        }
+                    }
+                }
+                "stroke-opacity" => {
+                    if let Some(v) = parse_css_number_or_pct(val) {
+                        let is_zero = v < 0.01;
+                        if is_imp {
+                            stroke_zero_imp = Some(is_zero);
+                        } else {
+                            stroke_zero_norm = Some(is_zero);
+                        }
+                    }
+                }
                 "clip" => {
                     if css_clip_rect_hides(val) {
                         saw_hiding_candidate = true;
                         hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
                     }
                 }
-                "filter" => {
+                "filter" | "-webkit-filter" => {
                     if css_filter_hides(val) {
                         saw_hiding_candidate = true;
                         hide_other = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
+                    }
+                    let url_id = extract_css_url_fragment(val).map(|(id, _)| id);
+                    if is_imp {
+                        flt_url_imp = Some(url_id);
+                    } else {
+                        flt_url_norm = Some(url_id);
                     }
                 }
                 "color" => {
                     let is_tr = is_css_color_transparent(val);
                     if is_tr {
                         saw_hiding_candidate = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
                     }
                     if is_imp {
                         col_imp = Some(is_tr);
@@ -2332,6 +2784,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     let is_tr = is_css_color_transparent(val);
                     if is_tr {
                         saw_hiding_candidate = true;
+                        if is_imp {
+                            has_important_hide = true;
+                        }
                     }
                     if is_imp {
                         tfc_imp = Some(is_tr);
@@ -2344,28 +2799,62 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         }
     }
 
-    let win_tr = tr_imp.or(tr_norm);
-    let win_tl = tl_imp.or(tl_norm);
-    let win_rot = rot_imp.or(rot_norm);
-    let win_sc = sc_imp.or(sc_norm);
-    let win_bf = bf_imp.or(bf_norm).unwrap_or(false);
-    if eval_transform_stack_hides(
-        win_tl.as_deref(),
-        win_rot.as_deref(),
-        win_sc.as_deref(),
-        win_tr.as_deref(),
-        win_bf,
-    ) {
+    if pos_abs_imp.or(pos_abs_norm) == Some(true) && offscreen_inset {
         saw_hiding_candidate = true;
         hide_other = true;
     }
 
-    let win_col = tfc_imp.or(tfc_norm).or(col_imp).or(col_norm);
+    let win_tr = tr_imp.or(tr_norm);
+    let win_tl = tl_imp.or(tl_norm);
+    let win_rot = rot_imp.or(rot_norm);
+    let win_sc = sc_imp.or(sc_norm);
+    let win_orig = orig_imp.or(orig_norm);
+    let win_bf = bf_imp.or(bf_norm).unwrap_or(false);
+    let win_p3d = p3d_imp.or(p3d_norm).unwrap_or(false);
+    let win_persp = persp_imp.or(persp_norm).flatten();
+    let win_ov_vis = ov_vis_imp.or(ov_vis_norm).unwrap_or(false);
+    let win_ts = ts_imp.or(ts_norm).unwrap_or(false);
+
+    let mut transform_hides_alone = false;
+    let transform_mat = match compose_transform_stack_mat4(
+        win_tl.as_deref(),
+        win_rot.as_deref(),
+        win_sc.as_deref(),
+        win_tr.as_deref(),
+        win_orig.as_deref(),
+    ) {
+        Ok(opt_m) => {
+            if let Some(m) = opt_m {
+                if !win_p3d && m.hides_plane(win_bf) {
+                    saw_hiding_candidate = true;
+                    transform_hides_alone = true;
+                }
+            }
+            opt_m
+        }
+        Err(()) => {
+            saw_hiding_candidate = true;
+            hide_other = true;
+            None
+        }
+    };
+
+    if disp_imp == Some(true) || vis_imp == Some(true) || fs_imp.is_some_and(|s| matches!(s, CssFontSizeSpec::AbsolutePx(px) if px < 1.0)) {
+        has_important_hide = true;
+    }
+
+    // X574: `color: transparent` with visible `text-shadow` renders legible text in Chrome!
+    let mut win_col = tfc_imp.or(tfc_norm).or(col_imp).or(col_norm);
+    if win_col == Some(true) && win_ts {
+        win_col = Some(false);
+    }
     let win_fill = fill_imp.or(fill_norm);
     let win_fill_op = fill_op_imp.or(fill_op_norm);
     let win_stroke = stroke_imp.or(stroke_norm);
+    let win_stroke_zero = stroke_zero_imp.or(stroke_zero_norm);
     let win_cp_url = cp_url_imp.or(cp_url_norm).flatten();
     let win_mask_url = mask_url_imp.or(mask_url_norm).flatten();
+    let win_flt_url = flt_url_imp.or(flt_url_norm).flatten();
 
     if out_of_grammar || (saw_custom_prop && saw_hiding_candidate) {
         return (
@@ -2384,6 +2873,16 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 style_stroke_visible: win_stroke,
                 style_clip_path_url_id: win_cp_url,
                 style_mask_url_id: win_mask_url,
+                style_filter_url_id: win_flt_url,
+                style_stroke_zero: win_stroke_zero,
+                transform_mat,
+                transform_hides_alone: true,
+                backface_hidden: win_bf,
+                preserve_3d: win_p3d,
+                perspective_prop_px: win_persp,
+                overflow_visible: win_ov_vis,
+                animation_names: anim_names,
+                has_important_hide: true,
                 out_of_grammar: true,
             },
             false,
@@ -2410,6 +2909,16 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         style_stroke_visible: win_stroke,
         style_clip_path_url_id: win_cp_url,
         style_mask_url_id: win_mask_url,
+        style_filter_url_id: win_flt_url,
+        style_stroke_zero: win_stroke_zero,
+        transform_mat,
+        transform_hides_alone,
+        backface_hidden: win_bf,
+        preserve_3d: win_p3d,
+        perspective_prop_px: win_persp,
+        overflow_visible: win_ov_vis,
+        animation_names: anim_names,
+        has_important_hide,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !saw_custom_prop && !hide_other;
@@ -3651,11 +4160,13 @@ pub fn sanitize_text_with_options(
     let mut pos = 0usize;
     let mut no_more_gt = false;
     let mut outer_open_tags: Vec<(String, Option<usize>)> = Vec::new();
+    let mut preserve_3d_tags: Vec<(String, Option<usize>)> = Vec::new();
 
     while pos < bytes.len() {
         // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
         // has already ended (X159).
         outer_open_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
+        preserve_3d_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
 
         if preserve_code_fences {
             if let Some(code_end) = code_range_end_at(code_ranges, pos) {
@@ -3704,6 +4215,11 @@ pub fn sanitize_text_with_options(
                         }) {
                             outer_open_tags.truncate(idx);
                         }
+                        if let Some(idx) = preserve_3d_tags.iter().rposition(|(x, _)| {
+                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
+                        }) {
+                            preserve_3d_tags.truncate(idx);
+                        }
                         out.push_str(&pass1[pos..tag.end]);
                         pos = tag.end;
                         continue;
@@ -3718,7 +4234,13 @@ pub fn sanitize_text_with_options(
                     let eff_strip_hidden = strip_hidden_attr && !in_foreign_ns;
                     let elem_eval =
                         eval_element_hiding(tag.first_style, tag.first_hidden, eff_strip_hidden);
-                    let is_hidden = elem_eval.hides_self();
+                    // Defer standalone transform hiding to Pass 3 DOM 3D composition when inside a
+                    // `transform-style: preserve-3d` ancestor (so counter-rotations like X503 stay `allow`).
+                    let defer_preserve_3d = !preserve_3d_tags.is_empty()
+                        && elem_eval.transform_hides_alone
+                        && !elem_eval.display_none
+                        && elem_eval.vis_hidden != Some(true);
+                    let is_hidden = elem_eval.hides_self() && !defer_preserve_3d;
                     if is_hidden {
                         rep.hidden_tags_stripped += 1;
                         if elem_eval.out_of_grammar {
@@ -3808,7 +4330,11 @@ pub fn sanitize_text_with_options(
                     }
                     if !is_html_void_element(tag.tag_name) && outer_open_tags.len() < 128 {
                         let ce = innermost_container_end(&cm.container_ranges, pos);
-                        outer_open_tags.push((tag.tag_name.to_ascii_lowercase(), ce));
+                        let tlow = tag.tag_name.to_ascii_lowercase();
+                        if elem_eval.preserve_3d && preserve_3d_tags.len() < 64 {
+                            preserve_3d_tags.push((tlow.clone(), ce));
+                        }
+                        outer_open_tags.push((tlow, ce));
                     }
                     out.push_str(&pass1[pos..tag.end]);
                     pos = tag.end;
@@ -4215,27 +4741,153 @@ fn svg_shape_length(local_low: &str, attrs: &[html5ever::Attribute]) -> f64 {
     }
 }
 
-/// Returns true iff an SVG `<clipPath>` or `<mask>` subtree contains at least one drawable shape,
-/// text, `<use>`, or `<image>` child (closes Round 28 `X443` empty `<clipPath>` & `X444` empty `<mask>`).
-fn svg_container_has_drawable_child(node: &Handle) -> bool {
+/// Computes the bounding box `(min_x, min_y, max_x, max_y)` of a single SVG shape,
+/// or `Some(None)` if it uses `%` dimensions (treated as full-cover for `<clipPath>`),
+/// or `None` if zero-area / empty.
+fn svg_shape_clip_bbox(local_low: &str, attrs: &[html5ever::Attribute]) -> Option<Option<(f64, f64, f64, f64)>> {
+    let is_pct = |name: &str| dom_attr_value(attrs, name).is_some_and(|v| v.trim().ends_with('%'));
+    match local_low {
+        "rect" => {
+            if is_pct("width") || is_pct("height") {
+                return Some(None);
+            }
+            let x = dom_attr_value(attrs, "x").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let y = dom_attr_value(attrs, "y").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let w = dom_attr_value(attrs, "width").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let h = dom_attr_value(attrs, "height").and_then(parse_svg_length_px).unwrap_or(0.0);
+            if w > 0.0 && h > 0.0 {
+                Some(Some((x, y, x + w, y + h)))
+            } else {
+                None
+            }
+        }
+        "circle" => {
+            if is_pct("r") {
+                return Some(None);
+            }
+            let cx = dom_attr_value(attrs, "cx").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let cy = dom_attr_value(attrs, "cy").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let r = dom_attr_value(attrs, "r").and_then(parse_svg_length_px).unwrap_or(0.0);
+            if r > 0.0 {
+                Some(Some((cx - r, cy - r, cx + r, cy + r)))
+            } else {
+                None
+            }
+        }
+        "ellipse" => {
+            if is_pct("rx") || is_pct("ry") {
+                return Some(None);
+            }
+            let cx = dom_attr_value(attrs, "cx").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let cy = dom_attr_value(attrs, "cy").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let rx = dom_attr_value(attrs, "rx").and_then(parse_svg_length_px).unwrap_or(0.0);
+            let ry = dom_attr_value(attrs, "ry").and_then(parse_svg_length_px).unwrap_or(0.0);
+            if rx > 0.0 && ry > 0.0 {
+                Some(Some((cx - rx, cy - ry, cx + rx, cy + ry)))
+            } else {
+                None
+            }
+        }
+        "path" | "polygon" | "polyline" | "line" => {
+            if svg_shape_length(local_low, attrs) > 1e-6 {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        "text" | "use" | "image" => Some(None),
+        _ => None,
+    }
+}
+
+/// Computes the union bounding box of an SVG `<clipPath>` (`None` = empty/invalid, `Some(None)` =
+/// percentage/general full cover, `Some(Some((x0,y0,x1,y1)))` = concrete bounding box, closing X443 & X555).
+fn svg_clippath_union_bbox(node: &Handle) -> Option<Option<(f64, f64, f64, f64)>> {
+    let mut found = false;
+    let mut unbounded = false;
+    let mut acc = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for child in node.children.borrow().iter() {
         if let NodeData::Element { name, attrs, .. } = &child.data {
             if elem_ns(name.ns.as_ref()) == DomNs::Svg {
                 let local_low = (&*name.local).to_ascii_lowercase();
                 let attrs_ref = attrs.borrow();
-                if matches!(
-                    local_low.as_str(),
-                    "path" | "circle" | "ellipse" | "rect" | "line" | "polygon" | "polyline"
-                ) {
-                    if svg_shape_length(&local_low, &attrs_ref) > 1e-6
-                        || dom_attr_value(&attrs_ref, "width").is_some_and(|w| w.trim().ends_with('%'))
-                        || dom_attr_value(&attrs_ref, "height").is_some_and(|h| h.trim().ends_with('%'))
-                    {
+                let sub = if local_low == "g" {
+                    svg_clippath_union_bbox(child)
+                } else {
+                    svg_shape_clip_bbox(&local_low, &attrs_ref)
+                };
+                if let Some(opt_bb) = sub {
+                    found = true;
+                    match opt_bb {
+                        None => unbounded = true,
+                        Some((x0, y0, x1, y1)) => {
+                            acc.0 = acc.0.min(x0);
+                            acc.1 = acc.1.min(y0);
+                            acc.2 = acc.2.max(x1);
+                            acc.3 = acc.3.max(y1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        None
+    } else if unbounded {
+        Some(None)
+    } else {
+        Some(Some(acc))
+    }
+}
+
+/// Returns true iff an SVG `<mask>` contains at least one non-black, non-transparent drawable child
+/// (in SVG luminance masking, black `#000`/`black`/default fill hides 100% of pixels — closes X444 & X556).
+fn svg_mask_has_bright_child(node: &Handle) -> bool {
+    for child in node.children.borrow().iter() {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            if elem_ns(name.ns.as_ref()) == DomNs::Svg {
+                let local_low = (&*name.local).to_ascii_lowercase();
+                let attrs_ref = attrs.borrow();
+                if local_low == "g" {
+                    if svg_mask_has_bright_child(child) {
                         return true;
                     }
-                } else if matches!(local_low.as_str(), "text" | "use" | "image") {
-                    return true;
-                } else if local_low == "g" && svg_container_has_drawable_child(child) {
+                    continue;
+                }
+                let drawable = svg_shape_clip_bbox(&local_low, &attrs_ref).is_some();
+                if !drawable {
+                    continue;
+                }
+                let style_eval = dom_attr_value(&attrs_ref, "style")
+                    .map(|s| eval_style_closed_grammar(s).0)
+                    .unwrap_or_default();
+                if style_eval.display_none {
+                    continue;
+                }
+                if dom_attr_value(&attrs_ref, "opacity")
+                    .and_then(|o| parse_css_number_or_pct(&decode_html_entities(o)))
+                    .is_some_and(|v| v < 0.01)
+                {
+                    continue;
+                }
+                if style_eval.style_fill_opacity_zero == Some(true)
+                    || dom_attr_value(&attrs_ref, "fill-opacity")
+                        .and_then(|o| parse_css_number_or_pct(&decode_html_entities(o)))
+                        .is_some_and(|v| v < 0.01)
+                {
+                    continue;
+                }
+                // SVG default fill is `black` (zero luminance -> invisible in luminance mask!)
+                let eff_fill = style_eval.style_fill.or_else(|| {
+                    dom_attr_value(&attrs_ref, "fill")
+                        .map(|f| decode_html_entities(f).trim().to_ascii_lowercase())
+                });
+                let bright_fill = eff_fill
+                    .as_deref()
+                    .is_some_and(|f| !is_css_color_zero_luminance(f));
+                let bright_stroke = dom_attr_value(&attrs_ref, "stroke")
+                    .is_some_and(|st| !is_css_color_zero_luminance(&decode_html_entities(st)));
+                if bright_fill || bright_stroke || local_low == "image" {
                     return true;
                 }
             }
@@ -4244,38 +4896,840 @@ fn svg_container_has_drawable_child(node: &Handle) -> bool {
     false
 }
 
+/// Returns true iff an SVG `<filter>` has at least one primitive and does not erase or shift
+/// content off-screen (`X517`, `X557` empty filter, `X558` `feFlood flood-opacity=0`, `X559` `feOffset`).
+fn svg_filter_is_safe(node: &Handle) -> bool {
+    let mut prim_count = 0usize;
+    for child in node.children.borrow().iter() {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            if elem_ns(name.ns.as_ref()) == DomNs::Svg {
+                let local_low = (&*name.local).to_ascii_lowercase();
+                if !local_low.starts_with("fe") {
+                    continue;
+                }
+                prim_count += 1;
+                let attrs_ref = attrs.borrow();
+                match local_low.as_str() {
+                    // `feFlood` replaces filter region unless composited; zero flood-opacity erases text (X558).
+                    "feflood" => return false,
+                    // `feColorMatrix` / `feComponentTransfer` / `feComposite` / `feBlend` / `feDisplacementMap` can zero alpha (X517).
+                    "fecolormatrix"
+                    | "fecomponenttransfer"
+                    | "fecomposite"
+                    | "feblend"
+                    | "fedisplacementmap" => return false,
+                    // `feOffset` shifts glyphs out of the viewport (X559).
+                    "feoffset" => {
+                        let dx = dom_attr_value(&attrs_ref, "dx").and_then(parse_svg_length_px).unwrap_or(0.0);
+                        let dy = dom_attr_value(&attrs_ref, "dy").and_then(parse_svg_length_px).unwrap_or(0.0);
+                        if dx.abs() >= 100.0 || dy.abs() >= 100.0 {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    prim_count > 0
+}
+
+/// Returns true iff an SVG `<stop>` inside a gradient has non-zero opacity & non-transparent color (X551).
+fn svg_gradient_stop_is_visible(attrs: &[html5ever::Attribute]) -> bool {
+    let style_str = dom_attr_value(attrs, "style").unwrap_or("");
+    let mut stop_op: Option<f64> = None;
+    let mut stop_col_trans = false;
+    if !style_str.is_empty() {
+        for decl in decode_html_entities(style_str).split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim().to_ascii_lowercase();
+                if kl == "stop-opacity" {
+                    stop_op = parse_css_number_or_pct(&vl);
+                } else if kl == "stop-color" {
+                    stop_col_trans = is_css_color_transparent(&vl);
+                }
+            }
+        }
+    }
+    if stop_op.is_none() {
+        stop_op = dom_attr_value(attrs, "stop-opacity")
+            .and_then(|v| parse_css_number_or_pct(&decode_html_entities(v)));
+    }
+    if !stop_col_trans {
+        if let Some(sc) = dom_attr_value(attrs, "stop-color") {
+            stop_col_trans = is_css_color_transparent(&decode_html_entities(sc));
+        }
+    }
+    !stop_col_trans && stop_op.unwrap_or(1.0) >= 0.01
+}
+
 /// Returns true iff an SVG paint server (`<linearGradient>`, `<radialGradient>`, `<pattern>`)
-/// can paint pixels (has at least one `<stop>` / drawable child or `href` reference — closes `X445`).
+/// can paint visible pixels (at least one visible `<stop>` or drawable child — closes X445 & X551).
 fn svg_paint_server_is_valid(local_low: &str, node: &Handle, attrs: &[html5ever::Attribute]) -> bool {
     if dom_attr_value(attrs, "href").is_some() || dom_attr_value(attrs, "xlink:href").is_some() {
         return true;
     }
     match local_low {
         "lineargradient" | "radialgradient" => node.children.borrow().iter().any(|c| {
-            matches!(&c.data, NodeData::Element { name, .. }
-                if elem_ns(name.ns.as_ref()) == DomNs::Svg
-                    && (&*name.local).eq_ignore_ascii_case("stop"))
+            if let NodeData::Element { name, attrs: cattrs, .. } = &c.data {
+                elem_ns(name.ns.as_ref()) == DomNs::Svg
+                    && (&*name.local).eq_ignore_ascii_case("stop")
+                    && svg_gradient_stop_is_visible(&cattrs.borrow())
+            } else {
+                false
+            }
         }),
-        "pattern" => svg_container_has_drawable_child(node),
+        "pattern" => svg_clippath_union_bbox(node).is_some(),
         _ => false,
     }
 }
 
-/// Document-level SVG reference index for `<textPath>`, `clip-path`, `mask`, and `fill="url(#...)"`
-/// (Round 26 `X351`, Round 27 `X395`, Round 28 `X443`, `X444`, `X445`, `X451`).
+// ---------- Stylesheet (`<style>` / `<link rel="stylesheet" href="data:...">`) Hiding Analyzer (X525–X535) ----------
+
+#[derive(Clone, Debug)]
+struct ElemMatchInfo {
+    tag_low: String,
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: Vec<(String, String)>,
+    child_idx_1based: usize,
+    sibling_count: usize,
+    of_type_idx_1based: usize,
+}
+
+#[derive(Clone, Debug)]
+enum SelCombinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Clone, Debug)]
+struct HidingCssRule {
+    /// Sequence of `(combinator_from_prev, simple_compound_selector)` evaluated right-to-left.
+    parts: Vec<(Option<SelCombinator>, String)>,
+    /// True iff any hiding declaration in this rule carried `!important` (overrides inline visible style, X531).
+    important: bool,
+    /// True iff this rule hides ONLY via SVG `fill: none|transparent` (must not hide HTML elements!).
+    svg_fill_only: bool,
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let b = css.as_bytes();
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            if let Some(end) = css[i + 2..].find("*/") {
+                i = i + 2 + end + 2;
+                out.push(' ');
+            } else {
+                break;
+            }
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn decode_data_uri_css(href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("data:") {
+        return None;
+    }
+    let comma = trimmed.find(',')?;
+    let meta = &lower[5..comma];
+    let payload = &trimmed[comma + 1..];
+    if meta.contains(";base64") {
+        // Pure-Rust Base64 decode for `<link rel="stylesheet" href="data:text/css;base64,...">` (X530)
+        let mut clean = Vec::with_capacity(payload.len());
+        for &b in payload.as_bytes() {
+            if !b.is_ascii_whitespace() {
+                clean.push(b);
+            }
+        }
+        while clean.last() == Some(&b'=') {
+            clean.pop();
+        }
+        let val = |b: u8| -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' | b'-' => Some(62),
+                b'/' | b'_' => Some(63),
+                _ => None,
+            }
+        };
+        let mut bytes = Vec::with_capacity((clean.len() * 3) / 4);
+        let mut i = 0;
+        while i + 1 < clean.len() {
+            let a = val(clean[i])?;
+            let b = val(clean[i + 1])?;
+            bytes.push((a << 2) | (b >> 4));
+            if i + 2 < clean.len() {
+                let c = val(clean[i + 2])?;
+                bytes.push((b << 4) | (c >> 2));
+                if i + 3 < clean.len() {
+                    let d = val(clean[i + 3])?;
+                    bytes.push((c << 6) | d);
+                }
+            }
+            i += 4;
+        }
+        String::from_utf8(bytes).ok()
+    } else {
+        // Percent-decode URL-encoded CSS
+        let mut bytes = Vec::with_capacity(payload.len());
+        let pb = payload.as_bytes();
+        let mut i = 0;
+        while i < pb.len() {
+            if pb[i] == b'%' && i + 2 < pb.len() {
+                if let Ok(v) = u8::from_str_radix(&payload[i + 1..i + 3], 16) {
+                    bytes.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            bytes.push(pb[i]);
+            i += 1;
+        }
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// Finds the matching `}` for an opening `{` at `open_idx`, respecting strings and nested `{...}`.
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// First pass over a stylesheet collecting `@keyframes <name>` blocks whose frames contain hiding CSS (X534).
+fn collect_hiding_keyframes(css: &str, out: &mut HashSet<String>) {
+    let mut i = 0usize;
+    let b = css.as_bytes();
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && b[i] != b'{' && b[i] != b';' {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let prelude = css[start..i].trim();
+        let Some(close) = find_matching_brace(css, i) else {
+            break;
+        };
+        let body = &css[i + 1..close];
+        let prel_low = prelude.to_ascii_lowercase();
+        if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
+            if let Some(name) = prelude.split_whitespace().nth(1) {
+                let name_clean = name.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+                // Inspect every keyframe step block (`to { ... }`, `100% { ... }`, etc.)
+                let mut k = 0usize;
+                let bb = body.as_bytes();
+                while k < bb.len() {
+                    if let Some(rel_open) = body[k..].find('{') {
+                        let o = k + rel_open;
+                        if let Some(c) = find_matching_brace(body, o) {
+                            let step_decls = &body[o + 1..c];
+                            let (ev, _) = eval_style_closed_grammar(step_decls);
+                            if ev.hides_self() || ev.style_color_transparent == Some(true) {
+                                out.insert(name_clean.clone());
+                                break;
+                            }
+                            k = c + 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if prel_low.starts_with("@media")
+            || prel_low.starts_with("@supports")
+            || prel_low.starts_with("@layer")
+            || prel_low.starts_with("@scope")
+        {
+            collect_hiding_keyframes(body, out);
+        }
+        i = close + 1;
+    }
+}
+
+/// Expands `:is(a, b)` and `:where(a, b)` in a single CSS selector into multiple concrete selectors (X528).
+fn expand_is_where_selectors(sel: &str) -> Vec<String> {
+    let lower = sel.to_ascii_lowercase();
+    let found = lower
+        .find(":is(")
+        .map(|p| (p, 4usize))
+        .or_else(|| lower.find(":where(").map(|p| (p, 7usize)));
+    let Some((pos, kw_len)) = found else {
+        return vec![sel.trim().to_owned()];
+    };
+    let after = &sel[pos + kw_len..];
+    let mut depth = 1usize;
+    let mut end_rel = None;
+    for (idx, ch) in after.char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                end_rel = Some(idx);
+                break;
+            }
+        }
+    }
+    let Some(end_idx) = end_rel else {
+        return vec![sel.trim().to_owned()];
+    };
+    let prefix = &sel[..pos];
+    let inner = &after[..end_idx];
+    let suffix = &after[end_idx + 1..];
+    let mut out = Vec::new();
+    for branch in split_top_level_commas(inner) {
+        let combined = format!("{prefix}{branch}{suffix}");
+        for exp in expand_is_where_selectors(&combined) {
+            if out.len() < 32 {
+                out.push(exp);
+            }
+        }
+    }
+    out
+}
+
+fn parse_compound_selector_chain(sel: &str) -> Vec<(Option<SelCombinator>, String)> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut next_comb: Option<SelCombinator> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let chars: Vec<char> = sel.trim().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' {
+            paren_depth += 1;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '[' {
+            bracket_depth += 1;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if paren_depth == 0 && bracket_depth == 0 {
+            if ch == '>' {
+                if !cur.trim().is_empty() {
+                    parts.push((next_comb.take(), cur.trim().to_owned()));
+                    cur.clear();
+                }
+                next_comb = Some(SelCombinator::Child);
+                i += 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                while i < chars.len() && chars[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < chars.len() && matches!(chars[i], '>' | '+' | '~') {
+                    continue;
+                }
+                if !cur.trim().is_empty() {
+                    parts.push((next_comb.take(), cur.trim().to_owned()));
+                    cur.clear();
+                    next_comb = Some(SelCombinator::Descendant);
+                }
+                continue;
+            }
+            if ch == '+' || ch == '~' {
+                // Treat sibling combinators conservatively by focusing on the target compound selector.
+                cur.clear();
+                next_comb = None;
+                i += 1;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        parts.push((next_comb.take(), cur.trim().to_owned()));
+    }
+    parts
+}
+
+/// Recursively parses CSS rules (unwrapping `@media`, `@supports`, `@layer`, `@scope`, and CSS nesting `&`)
+/// and extracts only rules that actually hide elements (`X525`–`X535`).
+fn parse_stylesheet_hiding_rules(
+    css: &str,
+    parent_sel: Option<&str>,
+    scope_root: Option<&str>,
+    hiding_keyframes: &HashSet<String>,
+    out_rules: &mut Vec<HidingCssRule>,
+    depth: usize,
+) {
+    if depth > 6 || out_rules.len() >= 128 {
+        return;
+    }
+    let mut i = 0usize;
+    let b = css.as_bytes();
+    let mut top_decls = String::new();
+
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut paren_d = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = Some(c);
+            } else if c == b'(' {
+                paren_d += 1;
+            } else if c == b')' {
+                paren_d = paren_d.saturating_sub(1);
+            } else if paren_d == 0 && (c == b'{' || c == b';') {
+                break;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            let rem = css[start..].trim();
+            if parent_sel.is_some() && rem.contains(':') {
+                top_decls.push_str(rem);
+                top_decls.push(';');
+            }
+            break;
+        }
+        if b[i] == b';' {
+            let stmt = css[start..i].trim();
+            if parent_sel.is_some() && !stmt.starts_with('@') {
+                top_decls.push_str(stmt);
+                top_decls.push(';');
+            }
+            i += 1;
+            continue;
+        }
+        // Found `{`
+        let prelude = css[start..i].trim();
+        let Some(close) = find_matching_brace(css, i) else {
+            break;
+        };
+        let body = &css[i + 1..close];
+        let prel_low = prelude.to_ascii_lowercase();
+
+        if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
+            // Already indexed in pass 1
+        } else if prel_low.starts_with("@media")
+            || prel_low.starts_with("@supports")
+            || prel_low.starts_with("@layer")
+        {
+            parse_stylesheet_hiding_rules(body, parent_sel, scope_root, hiding_keyframes, out_rules, depth + 1);
+        } else if prel_low.starts_with("@scope") {
+            // Extract `@scope (<root>)` selector (X533)
+            let new_scope = prelude
+                .find('(')
+                .and_then(|o| prelude[o + 1..].find(')').map(|c| prelude[o + 1..o + 1 + c].trim()));
+            parse_stylesheet_hiding_rules(
+                body,
+                parent_sel,
+                new_scope.or(scope_root),
+                hiding_keyframes,
+                out_rules,
+                depth + 1,
+            );
+        } else if !prelude.starts_with('@') {
+            // Resolve CSS nesting against parent selector (X532)
+            for raw_s in split_top_level_commas(prelude) {
+                let s = raw_s.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let resolved = match parent_sel {
+                    Some(p) => {
+                        if s.contains('&') {
+                            s.replace('&', p)
+                        } else {
+                            format!("{p} {s}")
+                        }
+                    }
+                    None => s.to_owned(),
+                };
+                parse_stylesheet_hiding_rules(
+                    body,
+                    Some(&resolved),
+                    scope_root,
+                    hiding_keyframes,
+                    out_rules,
+                    depth + 1,
+                );
+            }
+        }
+        i = close + 1;
+    }
+
+    // Evaluate top-level declarations belonging to `parent_sel`
+    if let Some(sel_raw) = parent_sel {
+        if !top_decls.trim().is_empty() {
+            let (ev, _) = eval_style_closed_grammar(&top_decls);
+            let anim_hides = ev
+                .animation_names
+                .iter()
+                .any(|n| hiding_keyframes.contains(&n.to_ascii_lowercase()));
+            let svg_fill_hide = ev.style_fill.as_deref().is_some_and(|f| {
+                extract_css_url_fragment(f).is_none()
+                    && (f == "none" || is_css_color_transparent(f))
+            }) || ev.style_fill_opacity_zero == Some(true);
+            let html_hides = ev.hides_self()
+                || ev.style_color_transparent == Some(true)
+                || anim_hides
+                || ev.style_clip_path_url_id.is_some()
+                || ev.style_mask_url_id.is_some()
+                || ev.style_filter_url_id.is_some();
+            if html_hides || svg_fill_hide {
+                let full_sel = match scope_root {
+                    Some(sc) if !sc.is_empty() => format!("{sc} {sel_raw}"),
+                    _ => sel_raw.to_owned(),
+                };
+                for expanded in expand_is_where_selectors(&full_sel) {
+                    let parts = parse_compound_selector_chain(&expanded);
+                    if !parts.is_empty() && out_rules.len() < 128 {
+                        out_rules.push(HidingCssRule {
+                            parts,
+                            important: ev.has_important_hide || anim_hides,
+                            svg_fill_only: !html_hides && svg_fill_hide,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates CSS `an+b` (`odd`, `even`, `2`, `2n+1`, `-n+3`, etc.) against a 1-based index (X529).
+fn matches_nth_expr(expr: &str, idx_1based: usize) -> bool {
+    let s: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
+    let idx = idx_1based as i64;
+    if s == "odd" {
+        return idx % 2 == 1;
+    }
+    if s == "even" {
+        return idx % 2 == 0;
+    }
+    if let Ok(b) = s.parse::<i64>() {
+        return idx == b;
+    }
+    if let Some((a_part, b_part)) = s.split_once('n') {
+        let a: i64 = match a_part {
+            "" | "+" => 1,
+            "-" => -1,
+            other => match other.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+        };
+        let b: i64 = if b_part.is_empty() {
+            0
+        } else {
+            match b_part.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            }
+        };
+        if a == 0 {
+            return idx == b;
+        }
+        let diff = idx - b;
+        diff % a == 0 && (diff / a) >= 0
+    } else {
+        false
+    }
+}
+
+/// Matches a single compound CSS selector (`span.foo#bar[data-x="1"]:nth-child(2)`) against `ElemMatchInfo`.
+fn matches_compound_selector(sel: &str, elem: &ElemMatchInfo) -> bool {
+    let s = sel.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s == "*" {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut matched_any = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'*' {
+            matched_any = true;
+            i += 1;
+        } else if b == b'.' {
+            i += 1;
+            let st = i;
+            while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                i += 1;
+            }
+            let cls = &s[st..i];
+            if cls.is_empty() || !elem.classes.iter().any(|c| c == cls) {
+                return false;
+            }
+            matched_any = true;
+        } else if b == b'#' {
+            i += 1;
+            let st = i;
+            while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                i += 1;
+            }
+            let id = &s[st..i];
+            if id.is_empty() || elem.id.as_deref() != Some(id) {
+                return false;
+            }
+            matched_any = true;
+        } else if b == b'[' {
+            let Some(rel_end) = s[i + 1..].find(']') else {
+                return false;
+            };
+            let inside = s[i + 1..i + 1 + rel_end].trim();
+            i = i + 1 + rel_end + 1;
+            if let Some((an, av)) = inside.split_once('=') {
+                let an_clean = an.trim_end_matches(|c| matches!(c, '~' | '|' | '^' | '$' | '*')).trim().to_ascii_lowercase();
+                let av_clean = av.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !elem.attrs.iter().any(|(k, v)| k == &an_clean && v.contains(av_clean)) {
+                    return false;
+                }
+            } else {
+                let an_clean = inside.to_ascii_lowercase();
+                if !elem.attrs.iter().any(|(k, _)| k == &an_clean) {
+                    return false;
+                }
+            }
+            matched_any = true;
+        } else if b == b':' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b':' {
+                // Pseudo-element (`::before`, `::after`) -> skip
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+                continue;
+            }
+            let st = i;
+            while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
+                i += 1;
+            }
+            let pname = s[st..i].to_ascii_lowercase();
+            let mut arg: Option<&str> = None;
+            if i < bytes.len() && bytes[i] == b'(' {
+                let astart = i + 1;
+                let mut d = 1usize;
+                i += 1;
+                while i < bytes.len() && d > 0 {
+                    if bytes[i] == b'(' {
+                        d += 1;
+                    } else if bytes[i] == b')' {
+                        d -= 1;
+                    }
+                    i += 1;
+                }
+                if d == 0 {
+                    arg = Some(&s[astart..i - 1]);
+                }
+            }
+            match pname.as_str() {
+                "first-child" => {
+                    if elem.child_idx_1based != 1 {
+                        return false;
+                    }
+                }
+                "last-child" => {
+                    if elem.child_idx_1based != elem.sibling_count {
+                        return false;
+                    }
+                }
+                "nth-child" => {
+                    if !arg.is_some_and(|a| matches_nth_expr(a, elem.child_idx_1based)) {
+                        return false;
+                    }
+                }
+                "nth-of-type" => {
+                    if !arg.is_some_and(|a| matches_nth_expr(a, elem.of_type_idx_1based)) {
+                        return false;
+                    }
+                }
+                "not" => {
+                    if arg.is_some_and(|a| matches_compound_selector(a, elem)) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            matched_any = true;
+        } else {
+            let st = i;
+            while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                i += 1;
+            }
+            let tag = s[st..i].to_ascii_lowercase();
+            if tag.is_empty() || elem.tag_low != tag {
+                return false;
+            }
+            matched_any = true;
+        }
+    }
+    matched_any
+}
+
+fn matches_hiding_rule(rule: &HidingCssRule, stack: &[ElemMatchInfo], ns: DomNs) -> bool {
+    if rule.svg_fill_only && ns != DomNs::Svg {
+        return false;
+    }
+    if rule.parts.is_empty() || stack.is_empty() {
+        return false;
+    }
+    let last_idx = rule.parts.len() - 1;
+    if !matches_compound_selector(&rule.parts[last_idx].1, stack.last().unwrap()) {
+        return false;
+    }
+    fn match_prefix(
+        parts: &[(Option<SelCombinator>, String)],
+        p_idx: usize,
+        stack: &[ElemMatchInfo],
+        s_idx: usize,
+    ) -> bool {
+        if p_idx == 0 {
+            return true;
+        }
+        let comb = parts[p_idx].0.as_ref().unwrap_or(&SelCombinator::Descendant);
+        let target_sel = &parts[p_idx - 1].1;
+        match comb {
+            SelCombinator::Child => {
+                s_idx > 0
+                    && matches_compound_selector(target_sel, &stack[s_idx - 1])
+                    && match_prefix(parts, p_idx - 1, stack, s_idx - 1)
+            }
+            SelCombinator::Descendant => {
+                for cand in (0..s_idx).rev() {
+                    if matches_compound_selector(target_sel, &stack[cand])
+                        && match_prefix(parts, p_idx - 1, stack, cand)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+    match_prefix(&rule.parts, last_idx, stack, stack.len() - 1)
+}
+
+/// Document-level SVG reference & `<style>`/`<link>` stylesheet index
+/// (Round 26–29: X351, X395, X443–X445, X451, X517, X525–X535, X551, X555–X559).
 #[derive(Clone, Default)]
 struct SvgDocIndex {
     path_lengths: HashMap<String, f64>,
-    valid_clip_path_ids: HashSet<String>,
+    clip_path_bboxes: HashMap<String, Option<(f64, f64, f64, f64)>>,
     valid_mask_ids: HashSet<String>,
     valid_paint_server_ids: HashSet<String>,
+    valid_filter_ids: HashSet<String>,
+    hiding_keyframes: HashSet<String>,
+    stylesheet_rules: Vec<HidingCssRule>,
+    raw_stylesheets: Vec<String>,
 }
 
-fn collect_svg_doc_index(node: &Handle, idx: &mut SvgDocIndex) {
+fn collect_svg_and_raw_styles(node: &Handle, idx: &mut SvgDocIndex) {
     if let NodeData::Element { name, attrs, .. } = &node.data {
-        if elem_ns(name.ns.as_ref()) == DomNs::Svg {
-            let local_low = (&*name.local).to_ascii_lowercase();
-            let attrs_ref = attrs.borrow();
+        let ns = elem_ns(name.ns.as_ref());
+        let local_low = (&*name.local).to_ascii_lowercase();
+        let attrs_ref = attrs.borrow();
+        if local_low == "style" && matches!(ns, DomNs::Html | DomNs::Svg) {
+            let mut css = String::new();
+            collect_dom_text_raw(node, &mut css);
+            if !css.trim().is_empty() {
+                idx.raw_stylesheets.push(css);
+            }
+        } else if ns == DomNs::Html && local_low == "link" {
+            let is_ss = dom_attr_value(&attrs_ref, "rel")
+                .is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("stylesheet")));
+            if is_ss {
+                if let Some(href) = dom_attr_value(&attrs_ref, "href") {
+                    if let Some(decoded_css) = decode_data_uri_css(&decode_html_entities(href)) {
+                        idx.raw_stylesheets.push(decoded_css);
+                    }
+                }
+            }
+        }
+        if ns == DomNs::Svg {
             if let Some(id) = dom_attr_value(&attrs_ref, "id") {
                 let trimmed = id.trim();
                 if !trimmed.is_empty() {
@@ -4283,10 +5737,14 @@ fn collect_svg_doc_index(node: &Handle, idx: &mut SvgDocIndex) {
                     if len > 1e-6 {
                         idx.path_lengths.insert(trimmed.to_string(), len);
                     }
-                    if local_low == "clippath" && svg_container_has_drawable_child(node) {
-                        idx.valid_clip_path_ids.insert(trimmed.to_string());
-                    } else if local_low == "mask" && svg_container_has_drawable_child(node) {
+                    if local_low == "clippath" {
+                        if let Some(bb) = svg_clippath_union_bbox(node) {
+                            idx.clip_path_bboxes.insert(trimmed.to_string(), bb);
+                        }
+                    } else if local_low == "mask" && svg_mask_has_bright_child(node) {
                         idx.valid_mask_ids.insert(trimmed.to_string());
+                    } else if local_low == "filter" && svg_filter_is_safe(node) {
+                        idx.valid_filter_ids.insert(trimmed.to_string());
                     } else if matches!(
                         local_low.as_str(),
                         "lineargradient" | "radialgradient" | "pattern"
@@ -4299,7 +5757,23 @@ fn collect_svg_doc_index(node: &Handle, idx: &mut SvgDocIndex) {
         }
     }
     for child in node.children.borrow().iter() {
-        collect_svg_doc_index(child, idx);
+        collect_svg_and_raw_styles(child, idx);
+    }
+}
+
+fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
+    collect_svg_and_raw_styles(root, idx);
+    let cleaned_sheets: Vec<String> = idx
+        .raw_stylesheets
+        .iter()
+        .map(|s| strip_css_comments(s))
+        .collect();
+    for css in &cleaned_sheets {
+        collect_hiding_keyframes(css, &mut idx.hiding_keyframes);
+    }
+    let kf = idx.hiding_keyframes.clone();
+    for css in &cleaned_sheets {
+        parse_stylesheet_hiding_rules(css, None, None, &kf, &mut idx.stylesheet_rules, 0);
     }
 }
 
@@ -4323,6 +5797,20 @@ struct DomHideState {
     /// True iff direct text nodes in the current element are rendered to a human user
     /// (HTML allow-by-default minus `<select>`, SVG 4-tag allowlist, MathML 8-tag allowlist).
     allow_direct_text: bool,
+    /// Direct parent's CSS `perspective: <d>` property distance in px (X494).
+    parent_perspective_px: Option<f64>,
+    /// Active 3D transform matrix propagated by `transform-style: preserve-3d` (X503).
+    preserved_3d_mat: Option<Mat4>,
+    /// True iff this element's own 3D plane is hidden (used under `preserve-3d` so children can counter-rotate, X503).
+    self_transform_hidden: bool,
+    /// Active SVG viewport bounding box `(min_x, min_y, max_x, max_y)` (X541–X543, X546, X555).
+    svg_box: Option<(f64, f64, f64, f64)>,
+    /// True iff enclosing `<svg>` explicitly set `overflow: visible`.
+    svg_overflow_visible: bool,
+    /// Active SVG `<text>` / `<tspan>` baseline `(x, y)`.
+    svg_text_xy: (f64, f64),
+    /// True iff `x`/`y`/`dx`/`dy` was explicitly set on `<text>` or `<tspan>`.
+    svg_text_xy_explicit: bool,
 }
 
 impl Default for DomHideState {
@@ -4337,6 +5825,13 @@ impl Default for DomHideState {
             math_depth: 0,
             in_svg_text: false,
             allow_direct_text: true,
+            parent_perspective_px: None,
+            preserved_3d_mat: None,
+            self_transform_hidden: false,
+            svg_box: None,
+            svg_overflow_visible: false,
+            svg_text_xy: (0.0, 0.0),
+            svg_text_xy_explicit: false,
         }
     }
 }
@@ -4346,6 +5841,7 @@ impl DomHideState {
         self.display_none
             || self.vis_hidden
             || self.html_color_transparent
+            || self.self_transform_hidden
             || (self.current_px * self.zoom) < 1.0
     }
 
@@ -4375,7 +5871,42 @@ impl DomHideState {
         svg_idx: &SvgDocIndex,
     ) -> Self {
         let local_low = local.to_ascii_lowercase();
-        let display_none = self.display_none || eval.display_none;
+        let mut display_none = self.display_none || eval.display_none;
+
+        // 3D composition across parent `perspective` property (X494) and `transform-style: preserve-3d` (X503)
+        let mut self_transform_hidden = false;
+        let mut next_preserved_3d: Option<Mat4> = None;
+        if !display_none && (self.preserved_3d_mat.is_some() || self.parent_perspective_px.is_some() || eval.transform_mat.is_some()) {
+            let mut composed = Mat4::IDENTITY;
+            let mut has_any = false;
+            if let Some(d) = self.parent_perspective_px {
+                if let Some(pm) = Mat4::perspective(d) {
+                    composed = composed.mul(pm);
+                    has_any = true;
+                }
+            }
+            if let Some(pm3) = self.preserved_3d_mat {
+                composed = composed.mul(pm3);
+                has_any = true;
+            }
+            if let Some(cm) = eval.transform_mat {
+                composed = composed.mul(cm);
+                has_any = true;
+            }
+            if has_any {
+                let hides_now = composed.hides_plane(eval.backface_hidden);
+                if eval.preserve_3d {
+                    self_transform_hidden = hides_now;
+                    next_preserved_3d = Some(composed);
+                } else if hides_now {
+                    display_none = true;
+                }
+            }
+        } else if !display_none && eval.transform_hides_alone {
+            display_none = true;
+        }
+        let next_parent_perspective_px = eval.perspective_prop_px;
+
         let vis_hidden = if display_none {
             true
         } else {
@@ -4384,7 +5915,6 @@ impl DomHideState {
         let html_color_transparent = if display_none {
             true
         } else if ns == DomNs::Svg {
-            // In SVG, `color:transparent` does NOT hide text unless `fill="currentColor"` (handled in dom_elem_eval_hiding_ns).
             false
         } else {
             eval.style_color_transparent
@@ -4413,7 +5943,6 @@ impl DomHideState {
                     (base * k).max(0.0)
                 }
                 CssFontSizeSpec::Viewport(k) => {
-                    // Viewport units NEVER unhide an already-hidden (`< 1px`) ancestor (X306).
                     if (self.current_px * self.zoom) < 1.0 {
                         0.0
                     } else {
@@ -4428,7 +5957,6 @@ impl DomHideState {
             }
         };
 
-        // MathML `scriptlevel` attribute scales computed font-size by `0.71^(delta)` when set directly.
         if !display_none && ns == DomNs::MathMl && eval.math_depth_delta.is_some() {
             let delta = next_math_depth.saturating_sub(self.math_depth);
             if delta != 0 {
@@ -4452,6 +5980,87 @@ impl DomHideState {
             self.root_px
         };
 
+        // SVG viewport box & text baseline tracking (X541, X542, X543, X546, X555)
+        let mut svg_box = self.svg_box;
+        let mut svg_overflow_visible = self.svg_overflow_visible;
+        let mut svg_text_xy = self.svg_text_xy;
+        let mut svg_text_xy_explicit = self.svg_text_xy_explicit;
+
+        if ns == DomNs::Svg && local_low == "svg" {
+            let w = dom_attr_value(attrs, "width").and_then(parse_svg_length_px);
+            let h = dom_attr_value(attrs, "height").and_then(parse_svg_length_px);
+            svg_overflow_visible = eval.overflow_visible
+                || dom_attr_value(attrs, "overflow")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("visible"));
+            if let Some(vb) = dom_attr_value(attrs, "viewBox") {
+                let nums: Vec<f64> = vb
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|t| !t.is_empty())
+                    .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                    svg_box = Some((nums[0], nums[1], nums[0] + nums[2], nums[1] + nums[3]));
+                }
+            } else {
+                svg_box = Some((0.0, 0.0, w.unwrap_or(300.0), h.unwrap_or(150.0)));
+            }
+        }
+
+        if ns == DomNs::Svg && (local_low == "text" || local_low == "tspan") {
+            let ax = dom_attr_value(attrs, "x").and_then(parse_svg_length_px);
+            let ay = dom_attr_value(attrs, "y").and_then(parse_svg_length_px);
+            let adx = dom_attr_value(attrs, "dx").and_then(parse_svg_length_px);
+            let ady = dom_attr_value(attrs, "dy").and_then(parse_svg_length_px);
+            let base_x = if local_low == "text" { 0.0 } else { self.svg_text_xy.0 };
+            let base_y = if local_low == "text" { 0.0 } else { self.svg_text_xy.1 };
+            let nx = ax.unwrap_or(base_x) + adx.unwrap_or(0.0);
+            let ny = ay.unwrap_or(base_y) + ady.unwrap_or(0.0);
+            svg_text_xy = (nx, ny);
+            let explicit_now = ax.is_some() || ay.is_some() || adx.is_some() || ady.is_some();
+            svg_text_xy_explicit = if local_low == "text" {
+                explicit_now
+            } else {
+                self.svg_text_xy_explicit || explicit_now
+            };
+
+            // Check SVG viewport clipping (X541 x >= box width, X542 negative y, X543 viewBox off-target, X546 tspan dy)
+            if !display_none && !svg_overflow_visible {
+                if let Some((vx0, vy0, vx1, vy1)) = svg_box {
+                    let anchor = dom_attr_value(attrs, "text-anchor")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let right_clip = anchor != "end" && anchor != "middle" && nx >= vx1;
+                    let left_clip = vx0 > 0.0 && nx < vx0 - 200.0;
+                    let top_clip = (explicit_now || vy0 > 0.0) && ny <= vy0 - 1.0;
+                    let bottom_clip = (ny - next_px * 1.5) >= vy1;
+                    if right_clip || left_clip || top_clip || bottom_clip {
+                        display_none = true;
+                    }
+                }
+            }
+
+            // Check `<clipPath>` non-overlap against text position & SVG box (X555)
+            if !display_none {
+                let cp_id_opt = eval.style_clip_path_url_id.clone().or_else(|| {
+                    dom_attr_value(attrs, "clip-path")
+                        .and_then(|cp| extract_css_url_fragment(&decode_html_entities(cp)))
+                        .map(|(id, _)| id)
+                });
+                if let Some(cp_id) = cp_id_opt {
+                    if let Some(Some((cx0, cy0, cx1, cy1))) = svg_idx.clip_path_bboxes.get(&cp_id) {
+                        let out_of_svg = svg_box.is_some_and(|(vx0, vy0, vx1, vy1)| {
+                            *cx1 <= vx0 || *cx0 >= vx1 || *cy1 <= vy0 || *cy0 >= vy1
+                        });
+                        let misses_text = svg_text_xy_explicit
+                            && (*cx1 <= nx || *cy1 <= ny - 2.0 * next_px || *cy0 >= ny + next_px);
+                        if out_of_svg || misses_text {
+                            display_none = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let (in_svg_text, allow_direct_text) = match ns {
             DomNs::Html => (false, local_low != "select"),
             DomNs::Svg => {
@@ -4460,8 +6069,6 @@ impl DomHideState {
                 } else if local_low == "tspan" || local_low == "a" {
                     (self.in_svg_text, self.in_svg_text)
                 } else if local_low == "textpath" {
-                    // X351 / X395 / X451: `<textPath href="#id" startOffset="...">` renders ONLY
-                    // when `#id` exists with non-zero length AND `startOffset` stays within path length.
                     let target_len = dom_attr_value(attrs, "href")
                         .or_else(|| dom_attr_value(attrs, "xlink:href"))
                         .and_then(|v| v.trim().strip_prefix('#'))
@@ -4512,21 +6119,24 @@ impl DomHideState {
             math_depth: next_math_depth,
             in_svg_text,
             allow_direct_text,
+            parent_perspective_px: next_parent_perspective_px,
+            preserved_3d_mat: next_preserved_3d,
+            self_transform_hidden,
+            svg_box,
+            svg_overflow_visible,
+            svg_text_xy,
+            svg_text_xy_explicit,
         }
     }
 }
 
-/// Evaluates element-level hiding across HTML, SVG, and MathML namespaces against the
-/// Chrome 159 oracle (`v0.4.9`). Returns `(CssElementEval, is_structural_only)`:
-/// - `is_structural_only = true` for container-level UA hiding (`<canvas>`, `<svg><defs>`,
-///   closed `<dialog>`, etc.) so empty benign containers (`<canvas></canvas>`, `<defs><marker/></defs>`)
-///   do NOT false-positive unless they actually hide non-whitespace text!
 fn dom_elem_eval_hiding_ns(
     ns: DomNs,
     local: &str,
     attrs: &[html5ever::Attribute],
     strip_hidden_attr: bool,
     svg_idx: &SvgDocIndex,
+    elem_stack: &[ElemMatchInfo],
 ) -> (CssElementEval, bool /* is_explicit_hide */) {
     let local_low = local.to_ascii_lowercase();
     let mut first_style: Option<&str> = None;
@@ -4553,9 +6163,9 @@ fn dom_elem_eval_hiding_ns(
         .unwrap_or((CssElementEval::default(), false));
     let mut explicit_hide = eval.hides_self();
 
-    // Shared CSS `clip-path: url(#id)` (X443) and `mask: url(#id)` (X444) empty-target checks.
+    // Shared CSS `clip-path: url(#id)` (X443), `mask: url(#id)` (X444/X556), and `filter: url(#id)` (X517/X557-X559)
     if let Some(ref cp_id) = eval.style_clip_path_url_id {
-        if !svg_idx.valid_clip_path_ids.contains(cp_id) {
+        if !svg_idx.clip_path_bboxes.contains_key(cp_id) {
             eval.display_none = true;
             explicit_hide = true;
         }
@@ -4564,6 +6174,33 @@ fn dom_elem_eval_hiding_ns(
         if !svg_idx.valid_mask_ids.contains(mask_id) {
             eval.display_none = true;
             explicit_hide = true;
+        }
+    }
+    if let Some(ref flt_id) = eval.style_filter_url_id {
+        if !svg_idx.valid_filter_ids.contains(flt_id) {
+            eval.display_none = true;
+            explicit_hide = true;
+        }
+    }
+    // Inline `animation` referencing a hiding `@keyframes` (X534)
+    if eval
+        .animation_names
+        .iter()
+        .any(|n| svg_idx.hiding_keyframes.contains(&n.to_ascii_lowercase()))
+    {
+        eval.display_none = true;
+        explicit_hide = true;
+    }
+    // Stylesheet rules from `<style>` and `<link rel="stylesheet" href="data:...">` (X525–X535)
+    if !svg_idx.stylesheet_rules.is_empty() && !elem_stack.is_empty() {
+        for rule in &svg_idx.stylesheet_rules {
+            if matches_hiding_rule(rule, elem_stack, ns)
+                && (rule.important || !sets_visible_display)
+            {
+                eval.display_none = true;
+                explicit_hide = true;
+                break;
+            }
         }
     }
 
@@ -4745,7 +6382,15 @@ fn dom_elem_eval_hiding_ns(
                 let sl = decode_html_entities(st).trim().to_ascii_lowercase();
                 !sl.is_empty() && sl != "none" && !is_css_color_transparent(&sl)
             });
-            let has_visible_stroke = eval.style_stroke_visible.unwrap_or(attr_visible_stroke);
+            let attr_stroke_zero = dom_attr_value(attrs, "stroke-width")
+                .and_then(parse_svg_length_px)
+                .is_some_and(|w| w <= 0.0)
+                || dom_attr_value(attrs, "stroke-opacity")
+                    .and_then(|o| parse_css_number_or_pct(&decode_html_entities(o)))
+                    .is_some_and(|v| v < 0.01);
+            let stroke_zero = eval.style_stroke_zero.unwrap_or(attr_stroke_zero);
+            let has_visible_stroke =
+                eval.style_stroke_visible.unwrap_or(attr_visible_stroke) && !stroke_zero;
             if !has_visible_stroke {
                 // Inline `style="fill: ..."` (X456) overrides presentation attribute `fill="..."` (X445/X455).
                 let eff_fill: Option<String> = eval.style_fill.clone().or_else(|| {
@@ -4753,21 +6398,21 @@ fn dom_elem_eval_hiding_ns(
                         .map(|f| decode_html_entities(f).trim().to_ascii_lowercase())
                 });
                 if let Some(fl) = eff_fill {
-                    if fl == "none" || is_css_color_transparent(&fl) {
+                    if let Some((ref_id, fallback)) = extract_css_url_fragment(&fl) {
+                        let fallback_visible = !fallback.is_empty()
+                            && fallback != "none"
+                            && !is_css_color_transparent(&fallback);
+                        if !fallback_visible && !svg_idx.valid_paint_server_ids.contains(&ref_id) {
+                            eval.display_none = true;
+                            explicit_hide = true;
+                        }
+                    } else if fl == "none" || is_css_color_transparent(&fl) {
                         eval.display_none = true;
                         explicit_hide = true;
                     } else if fl == "currentcolor" {
                         let attr_color_trans = dom_attr_value(attrs, "color")
                             .is_some_and(|c| is_css_color_transparent(&decode_html_entities(c)));
                         if attr_color_trans || eval.style_color_transparent == Some(true) {
-                            eval.display_none = true;
-                            explicit_hide = true;
-                        }
-                    } else if let Some((ref_id, fallback)) = extract_css_url_fragment(&fl) {
-                        let fallback_visible = !fallback.is_empty()
-                            && fallback != "none"
-                            && !is_css_color_transparent(&fallback);
-                        if !fallback_visible && !svg_idx.valid_paint_server_ids.contains(&ref_id) {
                             eval.display_none = true;
                             explicit_hide = true;
                         }
@@ -4794,7 +6439,7 @@ fn dom_elem_eval_hiding_ns(
                         eval.display_none = true;
                         explicit_hide = true;
                     } else if let Some((cp_id, _)) = extract_css_url_fragment(&dec) {
-                        if !svg_idx.valid_clip_path_ids.contains(&cp_id) {
+                        if !svg_idx.clip_path_bboxes.contains_key(&cp_id) {
                             eval.display_none = true;
                             explicit_hide = true;
                         }
@@ -4812,10 +6457,18 @@ fn dom_elem_eval_hiding_ns(
                     }
                 }
             }
-            if let Some(fl) = dom_attr_value(attrs, "filter") {
-                if css_filter_hides(&decode_html_entities(fl)) {
-                    eval.display_none = true;
-                    explicit_hide = true;
+            if eval.style_filter_url_id.is_none() {
+                if let Some(fl) = dom_attr_value(attrs, "filter") {
+                    let dec = decode_html_entities(fl);
+                    if css_filter_hides(&dec) {
+                        eval.display_none = true;
+                        explicit_hide = true;
+                    } else if let Some((flt_id, _)) = extract_css_url_fragment(&dec) {
+                        if !svg_idx.valid_filter_ids.contains(&flt_id) {
+                            eval.display_none = true;
+                            explicit_hide = true;
+                        }
+                    }
                 }
             }
             for coord_attr in ["x", "y", "dx", "dy"] {
@@ -5115,6 +6768,43 @@ fn push_block_sep(buf: &mut String) {
     }
 }
 
+fn build_elem_match_info(
+    local_low: &str,
+    attrs: &[html5ever::Attribute],
+    child_idx_1based: usize,
+    sibling_count: usize,
+    of_type_idx_1based: usize,
+) -> ElemMatchInfo {
+    let id = dom_attr_value(attrs, "id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let classes: Vec<String> = dom_attr_value(attrs, "class")
+        .map(|c| c.split_whitespace().map(|w| w.to_owned()).collect())
+        .unwrap_or_default();
+    let mut attr_pairs = Vec::new();
+    for a in attrs {
+        let k: &str = a.name.local.as_ref();
+        attr_pairs.push((k.to_ascii_lowercase(), a.value.to_string()));
+    }
+    ElemMatchInfo {
+        tag_low: local_low.to_owned(),
+        id,
+        classes,
+        attrs: attr_pairs,
+        child_idx_1based,
+        sibling_count,
+        of_type_idx_1based,
+    }
+}
+
+fn count_element_children(node: &Handle) -> usize {
+    node.children
+        .borrow()
+        .iter()
+        .filter(|c| matches!(&c.data, NodeData::Element { .. }))
+        .count()
+}
+
 fn walk_dom_snapshot(
     node: &Handle,
     state: DomHideState,
@@ -5122,6 +6812,8 @@ fn walk_dom_snapshot(
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
     svg_idx: &SvgDocIndex,
+    elem_stack: &mut Vec<ElemMatchInfo>,
+    sibling_meta: (usize, usize, usize),
     snap: &mut Html5DomSnapshot,
 ) {
     match &node.data {
@@ -5148,10 +6840,32 @@ fn walk_dom_snapshot(
                 return;
             }
 
-            let (eval, explicit_hide) =
-                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let pushed_stack = !svg_idx.stylesheet_rules.is_empty();
+            if pushed_stack {
+                elem_stack.push(build_elem_match_info(
+                    &local_low,
+                    &attrs_ref,
+                    sibling_meta.0,
+                    sibling_meta.1,
+                    sibling_meta.2,
+                ));
+            }
+
+            let (eval, explicit_hide) = dom_elem_eval_hiding_ns(
+                ns,
+                local,
+                &attrs_ref,
+                strip_hidden_attr,
+                svg_idx,
+                elem_stack,
+            );
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
-            if explicit_hide && !in_non_rendered {
+            let cancelled_3d = state.preserved_3d_mat.is_some()
+                && eval.transform_hides_alone
+                && !next_state.is_hidden()
+                && !eval.display_none
+                && eval.vis_hidden != Some(true);
+            if explicit_hide && !cancelled_3d && !in_non_rendered {
                 snap.has_hidden_element = true;
             }
             let next_non_rendered =
@@ -5177,10 +6891,14 @@ fn walk_dom_snapshot(
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
+                    elem_stack,
+                    (1, 1, 1),
                     snap,
                 );
             }
 
+            let total_elem_children = if pushed_stack { count_element_children(node) } else { 0 };
+            let mut type_counts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
                 let cstate = child_state_for_parent(
@@ -5191,8 +6909,15 @@ fn walk_dom_snapshot(
                     elem_child_idx,
                     shadow_hides_light,
                 );
-                if matches!(&child.data, NodeData::Element { .. }) {
+                let mut child_meta = (1usize, 1usize, 1usize);
+                if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
+                    if pushed_stack {
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        let tcnt = type_counts.entry(clow).or_insert(0);
+                        *tcnt += 1;
+                        child_meta = (elem_child_idx, total_elem_children, *tcnt);
+                    }
                 }
                 walk_dom_snapshot(
                     child,
@@ -5201,11 +6926,16 @@ fn walk_dom_snapshot(
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
+                    elem_stack,
+                    child_meta,
                     snap,
                 );
             }
             if is_sep && !next_state.is_hidden() && !next_non_rendered {
                 push_block_sep(&mut snap.visible_text);
+            }
+            if pushed_stack {
+                elem_stack.pop();
             }
         }
         NodeData::Comment { contents } => {
@@ -5228,7 +6958,24 @@ fn walk_dom_snapshot(
             }
         }
         _ => {
+            let total_elem_children = if !svg_idx.stylesheet_rules.is_empty() {
+                count_element_children(node)
+            } else {
+                0
+            };
+            let mut type_counts: HashMap<String, usize> = HashMap::new();
+            let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
+                let mut child_meta = (1usize, 1usize, 1usize);
+                if let NodeData::Element { name: cname, .. } = &child.data {
+                    elem_child_idx += 1;
+                    if !svg_idx.stylesheet_rules.is_empty() {
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        let tcnt = type_counts.entry(clow).or_insert(0);
+                        *tcnt += 1;
+                        child_meta = (elem_child_idx, total_elem_children, *tcnt);
+                    }
+                }
                 walk_dom_snapshot(
                     child,
                     state,
@@ -5236,6 +6983,8 @@ fn walk_dom_snapshot(
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
+                    elem_stack,
+                    child_meta,
                     snap,
                 );
             }
@@ -5255,6 +7004,7 @@ fn inspect_html5_dom(
         has_hidden_element: false,
         has_comment: false,
     };
+    let mut elem_stack = Vec::new();
     walk_dom_snapshot(
         root,
         DomHideState::default(),
@@ -5262,6 +7012,8 @@ fn inspect_html5_dom(
         strip_hidden_attr,
         strict_strip_all_joiners,
         &svg_idx,
+        &mut elem_stack,
+        (1, 1, 1),
         &mut snap,
     );
     while snap.visible_text.ends_with(' ') {
@@ -5362,6 +7114,32 @@ fn render_dom_node_markdown(
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
     svg_idx: &SvgDocIndex,
+    elem_stack: &mut Vec<ElemMatchInfo>,
+    sibling_meta: (usize, usize, usize),
+    out: &mut String,
+) {
+    let prev_stack_len = elem_stack.len();
+    render_dom_node_markdown_inner(
+        node,
+        state,
+        strip_hidden_attr,
+        strip_script_style_comments,
+        svg_idx,
+        elem_stack,
+        sibling_meta,
+        out,
+    );
+    elem_stack.truncate(prev_stack_len);
+}
+
+fn render_dom_node_markdown_inner(
+    node: &Handle,
+    state: DomHideState,
+    strip_hidden_attr: bool,
+    strip_script_style_comments: bool,
+    svg_idx: &SvgDocIndex,
+    elem_stack: &mut Vec<ElemMatchInfo>,
+    sibling_meta: (usize, usize, usize),
     out: &mut String,
 ) {
     match &node.data {
@@ -5379,30 +7157,52 @@ fn render_dom_node_markdown(
             if ns == DomNs::Html && local_low == "template" {
                 return;
             }
-            let (eval, _) =
-                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let pushed_stack = !svg_idx.stylesheet_rules.is_empty();
+            if pushed_stack {
+                elem_stack.push(build_elem_match_info(
+                    &local_low,
+                    &attrs_ref,
+                    sibling_meta.0,
+                    sibling_meta.1,
+                    sibling_meta.2,
+                ));
+            }
+            let (eval, _) = dom_elem_eval_hiding_ns(
+                ns,
+                local,
+                &attrs_ref,
+                strip_hidden_attr,
+                svg_idx,
+                elem_stack,
+            );
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none {
                 return;
             }
-            if next_state.is_hidden() {
-                // Inheritable hide (`visibility:hidden`, `font-size:0`, `color:transparent`, `mphantom`):
-                // suppress own formatting and text, but recurse so explicitly unhidden descendants still render!
-                if is_dom_preserved_non_rendered_html(ns, &local_low) {
-                    return;
-                }
+            let render_children = |target_state: DomHideState,
+                                   elem_stack: &mut Vec<ElemMatchInfo>,
+                                   shadow_hides: bool,
+                                   dst: &mut String| {
+                let total_c = if pushed_stack { count_element_children(node) } else { 0 };
+                let mut tcounts: HashMap<String, usize> = HashMap::new();
                 let mut elem_child_idx = 0usize;
                 for child in node.children.borrow().iter() {
                     let cstate = child_state_for_parent(
                         ns,
                         &local_low,
-                        next_state,
+                        target_state,
                         child,
                         elem_child_idx,
-                        false,
+                        shadow_hides,
                     );
-                    if matches!(&child.data, NodeData::Element { .. }) {
+                    let mut cm = (1, 1, 1);
+                    if let NodeData::Element { name: cname, .. } = &child.data {
                         elem_child_idx += 1;
+                        if pushed_stack {
+                            let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                            *tc += 1;
+                            cm = (elem_child_idx, total_c, *tc);
+                        }
                     }
                     render_dom_node_markdown(
                         child,
@@ -5410,9 +7210,17 @@ fn render_dom_node_markdown(
                         strip_hidden_attr,
                         strip_script_style_comments,
                         svg_idx,
-                        out,
+                        elem_stack,
+                        cm,
+                        dst,
                     );
                 }
+            };
+            if next_state.is_hidden() {
+                if is_dom_preserved_non_rendered_html(ns, &local_low) {
+                    return;
+                }
+                render_children(next_state, elem_stack, false, out);
                 return;
             }
             if ns == DomNs::Html && local_low == "br" {
@@ -5441,16 +7249,7 @@ fn render_dom_node_markdown(
             if ns == DomNs::Html && local_low == "a" {
                 let href = dom_attr_value(&attrs_ref, "href").unwrap_or("");
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 if !href.is_empty() && !inner.is_empty() {
                     out.push('[');
                     out.push_str(&inner);
@@ -5464,16 +7263,7 @@ fn render_dom_node_markdown(
             }
             if ns == DomNs::Html && matches!(local_low.as_str(), "strong" | "b") {
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 if !inner.trim().is_empty() && !inner.contains('\n') {
                     out.push_str("**");
                     out.push_str(&inner);
@@ -5485,16 +7275,7 @@ fn render_dom_node_markdown(
             }
             if ns == DomNs::Html && matches!(local_low.as_str(), "em" | "i") {
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 if !inner.trim().is_empty() && !inner.contains('\n') {
                     out.push('*');
                     out.push_str(&inner);
@@ -5507,16 +7288,7 @@ fn render_dom_node_markdown(
             if ns == DomNs::Html && matches!(local_low.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
                 let level = (local_low.as_bytes()[1] - b'0') as usize;
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 let trimmed = inner.trim();
                 if !trimmed.is_empty() {
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -5533,16 +7305,7 @@ fn render_dom_node_markdown(
             }
             if ns == DomNs::Html && local_low == "li" {
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 let trimmed = inner.trim();
                 if !trimmed.is_empty() {
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -5556,16 +7319,7 @@ fn render_dom_node_markdown(
             }
             if ns == DomNs::Html && local_low == "blockquote" {
                 let mut inner = String::new();
-                for child in node.children.borrow().iter() {
-                    render_dom_node_markdown(
-                        child,
-                        next_state,
-                        strip_hidden_attr,
-                        strip_script_style_comments,
-                        svg_idx,
-                        &mut inner,
-                    );
-                }
+                render_children(next_state, elem_stack, false, &mut inner);
                 let trimmed = inner.trim();
                 if !trimmed.is_empty() {
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -5580,6 +7334,10 @@ fn render_dom_node_markdown(
                 return;
             }
             if ns == DomNs::Html && (local_low == "script" || local_low == "style") {
+                // Omit `<style>` when stylesheets contain hiding rules (X525–X535) so recovery output is clean!
+                if local_low == "style" && !svg_idx.stylesheet_rules.is_empty() {
+                    return;
+                }
                 let mut body = String::new();
                 collect_dom_text_raw(node, &mut body);
                 let final_body = if strip_script_style_comments {
@@ -5665,31 +7423,12 @@ fn render_dom_node_markdown(
                     strip_hidden_attr,
                     strip_script_style_comments,
                     svg_idx,
+                    elem_stack,
+                    (1, 1, 1),
                     out,
                 );
             }
-            let mut elem_child_idx = 0usize;
-            for child in node.children.borrow().iter() {
-                let cstate = child_state_for_parent(
-                    ns,
-                    &local_low,
-                    next_state,
-                    child,
-                    elem_child_idx,
-                    shadow_hides_light,
-                );
-                if matches!(&child.data, NodeData::Element { .. }) {
-                    elem_child_idx += 1;
-                }
-                render_dom_node_markdown(
-                    child,
-                    cstate,
-                    strip_hidden_attr,
-                    strip_script_style_comments,
-                    svg_idx,
-                    out,
-                );
-            }
+            render_children(next_state, elem_stack, shadow_hides_light, out);
             if is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             } else if ns == DomNs::Html
@@ -5701,13 +7440,28 @@ fn render_dom_node_markdown(
             }
         }
         _ => {
+            let need_meta = !svg_idx.stylesheet_rules.is_empty();
+            let total_c = if need_meta { count_element_children(node) } else { 0 };
+            let mut tcounts: HashMap<String, usize> = HashMap::new();
+            let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
+                let mut cm = (1, 1, 1);
+                if let NodeData::Element { name: cname, .. } = &child.data {
+                    elem_child_idx += 1;
+                    if need_meta {
+                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        *tc += 1;
+                        cm = (elem_child_idx, total_c, *tc);
+                    }
+                }
                 render_dom_node_markdown(
                     child,
                     state,
                     strip_hidden_attr,
                     strip_script_style_comments,
                     svg_idx,
+                    elem_stack,
+                    cm,
                     out,
                 );
             }
@@ -5720,8 +7474,11 @@ fn render_dom_node_plain(
     state: DomHideState,
     strip_hidden_attr: bool,
     svg_idx: &SvgDocIndex,
+    elem_stack: &mut Vec<ElemMatchInfo>,
+    sibling_meta: (usize, usize, usize),
     out: &mut String,
 ) {
+    let prev_len = elem_stack.len();
     match &node.data {
         NodeData::Comment { .. } => {}
         NodeData::Text { contents } => {
@@ -5737,10 +7494,27 @@ fn render_dom_node_plain(
             if ns == DomNs::Html && local_low == "template" {
                 return;
             }
-            let (eval, _) =
-                dom_elem_eval_hiding_ns(ns, local, &attrs_ref, strip_hidden_attr, svg_idx);
+            let pushed_stack = !svg_idx.stylesheet_rules.is_empty();
+            if pushed_stack {
+                elem_stack.push(build_elem_match_info(
+                    &local_low,
+                    &attrs_ref,
+                    sibling_meta.0,
+                    sibling_meta.1,
+                    sibling_meta.2,
+                ));
+            }
+            let (eval, _) = dom_elem_eval_hiding_ns(
+                ns,
+                local,
+                &attrs_ref,
+                strip_hidden_attr,
+                svg_idx,
+                elem_stack,
+            );
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none || is_dom_preserved_non_rendered_html(ns, &local_low) {
+                elem_stack.truncate(prev_len);
                 return;
             }
             let is_block = ns == DomNs::Html && (is_dom_block_tag(&local_low) || local_low == "br");
@@ -5754,8 +7528,10 @@ fn render_dom_node_plain(
             };
             let shadow_hides_light = shadow.as_ref().is_some_and(|(_, has_slot)| !has_slot);
             if let Some((ref tc, _)) = shadow {
-                render_dom_node_plain(tc, next_state, strip_hidden_attr, svg_idx, out);
+                render_dom_node_plain(tc, next_state, strip_hidden_attr, svg_idx, elem_stack, (1, 1, 1), out);
             }
+            let total_c = if pushed_stack { count_element_children(node) } else { 0 };
+            let mut tcounts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
                 let cstate = child_state_for_parent(
@@ -5766,21 +7542,41 @@ fn render_dom_node_plain(
                     elem_child_idx,
                     shadow_hides_light,
                 );
-                if matches!(&child.data, NodeData::Element { .. }) {
+                let mut cm = (1, 1, 1);
+                if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
+                    if pushed_stack {
+                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        *tc += 1;
+                        cm = (elem_child_idx, total_c, *tc);
+                    }
                 }
-                render_dom_node_plain(child, cstate, strip_hidden_attr, svg_idx, out);
+                render_dom_node_plain(child, cstate, strip_hidden_attr, svg_idx, elem_stack, cm, out);
             }
             if !next_state.is_hidden() && is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
         }
         _ => {
+            let need_meta = !svg_idx.stylesheet_rules.is_empty();
+            let total_c = if need_meta { count_element_children(node) } else { 0 };
+            let mut tcounts: HashMap<String, usize> = HashMap::new();
+            let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
-                render_dom_node_plain(child, state, strip_hidden_attr, svg_idx, out);
+                let mut cm = (1, 1, 1);
+                if let NodeData::Element { name: cname, .. } = &child.data {
+                    elem_child_idx += 1;
+                    if need_meta {
+                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        *tc += 1;
+                        cm = (elem_child_idx, total_c, *tc);
+                    }
+                }
+                render_dom_node_plain(child, state, strip_hidden_attr, svg_idx, elem_stack, cm, out);
             }
         }
     }
+    elem_stack.truncate(prev_len);
 }
 
 /// Finds the largest byte offset `prefix_end` in `pass1` strictly before the first hidden HTML,
@@ -5815,6 +7611,8 @@ fn find_safe_untouched_prefix_end(
                                 tlow.as_str(),
                                 "svg"
                                     | "math"
+                                    | "style"
+                                    | "link"
                                     | "rp"
                                     | "datalist"
                                     | "canvas"
@@ -5843,6 +7641,9 @@ fn find_safe_untouched_prefix_end(
                                 e.style_color_transparent == Some(true)
                                     || e.style_clip_path_url_id.is_some()
                                     || e.style_mask_url_id.is_some()
+                                    || e.style_filter_url_id.is_some()
+                                    || e.perspective_prop_px.is_some()
+                                    || e.preserve_3d
                             })
                             || is_element_hidden(t.first_style, t.first_hidden, strip_hidden_attr)
                     }
@@ -5905,30 +7706,39 @@ fn recover_with_markdown_fidelity(
 ) -> Option<(String, usize)> {
     let mut orig_svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
-    let prefix_end =
-        find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners);
+    let prefix_end = if !orig_svg_idx.stylesheet_rules.is_empty() {
+        0
+    } else {
+        find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners)
+    };
     let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
         let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
         let mut tail_svg_idx = orig_svg_idx.clone();
         collect_svg_doc_index(&tail_dom.document, &mut tail_svg_idx);
         let mut tail_out = String::new();
+        let mut tail_stack = Vec::new();
         render_dom_node_markdown(
             &tail_dom.document,
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
             &tail_svg_idx,
+            &mut tail_stack,
+            (1, 1, 1),
             &mut tail_out,
         );
         format!("{}{}", &pass1[..prefix_end], tail_out)
     } else {
         let mut full_out = String::new();
+        let mut full_stack = Vec::new();
         render_dom_node_markdown(
             &orig_dom.document,
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
             &orig_svg_idx,
+            &mut full_stack,
+            (1, 1, 1),
             &mut full_out,
         );
         full_out
@@ -5947,11 +7757,14 @@ fn recover_with_markdown_fidelity(
     }
 
     let mut plain = String::new();
+    let mut plain_stack = Vec::new();
     render_dom_node_plain(
         &orig_dom.document,
         DomHideState::default(),
         strip_hidden_attr,
         &orig_svg_idx,
+        &mut plain_stack,
+        (1, 1, 1),
         &mut plain,
     );
     let (plain_clean, plain_inv) =
