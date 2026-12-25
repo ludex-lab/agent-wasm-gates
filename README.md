@@ -23,10 +23,36 @@ agent-wasm-gates/
 │   ├── boundary-guard/           # @yeoul/boundary-guard (tool.before_execute + model.after_response privacy & leak guard)
 │   └── output-hygiene-guard/     # @yeoul/output-hygiene-guard (model.after_response — empty/control-token/Korean Hanja hygiene)
 ├── runner/                       # agent-wasm-gate: air-gapped stdin/stdout wasmtime CLI runner
+├── adapters/                     # Drop-in host integrations (Claude Code, Codex CLI, zero-dep Python)
+├── scripts/                      # Reproducible builds, verification, and executable skill-intake demo
+├── docs/                         # Architecture & Threat Model documentation
 ├── fixtures/                     # Deterministic cross-OS verification fixtures
 ├── ledger/                       # Cross-village / cross-OS bit-identical verification ledger
 └── SHA256SUMS.txt                # Pin file for release .wasm binaries and shared fixtures
 ```
+
+## Quick Start (60 Seconds)
+
+```bash
+# 1. Build the air-gapped WASI runner (or download release binaries)
+cargo build --release --manifest-path runner/Cargo.toml --locked
+
+# 2. Verify all 6 WASM gates & fixtures against SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt
+
+# 3. Run the 3-scenario demo (Base64 SKILL.md attack deny · benign allow · hidden-HTML IPI strip)
+bash scripts/demo-skill-intake.sh
+
+# 4. Run the zero-dependency Python client test suite
+python3 -B -m unittest discover -s adapters/python
+```
+
+### Host Integrations & Docs
+
+- **Claude Code hooks:** Copy [adapters/claude-code/settings.snippet.json](adapters/claude-code/settings.snippet.json) into `.claude/settings.json` and point it to [adapters/claude-code/hook.sh](adapters/claude-code/hook.sh).
+- **Codex CLI / Shell wrappers:** Invoke [adapters/codex-cli/hook.sh](adapters/codex-cli/hook.sh) on `tool.before_execute`, `tool.after_execute`, or `model.after_response`.
+- **Python 3 SDK (stdlib-only):** Import `WasmGateClient` from [adapters/python/wasm_gate_client.py](adapters/python/wasm_gate_client.py) (supports `--sha256`, `--precompile`, and `--cache-readonly --cwasm-sha256`).
+- **Deep dives:** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
 ## Contributing (Branch & PR Convention)
 

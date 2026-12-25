@@ -1,0 +1,69 @@
+# Architecture: Immune-System Governance Gates (`agent-wasm-gates`)
+
+`agent-wasm-gates` treats AI agent security as a **deterministic, air-gapped immune layer** positioned *outside* the probabilistic LLM loop. Instead of asking a second LLM to judge whether untrusted text is safe (which adds cost, latency, and a second prompt-injection surface), every tool call, external document, skill file, and outbound response passes through small, hash-pinned WebAssembly gates with zero host privileges.
+
+## 1. Layered Execution Model
+
+```text
+  Agent / Host Runtime (Claude Code · Codex CLI · Python · sakanacode-core · AI OS Kernel)
+         │
+         │  JSON envelope (stdin/stdout CLI)  OR  direct wasmi call (import-0 core WASM)
+         ▼
+  ┌──────────────────────────────────────────────────────────────────────────────┐
+  │  agent-wasm-gate (Capability-Zero WASI Preview 2 Runner, wasmtime)           │
+  │  • 0 network sockets   • 0 preopened directories   • 0 inherited env vars    │
+  │  • Mandatory SHA-256 pin (--sha256) + TOCTOU-free .cwasm pin (--cwasm-sha256)│
+  │  • Strict memory_mb + epoch timeout_ms + max_output_bytes (fail-closed)      │
+  └──────────────────────────────────────────────────────────────────────────────┘
+         │  Priority-ordered dispatch (highest -> lowest; first `deny` halts chain)
+         ▼
+  ┌──────────────────────────────────────────────────────────────────────────────┐
+  │  Priority 300 │ @naru/tool-schema-pin       │ model.before_call / tool.before│
+  │  Priority 275 │ @naru/skill-intake-guard    │ tool.after_execute             │
+  │  Priority 250 │ @yeoul/boundary-guard       │ tool.before / model.after      │
+  │  Priority 225 │ @yeoul/output-hygiene-guard │ model.after_response           │
+  │  Priority 200 │ @naru/ipi-guard             │ tool.after_execute             │
+  └──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why This Priority Order Matters
+
+1. **`300` — `@naru/tool-schema-pin`:** Pins tool schemas before execution and detects mid-session schema widening or undeclared parameter injection.
+2. **`275` — `@naru/skill-intake-guard`:** Runs *before* `@naru/ipi-guard` on `tool.after_execute`. If an external `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, or manifest embeds Base64/Hex covert instructions or plaintext secrecy-plus-action directives, it immediately returns `deny` (fail-closed) without echoing the decoded payload back into the model's context.
+3. **`250` — `@yeoul/boundary-guard`:** Enforces filesystem read boundaries on `tool.before_execute` (blocking private paths on both POSIX and Windows) and redacts outward secret/path leaks on `model.after_response`.
+4. **`225` — `@yeoul/output-hygiene-guard`:** Deterministic outbound hygiene check (empty replies, control/reasoning token leaks, unintended script/character corruption, CRLF preservation).
+5. **`200` — `@naru/ipi-guard`:** Three-pass Indirect Prompt Injection sanitizer for untrusted Markdown/HTML/SVG/MathML/CSS:
+   - **Pass 1:** Strips zero-width, bidi override, and Unicode tag smuggling while preserving legitimate emoji/script joiners and optional leading UTF-8 BOM.
+   - **Pass 2:** CommonMark 0.31 structural fast-path (`pulldown-cmark`) that preserves fenced/inline code blocks and strips comments and hidden HTML elements.
+   - **Pass 3:** Full WHATWG HTML5 DOM verification (`pulldown-cmark` → `html5ever`) evaluating a closed CSS4/3D transform/stylesheet grammar plus SVG/MathML visibility allowlists. Enforces exact whitespace-collapsed visible-text equality and zero remaining hidden elements on every exit (falling back to fail-closed `deny` if violated).
+
+## 2. Dual-Target Engine Sharing (`wasm32-wasip2` + Import-0 `wasm32-unknown-unknown`)
+
+`@naru/ipi-guard` compiles the **exact same sanitizer engine** (`gates/ipi-guard/src/engine.rs`) into two targets:
+
+| Target | Artifact | Imports | Host Runtime | Use Case |
+|---|---|---|---|---|
+| `wasm32-wasip2` | `gates/ipi-guard/naru_ipi_guard.wasm` | WASI Preview 2 (`middleware.wit`, 0 capabilities granted) | `agent-wasm-gate` (`wasmtime`), `sakanacode-core` | CLI agent hooks, CI/CD, cross-OS developer workstations |
+| `wasm32-unknown-unknown` | `gates/ipi-guard-core/naru_ipi_guard_core.wasm` | **0 imports** | `wasmi` / `no_std` embedded / OS kernels | Bare-metal or kernel-resident deterministic inspection under strict fuel and linear-memory page caps |
+
+Both binaries are verified against the same reproducible build pipeline (`scripts/build-gates.sh` + `scripts/verify-reproducible.sh`) with `--remap-path-prefix`, `CARGO_INCREMENTAL=0`, and `--locked` so independent machines produce 1-byte bit-identical `.wasm` outputs with zero host path strings embedded.
+
+## 3. Hardened `.cwasm` AOT Cache
+
+JIT-compiling a ~1 MiB WASI component on every hook invocation can take several hundred milliseconds on cold starts. To achieve sub-50 ms hook latency without opening a local cache-poisoning vector:
+
+1. **Precompile once** in a trusted build/install step into a root-owned or sandbox-write-denied directory:
+   ```bash
+   agent-wasm-gate --precompile --cache-dir /path/to/readonly-cache \
+     --manifest gates/ipi-guard/manifest.toml --sha256 "@naru/ipi-guard=<hex>"
+   ```
+2. **Pin in production hooks** using `--cache-readonly --cwasm-sha256 "<name>=<hex>"`:
+   - The runner reads the `.cwasm` file into memory **once** (eliminating TOCTOU swap races), hashes the exact in-memory buffer, and only calls `Component::deserialize` on a verified match (`cache_status: "hit_pinned"`).
+   - Any hash mismatch or missing pin under `--cache-readonly` refuses deserialization and falls back safely to JIT compilation of the already `--sha256`-verified `.wasm` bytes (`cache_status: "mismatch_fallback"` or `"unpinned_fallback"`).
+
+## 4. Integration Surfaces
+
+- **Claude Code:** [adapters/claude-code/hook.sh](../adapters/claude-code/hook.sh) + [adapters/claude-code/settings.snippet.json](../adapters/claude-code/settings.snippet.json)
+- **Codex CLI / Shell Agents:** [adapters/codex-cli/hook.sh](../adapters/codex-cli/hook.sh)
+- **Python 3 (zero external deps):** [adapters/python/wasm_gate_client.py](../adapters/python/wasm_gate_client.py)
+- **Executable Demo:** [scripts/demo-skill-intake.sh](../scripts/demo-skill-intake.sh)
