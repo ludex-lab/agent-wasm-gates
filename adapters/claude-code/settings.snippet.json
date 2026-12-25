@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Bash|Edit|Write|WebFetch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_WASM_GATE_HOOK=tool.before_execute /path/to/agent-wasm-gates/adapters/claude-code/hook.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|WebFetch|Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_WASM_GATE_HOOK=tool.after_execute /path/to/agent-wasm-gates/adapters/claude-code/hook.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
