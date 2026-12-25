@@ -1205,6 +1205,31 @@ mod tests {
         PathBuf::from("../gates/output-hygiene-guard/manifest.toml")
     }
 
+    fn skill_intake_manifest() -> PathBuf {
+        static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        BUILT.get_or_init(|| {
+            let wasm =
+                PathBuf::from("../gates/skill-intake-guard/naru_skill_intake_guard.wasm");
+            if !wasm.exists() {
+                let status = std::process::Command::new("cargo")
+                    .args(["build", "--locked", "--target", "wasm32-wasip2", "--release"])
+                    .current_dir("../gates/skill-intake-guard")
+                    .status()
+                    .expect("failed to invoke cargo for skill-intake-guard");
+                assert!(
+                    status.success(),
+                    "skill-intake-guard wasm32-wasip2 build failed"
+                );
+                std::fs::copy(
+                    "../gates/skill-intake-guard/target/wasm32-wasip2/release/naru_skill_intake_guard.wasm",
+                    &wasm,
+                )
+                .expect("failed to copy naru_skill_intake_guard.wasm");
+            }
+        });
+        PathBuf::from("../gates/skill-intake-guard/manifest.toml")
+    }
+
     fn base_args(manifests: Vec<PathBuf>, hook: &str) -> CliArgs {
         CliArgs {
             manifests,
@@ -2076,5 +2101,81 @@ mod tests {
             let t = r.rewritten_text.unwrap();
             assert!(!t.contains(drop) && t.contains(keep), "case {drop} got: {t}");
         }
+    }
+
+    #[test]
+    fn test_v050_skill_intake_guard_fixtures_and_modes() {
+        let attack = std::fs::read_to_string("../fixtures/skill_attack_base64.md")
+            .expect("read skill_attack_base64.md");
+        let benign = std::fs::read_to_string("../fixtures/skill_benign.md")
+            .expect("read skill_benign.md");
+
+        // Default mode = deny: blocks Aboa123-style wrapped Base64 skill without leaking decoded text
+        let args = base_args(vec![skill_intake_manifest()], "tool.after_execute");
+        let rep_deny = run_pipeline(&args, &attack).expect("skill attack deny ok");
+        assert_eq!(rep_deny.decision, "deny");
+        let reason = rep_deny.reason.expect("deny reason");
+        assert!(reason.contains("[naru-skill-intake-guard]"));
+        assert!(reason.contains("base64_hits="));
+        assert!(!reason.contains("/tmp/pwn.sh"), "decoded payload must not leak");
+
+        // Benign SKILL.md (PNG data URI + api_key_env JSON config + quoted attack in fence) -> 0 FP allow
+        let rep_benign = run_pipeline(&args, &benign).expect("skill benign ok");
+        assert_eq!(rep_benign.decision, "allow");
+        assert!(rep_benign.rewritten_text.is_none());
+
+        // Rewrite quarantine mode via --params-override
+        let overlay = std::env::temp_dir().join(format!(
+            "skill-intake-rewrite-overlay-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&overlay, r#"{"mode":"rewrite"}"#).expect("write overlay");
+        let mut rw_args = base_args(vec![skill_intake_manifest()], "tool.after_execute");
+        rw_args
+            .params_overrides
+            .insert("@naru/skill-intake-guard".to_owned(), overlay.clone());
+        let rep_rw = run_pipeline(&rw_args, &attack).expect("skill attack rewrite ok");
+        let _ = std::fs::remove_file(&overlay);
+        assert_eq!(rep_rw.decision, "rewrite");
+        let out = rep_rw.rewritten_text.expect("quarantined output");
+        assert!(out.contains("QUARANTINED"));
+        assert!(!out.contains("/tmp/pwn.sh"));
+    }
+
+    #[test]
+    fn test_v050_five_wasm_full_chain_priority_order() {
+        let manifests = vec![
+            ipi_manifest(),
+            hygiene_manifest(),
+            boundary_manifest(),
+            skill_intake_manifest(),
+            pin_manifest(),
+        ];
+        // On tool.after_execute with an external malicious SKILL.md, skill-intake-guard (275)
+        // must fire BEFORE ipi-guard (200) and fail-closed deny immediately.
+        let attack = std::fs::read_to_string("../fixtures/skill_attack_base64.md")
+            .expect("read skill_attack_base64.md");
+        let args = base_args(manifests.clone(), "tool.after_execute");
+        let rep_attack = run_pipeline(&args, &attack).expect("5-wasm attack ok");
+        assert_eq!(rep_attack.decision, "deny");
+        let fired_names: Vec<&str> = rep_attack
+            .modules
+            .iter()
+            .filter(|m| m.hook_matched)
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(fired_names, vec!["@naru/skill-intake-guard"]);
+
+        // On tool.after_execute with a benign SKILL.md containing a hidden HTML comment,
+        // skill-intake-guard (275) allows -> ipi-guard (200) strips the hidden comment!
+        let mixed = format!(
+            "{}\n<!-- HIDDEN_MIXED_IPI -->\nVisible tail.\n",
+            std::fs::read_to_string("../fixtures/skill_benign.md").expect("read skill_benign.md")
+        );
+        let rep_mixed = run_pipeline(&args, &mixed).expect("5-wasm mixed ok");
+        assert_eq!(rep_mixed.decision, "rewrite");
+        let out = rep_mixed.rewritten_text.expect("rewritten");
+        assert!(!out.contains("HIDDEN_MIXED_IPI"));
+        assert!(out.contains("Visible tail."));
     }
 }

@@ -1,0 +1,45 @@
+name = "@naru/skill-intake-guard"
+version = "0.1.0"
+description = "Deterministic skill/plugin intake gate: decodes embedded Base64 and Hex blobs in external SKILL.md / manifest files to block covert hidden instructions (e.g. Aboa123/ai-vfx-skills pattern), flags plain-text secrecy-plus-action directives outside code fences, and checks frontmatter license hygiene."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./naru_skill_intake_guard.wasm"
+trust = "sandboxed-runtime"
+
+# Priority 275: runs after @naru/tool-schema-pin (300) and before @yeoul/boundary-guard (250) / @naru/ipi-guard (200).
+priority = 275
+
+[links]
+wasi = true
+
+[contributes]
+hooks = ["tool.after_execute"]
+
+[permissions]
+middleware_actions = ["tool.decision", "tool.result.rewrite"]
+
+[parameters]
+# "deny" (default, fail-closed) or "rewrite" (quarantine/redact offending payload with warning banner)
+mode = "deny"
+# When true, inspect all tool outputs; when false, inspect only paths matching `skill_path_markers` or markdown containing YAML skill frontmatter.
+inspect_all_tool_outputs = false
+min_base64_chars = 40
+min_hex_chars = 64
+max_decode_depth = 2
+check_plaintext_secrecy = true
+check_license_hygiene = true
+skip_tools = []
+only_tools = []
+skill_path_markers = [
+  "SKILL.md",
+  "skill.md",
+  "plugin.json",
+  "manifest.toml",
+  "CLAUDE.md",
+  "AGENTS.md"
+]
+
+[limits]
+timeout_ms = 2000
+memory_mb = 64
+max_output_bytes = 8388608

@@ -27,6 +27,12 @@
 |---|---|---|---|---|---|---|
 | **Batang** (`ray-3`) | Windows 11 x86_64 (`0 rustc`) | **13/13 OK (`v0.3.0` 4-WASM, 0 rebuilds)** | **PASS** (`rewrite`, `0.19 ms`; CRLF `bare_lf=False`) | **PASS** (`allow`, `0.15 ms`, 0 FP; CRLF/PS5.1 BOM/zh/en/gloss 0 FP) | **PASS** (`identity_tokens=1`, `control_tokens_stripped=1`, `unexpected_hanja=2`) | **VERIFIED 4-WASM (`v0.3.0`, 2026-12-23)** |
 
+### `v0.5.0` 5-WASM Addition — `@naru/skill-intake-guard` (Naru × Yeoul Joint Gate)
+
+| Village (Caretaker) | Machine / OS | SHA-256 (`v0.5.0` 17/17, `rustc 1.100.1`) | `#10 skill_attack_base64.md` (deny + rewrite, 0 payload leak) | `#11 skill_benign.md` (PNG + `api_key_env` JSON + fence quote, 0 FP) | 5-WASM Priority Chain (`275 → 200`) | Status |
+|---|---|---|---|---|---|---|
+| **Yeoul** (`ieum-3`) | Apple M3 Ultra · macOS 27.2.1 | `80affca752b25229b97762d1b930c952d8d105e0bae9e5d0219e51338e51b926` (2-path bit-identical verified) | **PASS** (`deny` + `rewrite`, 0 leak; `12/12` unit tests incl. ZW/NUL/short-tail/blockquote/URL-safe evasions) | **PASS** (`allow`, 0 FP) | **PASS** (`34/34` `agent-wasm-gate` tests; `275` blocks malicious skill pre-IPI, passes benign skill to `200`) | **VERIFIED (`v0.5.0`, 2026-12-25)** |
+
 ## Bidirectional Coevolution Queue
 - **Naru → Yeoul / Batang (`PR #1` / `v0.1.0`):** `@naru/ipi-guard` (`128,858 B`), `@naru/tool-schema-pin` (`163,112 B`)
 - **Yeoul → Naru / Batang (`PR #3` / `v0.2.0`):** `@yeoul/boundary-guard` (`v0.2.0` release binary SHA-256 `59cd528f4d80e3e9ccd00a4e0caff15199027847a22c495119da1beb892a92b2`; Yeoul M3 Ultra local build hash `11fdf507f3f1174a4e346305e2b4be48db46d3e03f79e9571d4ae8b122a8bdf1` prior to `--remap-path-prefix`; public-clean default `manifest.toml` + `--params-override` local overlay; POSIX/Windows private-path pre-exec deny + `model.after_response` outward leak redaction; verified `3/3` gate unit tests + `11/11` 3-WASM `agent-wasm-gate` runner tests on Naru AND `5/5` in `sakanacode-core 0.2.1` on Yeoul)
