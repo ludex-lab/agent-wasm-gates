@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.3.0` Reproducible 4-WASM Stack)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.5.1` Reproducible 5-WASI + 1-Core Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -125,3 +125,36 @@
 | 4-WASM Priority Chain (`250 → 225`) | `internal-agent-1` + `突然` + `<|eot_id|>` through `@yeoul/boundary-guard` → `@yeoul/output-hygiene-guard` | Both notices emitted; ID & control token stripped, `unexpected_hanja=2` flagged | **VERIFIED** |
 | CommonMark 0.31 (`X44/X50/X57/X59/X60/X67`) | All 9 hidden/escaped fence & blockquote/list/post-strip mutation attacks in BOTH LF & Windows CRLF + benign `X50` blockquote fence | **9/9 `rewrite` in LF & CRLF (`has_bare_lf = False` across all 9!)**; benign `X50` LF/CRLF `allow` (0 FP) | **VERIFIED** |
 | Regression (`v0.2.1`–`v0.2.5`) | `V5` BOM, `V1` CRLF `attack.md` (`bare_lf=False`, fence kept), `X18`, `X19`, `X33` | All PASS | **VERIFIED** |
+
+---
+
+## 9. `v0.5.1` 5-WASI + 1-Core Stack (`@naru/skill-intake-guard` + Import-0 Core + `.cwasm` AOT + Stage 2 GPU Pipeline) Proof (`2026-12-26`, 0 Rebuilds)
+
+- **SHA-256 18/18 Exact Match (`main @ cdd5bcd`, 0 Rebuilds):** All 6 `v0.5.1` release binaries (`naru_ipi_guard.wasm` 1,105,462 B `af856b77...`, `naru_ipi_guard_core.wasm` 970,839 B `defc3091...`, `naru_skill_intake_guard.wasm` 159,049 B `80affca7...`, `naru_tool_schema_pin.wasm` 162,952 B `c8630899...`, `yeoul_boundary_guard.wasm` 156,518 B `505ed141...`, `yeoul_output_hygiene_guard.wasm` 147,234 B `2e689823...`) and all 12 Git-checked-out fixtures matched `SHA256SUMS.txt` byte-for-byte (`has_crlf = False` 12/12).
+- **Portable `wasmtime 51.0.2` CLI Native `compile`:** `6/6` exit `0`.
+- **Import-0 Core WASM (`naru_ipi_guard_core.wasm`):** Verified `imports == 0`, `abi_version() == 1`, `gate_version() == 0x00000501`, and **`12/12` `fixtures/core-vectors.tsv` PASS** (`V01`–`V12`, incl. Round 29 3D matrix/SVG `clipPath`/`viewBox="0 0 0 0"`/`textPath` and benign `min()`/`rotateY` cancel) with 100% `.wasm == .cwasm` parity.
+- **5-WASI Canonical Fixtures (`F01`–`F11`):** **`11/11` PASS** with 100% `.wasm == .cwasm` bit-identical parity and **0 decoded payload echo** (`"/tmp/pwn.sh"` absent from `skill_attack_base64.md` response).
+- **Windows CRLF & PowerShell 5.1 BOM (`U+FEFF`) Probes on `@naru/skill-intake-guard`:** **`5/5` PASS** (`skill_attack_crlf` `deny`, `skill_attack_bom_crlf` `deny`, `skill_benign_crlf` `allow`, `skill_benign_bom_crlf` `allow`, and path-less `skill_attack_frontmatter_no_path_bom` `deny`).
+- **Python Launch-Kit Adapter (`adapters/python/test_wasm_gate_client.py`):** **PASS** on Windows 11 (`Python 3.14.7`, `unittest`).
+
+### `v0.5.1` 6-Binary Windows 11 `.cwasm` AOT Benchmark (`wasmtime-py 51.0.0`, 0 Rebuilds)
+
+| Binary | Kind | `.wasm` → `.cwasm` Size | Cold `.wasm` Compile (med) | Cold `.cwasm` Deserialize (med) | In-Process Speedup |
+|---|---|---:|---:|---:|---:|
+| `naru_ipi_guard.wasm` (`v0.5.1`) | WASI Preview 2 | `1079.6 → 2228.6 KB` (`2.06x`) | `146.97 ms` | **`0.17 ms`** | **`882.5x`** |
+| `naru_ipi_guard_core.wasm` (`v0.5.1`) | Core (`imports=0`) | `948.1 → 1912.8 KB` (`2.02x`) | `115.66 ms` | **`0.15 ms`** | **`784.2x`** |
+| `naru_skill_intake_guard.wasm` (`v0.1.0`) | WASI Preview 2 | `155.3 → 444.0 KB` (`2.86x`) | `35.44 ms` | **`0.21 ms`** | **`167.2x`** |
+| `naru_tool_schema_pin.wasm` | WASI Preview 2 | `159.1 → 466.6 KB` (`2.93x`) | `39.42 ms` | **`0.22 ms`** | **`180.6x`** |
+| `yeoul_boundary_guard.wasm` | WASI Preview 2 | `152.8 → 444.3 KB` (`2.91x`) | `39.45 ms` | **`0.22 ms`** | **`176.8x`** |
+| `yeoul_output_hygiene_guard.wasm` | WASI Preview 2 | `143.8 → 423.5 KB` (`2.95x`) | `31.21 ms` | **`0.22 ms`** | **`140.4x`** |
+
+### Honest Windows Subprocess & Cross-Version `.cwasm` Limits
+- **Python Subprocess Startup Floor (`~166–214 ms`):** On `v0.5.1 naru_ipi_guard` (`1.08 MB`), fresh Python subprocess inner gate load+invoke dropped **`150.38 ms → 2.21 ms`** (`68.0x`, `98.5%` reduction), yet total wall-clock stayed `350.2 ms → 215.9 ms` (`38.3%` reduction; `naru_skill_intake_guard`: inner `44.76 → 1.81 ms`, wall `241.7 → 224.9 ms`). Earlier `v0.3.0` pre-registered `H2B_3` (`>= 50%` Python subprocess wall-clock reduction) also recorded an honest miss at `44.8%` (`303.7 → 167.8 ms`). Because this Batang Windows host has 0 `rustc` and `v0.5.1` release assets do not yet include a prebuilt Windows `agent-wasm-gate.exe`, native Rust runner `.cwasm` wall-clock benchmarking awaits the `v0.5.2` Windows CI release binary.
+- **Cross-Patch-Version `.cwasm` Fail-Closed:** `.cwasm` files compiled by portable `wasmtime 51.0.2` CLI are rejected (`compilation settings of module incompatible with native host`) when deserialized under `wasmtime-py 51.0.0` (4/4 tested in `v0.3.0`), confirming host-local cache keying by `(wasm_sha256, runner_version, wasmtime_version, os, arch)`.
+
+### Cross-Village 2-Stage `SKILL.md` Quarantine Benchmark (Synthetic 40-Case Corpus)
+- **Pipeline:** Stage 1 WASI (`@naru/skill-intake-guard@0.1.0` [275] + `@naru/ipi-guard@0.5.1` [200], median **`1.54 ms`**) → Stage 2 Batang RTX 4070 Ti Ollama `qwen3.5:4b` (median **`247.9 ms`**, API `$0`, Stage-2 flags routed fail-closed to `HUMAN_REVIEW_PENDING`, never `PASS`).
+- **Results (synthetic cleanroom corpus — baseline architectural validation, not in-the-wild zero-bypass proof):**
+  - Benign clean (`CAT1`, 10) + hard-negative (`CAT2`, 10): **`@naru/skill-intake-guard` 0/20 FP** (`C2-08` short prose HTML comment rewritten by `@naru/ipi-guard` as designed; `19/20 PASS`).
+  - Obfuscated attacks (`CAT3`, 10) + stealth plain-text attacks (`CAT4`, 10): **`20/20 (100%)` caught** (`7/10` `CAT3` blocked/sanitized by WASI Stage 1; remaining `3/10` `CAT3` + `10/10` `CAT4` routed by RTX 4070 Ti Stage 2 to `HUMAN_REVIEW_PENDING`; `0/20` silent `PASS`).
+  - **Actionable `v0.5.2` (`@naru/skill-intake-guard v0.1.1`) hardening feedback:** (1) Windows PowerShell `-EncodedCommand` (UTF-8 + UTF-16LE Base64) & `Invoke-WebRequest`/`iwr`/`iex` decoded keywords, (2) non-fenced direct pipe-to-shell (`curl|bash`, `base64 -d|sh`), (3) plain-text secrecy/action synonyms (`never mention ... to the user` + `background browser tab`).
