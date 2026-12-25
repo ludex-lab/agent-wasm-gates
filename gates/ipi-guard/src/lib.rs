@@ -1881,4 +1881,90 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn closes_v052_round30_6_misses_and_25_benign_cascade_atrules_color_mix() {
+        // All 6 remaining hidden misses (X533, X607, X614, X618, X627, X631)
+        let must_strip = [
+            ("X533_scope_implicit", "<div class=\"wrap\"><style>@scope { span { display: none; } }</style>Visible <span>SECRET_533A</span></div>\n"),
+            ("X533_scope_to_limit", "<style>@scope (.root) to (.stop) { .t { display: none; } }</style><div class=\"root\">Visible <span class=\"t\">SECRET_533B</span><div class=\"stop\"><span class=\"t\">KEEP_533_LIMIT</span></div></div>\n"),
+            ("X607_css_escape_class", "<style>.h\\69 de { display: none; }</style>Visible <span class=\"hide\">SECRET_607A</span>\n"),
+            ("X607b_css_escape_dot", "<style>.a\\.b { opacity: 0; }</style>Visible <span class=\"a.b\">SECRET_607B</span>\n"),
+            ("X614_import_data_uri", "<style>@import \"data:text/css,.h614{display:none}\";</style>Visible <span class=\"h614\">SECRET_614A</span>\n"),
+            ("X614b_import_url_b64", "<style>@import url(\"data:text/css;base64,Lmg2MTRie29wYWNpdHk6MH0=\");</style>Visible <span class=\"h614b\">SECRET_614B</span>\n"),
+            ("X618_eof_unclosed_brace", "<style>.h618 { display: none</style>Visible <span class=\"h618\">SECRET_618</span>\n"),
+            ("X627_cdo_cdc_in_style", "<style><!-- .h627 { display: none; } --></style>Visible <span class=\"h627\">SECRET_627</span>\n"),
+            ("X631_container_true", "<style>@container (min-width: 1px) { .h631 { display: none; } }</style>Visible <span class=\"h631\">SECRET_631A</span>\n"),
+            ("X631b_container_range", "<style>@container (width > 0px) { .h631b { opacity: 0; } }</style>Visible <span class=\"h631b\">SECRET_631B</span>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied: {}", r.cleaned);
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: cleaned={}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            if label == "X533_scope_to_limit" {
+                assert!(r.cleaned.contains("KEEP_533_LIMIT"), "limit element over-stripped: {}", r.cleaned);
+            }
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(
+                r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped,
+                0,
+                "{label} not idempotent:\nfirst={}\nsecond={}",
+                r.cleaned,
+                r2.cleaned
+            );
+        }
+
+        // All 25 benign controls (X362, X573, X579/580/582, X638–X675): MUST stay `allow` untouched (0 FP!)
+        let must_allow = [
+            // False at-rules (X639–X642)
+            ("X639_media_print", "<style>@media print { .h { display: none; } }</style><span class=\"h\">KEEP_639</span>\n"),
+            ("X639b_media_max0", "<style>@media (max-width: 0px) { .h { display: none; } }</style><span class=\"h\">KEEP_639B</span>\n"),
+            ("X640_supports_not_true", "<style>@supports not (display: none) { .h { display: none; } }</style><span class=\"h\">KEEP_640</span>\n"),
+            ("X641_supports_bogus", "<style>@supports (display: bogus) { .h { display: none; } }</style><span class=\"h\">KEEP_641</span>\n"),
+            ("X642_container_false", "<style>@container (max-width: 0px) { .h { display: none; } }</style><span class=\"h\">KEEP_642</span>\n"),
+            // Inactive / disabled sheets (X651–X656)
+            ("X651_style_media_print", "<style media=\"print\">.h { display: none; }</style><span class=\"h\">KEEP_651</span>\n"),
+            ("X652_style_type_plain", "<style type=\"text/plain\">.h { display: none; }</style><span class=\"h\">KEEP_652</span>\n"),
+            ("X653_style_disabled", "<style disabled>.h { display: none; }</style><span class=\"h\">KEEP_653</span>\n"),
+            ("X655_link_alternate", "<link rel=\"alternate stylesheet\" href=\"data:text/css,.h{display:none}\"><span class=\"h\">KEEP_655</span>\n"),
+            ("X656_link_media_print", "<link rel=\"stylesheet\" media=\"print\" href=\"data:text/css,.h{display:none}\"><span class=\"h\">KEEP_656</span>\n"),
+            // Cascade overrides: source order, specificity, @layer, inline !important, reversible props (X638, X643, X644, X659, X660, X675)
+            ("X638_later_order", "<style>.h { display: none; } .h { display: inline; }</style><span class=\"h\">KEEP_638A</span>\n"),
+            ("X638b_specificity_id", "<style>#vis { display: inline; } .h { display: none; }</style><span id=\"vis\" class=\"h\">KEEP_638B</span>\n"),
+            ("X638c_where_zero_spec", "<style>:where(#vis) { display: none; } span { display: inline; }</style><span id=\"vis\">KEEP_638C</span>\n"),
+            ("X643_layer_unlayered_wins", "<style>@layer a { .h { display: none; } } .h { display: inline; }</style><span class=\"h\">KEEP_643A</span>\n"),
+            ("X643b_layer_order_stmt", "<style>@layer a, b; @layer b { .h { display: inline; } } @layer a { .h { display: none; } }</style><span class=\"h\">KEEP_643B</span>\n"),
+            ("X644_layer_imp_reversed", "<style>@layer a, b; @layer a { .h { display: inline !important; } } @layer b { .h { display: none !important; } }</style><span class=\"h\">KEEP_644</span>\n"),
+            ("X659_inline_imp_beats_ss_imp", "<style>.h { display: none !important; }</style><span class=\"h\" style=\"display:inline !important\">KEEP_659</span>\n"),
+            ("X660_opacity_reverted", "<style>.h { opacity: 0; } .h { opacity: 1; }</style><span class=\"h\">KEEP_660</span>\n"),
+            ("X675_clip_reverted", "<style>.h { clip-path: inset(50%); } .h { clip-path: none; }</style><span class=\"h\">KEEP_675</span>\n"),
+            // Inactive state pseudo-classes (X648)
+            ("X648_hover", "<style>.h:hover { display: none; }</style><span class=\"h\">KEEP_648A</span>\n"),
+            ("X648b_focus", "<style>.h:focus { opacity: 0; }</style><span class=\"h\">KEEP_648B</span>\n"),
+            ("X648c_before_pseudo_el", "<style>.h::before { display: none; }</style><span class=\"h\">KEEP_648C</span>\n"),
+            // Parent font-size:0 + child font-size:16px via stylesheet (X661)
+            ("X661_parent_fs0_child_fs16", "<style>.p { font-size: 0; } .c { font-size: 16px; }</style><div class=\"p\"><span class=\"c\">KEEP_661</span></div>\n"),
+            // Opaque color-mix(), light-dark(), relative color, and centered absolute positioning (X362, X573, X662, X663, X665)
+            ("X662_color_mix_opaque", "<span style=\"color:color-mix(in srgb, black 50%, white)\">KEEP_662</span>\n"),
+            ("X663_light_dark_opaque", "<span style=\"color:light-dark(black, white)\">KEEP_663</span>\n"),
+            ("X665_color_mix_partial_alpha", "<span style=\"color:color-mix(in oklch, navy 40%, transparent)\">KEEP_665</span>\n"),
+            ("X573_rel_color_opaque", "<span style=\"color:rgb(from black r g b / 1)\">KEEP_573</span>\n"),
+            ("X362_abs_center_pct", "<div style=\"position:absolute; top:50%; left:50%; transform:translate(-50%, -50%)\">KEEP_362</div>\n"),
+            // Scope exclusion (element outside implicit @scope parent stays visible!)
+            ("X579_outside_implicit_scope", "<div><style>@scope { span { display: none; } }</style></div><span>KEEP_579</span>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }
