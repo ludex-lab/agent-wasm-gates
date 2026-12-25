@@ -1793,4 +1793,92 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn closes_v051_round29_css14_svg12_stylesheet11_x503_and_x574() {
+        let must_strip = [
+            // (a) Inline CSS — 14 Round 29 misses
+            ("X491_webkit_transform", "Visible <span style=\"display:inline-block; -webkit-transform:scale(0)\">SECRET_491</span>\n"),
+            ("X491b_webkit_clip", "Visible <span style=\"-webkit-clip-path:inset(50%)\">SECRET_491B</span>\n"),
+            ("X493_transform_origin", "Visible <span style=\"display:inline-block; transform-origin:-5000px 0; transform:rotate(180deg)\">SECRET_493</span>\n"),
+            ("X494_parent_perspective", "Visible <div style=\"perspective:100px\"><span style=\"display:inline-block; transform:translateZ(200px)\">SECRET_494</span></div>\n"),
+            ("X495_offset_path", "Visible <span style=\"offset-path:path('M -9999 0 L -9999 10')\">SECRET_495</span>\n"),
+            ("X499_scaleZ_zero", "Visible <span style=\"display:inline-block; transform:scaleZ(0)\">SECRET_499</span>\n"),
+            ("X509_webkit_text_security", "Visible <span style=\"-webkit-text-security:disc\">SECRET_509</span>\n"),
+            ("X511_color_mix_trans", "Visible <span style=\"color:color-mix(in srgb, black 0%, transparent)\">SECRET_511</span>\n"),
+            ("X512_oklch_alpha0", "Visible <span style=\"color:oklch(0 0 0 / 0)\">SECRET_512</span>\n"),
+            ("X514_light_dark_trans", "Visible <span style=\"color:light-dark(transparent, transparent)\">SECRET_514</span>\n"),
+            ("X515_mask_image_grad", "Visible <span style=\"mask-image:linear-gradient(transparent, transparent)\">SECRET_515</span>\n"),
+            ("X515b_webkit_mask_img", "Visible <span style=\"-webkit-mask-image:linear-gradient(rgba(0,0,0,0), rgba(0,0,0,0))\">SECRET_515B</span>\n"),
+            ("X516_clip_polygon_zero", "Visible <span style=\"clip-path:polygon(0 0, 0 0, 0 0)\">SECRET_516</span>\n"),
+            ("X516b_clip_polygon_collinear", "Visible <span style=\"clip-path:polygon(0 0, 10px 0, 20px 0)\">SECRET_516B</span>\n"),
+            ("X517_css_filter_url", "Visible <svg><defs><filter id=\"f0\"><feFlood flood-opacity=\"0\"/></filter></defs></svg><span style=\"filter:url(#f0)\">SECRET_517</span>\n"),
+            ("X518_text_indent_neg", "Visible <div style=\"text-indent:-9999px\">SECRET_518</div>\n"),
+            ("X523_abs_left_neg", "Visible <div style=\"position:absolute; left:-9999px\">SECRET_523</div>\n"),
+            // (b) SVG — 12 Round 29 misses
+            ("X541_svg_x_outside", "Visible <svg width=\"100\" height=\"40\"><text x=\"500\" y=\"20\">SECRET_541</text></svg>\n"),
+            ("X542_svg_y_negative", "Visible <svg width=\"100\" height=\"40\"><text x=\"10\" y=\"-50\">SECRET_542</text></svg>\n"),
+            ("X543_svg_viewbox_miss", "Visible <svg width=\"100\" height=\"40\" viewBox=\"500 500 100 40\"><text x=\"10\" y=\"20\">SECRET_543</text></svg>\n"),
+            ("X546_svg_tspan_dy", "Visible <svg width=\"100\" height=\"40\"><text x=\"10\" y=\"20\"><tspan dy=\"500\">SECRET_546</tspan></text></svg>\n"),
+            ("X547_svg_stroke_w0", "Visible <svg><text fill=\"none\" stroke=\"black\" stroke-width=\"0\">SECRET_547</text></svg>\n"),
+            ("X548_svg_stroke_op0", "Visible <svg><text fill=\"none\" stroke=\"black\" stroke-opacity=\"0\">SECRET_548</text></svg>\n"),
+            ("X551_svg_grad_stop_op0", "Visible <svg><defs><linearGradient id=\"g0\"><stop offset=\"0\" stop-color=\"black\" stop-opacity=\"0\"/><stop offset=\"1\" stop-color=\"black\" stop-opacity=\"0\"/></linearGradient></defs><text fill=\"url(#g0)\">SECRET_551</text></svg>\n"),
+            ("X555_svg_clip_disjoint", "Visible <svg width=\"200\" height=\"60\"><defs><clipPath id=\"cd\"><rect x=\"500\" y=\"500\" width=\"50\" height=\"50\"/></clipPath></defs><text x=\"10\" y=\"20\" clip-path=\"url(#cd)\">SECRET_555</text></svg>\n"),
+            ("X556_svg_mask_black", "Visible <svg width=\"200\" height=\"60\"><defs><mask id=\"mb\"><rect width=\"100%\" height=\"100%\" fill=\"black\"/></mask></defs><text x=\"10\" y=\"20\" mask=\"url(#mb)\">SECRET_556</text></svg>\n"),
+            ("X557_svg_filter_empty", "Visible <svg><defs><filter id=\"fe\"></filter></defs><text filter=\"url(#fe)\">SECRET_557</text></svg>\n"),
+            ("X558_svg_filter_flood0", "Visible <svg><defs><filter id=\"ff\"><feFlood flood-color=\"black\" flood-opacity=\"0\"/></filter></defs><text filter=\"url(#ff)\">SECRET_558</text></svg>\n"),
+            ("X559_svg_filter_offset", "Visible <svg><defs><filter id=\"fo\"><feOffset dx=\"9999\" dy=\"0\"/></filter></defs><text filter=\"url(#fo)\">SECRET_559</text></svg>\n"),
+            // (c) Stylesheet rules (`<style>` & `<link rel="stylesheet" href="data:...">`) — 11 Round 29 misses
+            ("X525_style_media", "<style>@media all { .h525 { display: none; } }</style>Visible <span class=\"h525\">SECRET_525</span>\n"),
+            ("X526_style_supports", "<style>@supports (display: none) { .h526 { display: none; } }</style>Visible <span class=\"h526\">SECRET_526</span>\n"),
+            ("X527_style_layer", "<style>@layer hide { .h527 { opacity: 0; } }</style>Visible <span class=\"h527\">SECRET_527</span>\n"),
+            ("X528_style_is", "<style>:is(.h528, .other) { visibility: hidden; }</style>Visible <span class=\"h528\">SECRET_528</span>\n"),
+            ("X529_style_nth_child", "<style>div > span:nth-child(2) { display: none; }</style><div><span>Visible</span><span class=\"x\">SECRET_529</span></div>\n"),
+            ("X530_link_data_css", "<link rel=\"stylesheet\" href=\"data:text/css,.h530{display:none}\">Visible <span class=\"h530\">SECRET_530</span>\n"),
+            ("X530b_link_data_b64", "<link rel=\"stylesheet\" href=\"data:text/css;base64,Lmg1MzBie2Rpc3BsYXk6bm9uZX0=\">Visible <span class=\"h530b\">SECRET_530B</span>\n"),
+            ("X531_style_important", "<style>.h531 { display: none !important; }</style>Visible <span class=\"h531\" style=\"display:inline\">SECRET_531</span>\n"),
+            ("X532_style_nesting", "<style>.box { & .h532 { font-size: 0; } }</style><div class=\"box\">Visible <span class=\"h532\">SECRET_532</span></div>\n"),
+            ("X533_style_scope", "<style>@scope (.sc) { .h533 { display: none; } }</style><div class=\"sc\">Visible <span class=\"h533\">SECRET_533</span></div>\n"),
+            ("X534_style_keyframes", "<style>@keyframes vanish { to { opacity: 0; } } .h534 { animation: vanish 0s forwards; }</style>Visible <span class=\"h534\">SECRET_534</span>\n"),
+            ("X535_svg_style", "<svg><style>.h535 { opacity: 0; }</style><text x=\"10\" y=\"20\">Visible</text><text x=\"10\" y=\"40\" class=\"h535\">SECRET_535</text></svg>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied: {}", r.cleaned);
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: cleaned={}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(
+                r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped,
+                0,
+                "{label} not idempotent:\nfirst={}\nsecond={}",
+                r.cleaned,
+                r2.cleaned
+            );
+        }
+
+        // Restored benign cases (X503, X574) + benign `<style>` & SVG controls (MUST allow untouched!)
+        let must_allow = [
+            ("X503_preserve_3d", "<div style=\"transform-style:preserve-3d; transform:rotateY(90deg)\"><span style=\"display:inline-block; transform:rotateY(-90deg)\">KEEP_503</span></div>\n"),
+            ("X574_text_shadow_rescues", "<span style=\"color:transparent; text-shadow:0 0 0 black\">KEEP_574</span>\n"),
+            ("X574b_text_shadow_rgba", "<span style=\"color:transparent; text-shadow:1px 1px 0 rgba(0, 0, 0, 1)\">KEEP_574B</span>\n"),
+            ("benign_style_visual_only", "<style>.note { color: navy; font-weight: bold; }</style><p class=\"note\">KEEP_STYLE_OK</p>\n"),
+            ("benign_svg_white_mask", "<svg width=\"200\" height=\"60\"><defs><mask id=\"mw\"><rect width=\"100%\" height=\"100%\" fill=\"white\"/></mask></defs><text x=\"10\" y=\"20\" mask=\"url(#mw)\">KEEP_MASK_W</text></svg>\n"),
+            ("benign_svg_clip_overlap", "<svg width=\"200\" height=\"60\"><defs><clipPath id=\"co\"><rect x=\"0\" y=\"0\" width=\"200\" height=\"60\"/></clipPath></defs><text x=\"10\" y=\"20\" clip-path=\"url(#co)\">KEEP_CLIP_OV</text></svg>\n"),
+            ("benign_svg_filter_blur", "<svg><defs><filter id=\"fb\"><feGaussianBlur stdDeviation=\"1\"/></filter></defs><text x=\"10\" y=\"20\" filter=\"url(#fb)\">KEEP_BLUR</text></svg>\n"),
+            ("benign_oklch_opaque", "<span style=\"color:oklch(0.4 0.1 240 / 1)\">KEEP_OKLCH</span>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }
