@@ -60,6 +60,9 @@ JIT-compiling a ~1 MiB WASI component on every hook invocation can take several 
 2. **Pin in production hooks** using `--cache-readonly --cwasm-sha256 "<name>=<hex>"`:
    - The runner reads the `.cwasm` file into memory **once** (eliminating TOCTOU swap races), hashes the exact in-memory buffer, and only calls `Component::deserialize` on a verified match (`cache_status: "hit_pinned"`).
    - Any hash mismatch or missing pin under `--cache-readonly` refuses deserialization and falls back safely to JIT compilation of the already `--sha256`-verified `.wasm` bytes (`cache_status: "mismatch_fallback"` or `"unpinned_fallback"`).
+3. **Cross-platform deployment notes (measured on macOS arm64 & Windows 11 x86_64):**
+   - **Host-local cache isolation:** Compiled `.cwasm` artifacts are tied to the exact Wasmtime version and engine flags (even patch-level differences such as `wasmtime 51.0.2` CLI vs `wasmtime-py 51.0.0` fail closed on deserialization). Always precompile `.cwasm` locally per host; `agent-wasm-gate` keys each cache entry by `(wasm_sha256, runner_version, wasmtime_version, os, arch, epoch=1)`.
+   - **Native Rust runner vs. Python subprocess hooks on Windows:** On Windows 11 x86_64, in-process `.cwasm` loading accelerates gate load by 166×–325× (down to ~0.22–0.25 ms), but spawning a fresh `python.exe` + `import wasmtime` per hook incurs a ~166 ms fixed process-startup floor. For low-latency Windows hooks, invoke the native `agent-wasm-gate` Rust binary directly (or keep a long-lived host process) rather than spawning a fresh Python interpreter on every tool call.
 
 ## 4. Integration Surfaces
 
