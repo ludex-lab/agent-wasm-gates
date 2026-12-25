@@ -102,5 +102,6 @@ echo "==> Built WASM SHA-256 (rustc: $(rustc --version)):"
     fixtures/hygiene_leaked_response.txt \
     fixtures/hygiene_clean_korean.txt \
     fixtures/skill_attack_base64.md \
-    fixtures/skill_benign.md
+    fixtures/skill_benign.md \
+    fixtures/core-vectors.tsv
 )
