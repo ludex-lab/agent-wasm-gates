@@ -2111,6 +2111,7 @@ mod tests {
             .expect("read skill_benign.md");
 
         // Default mode = deny: blocks Aboa123-style wrapped Base64 skill without leaking decoded text
+        // and ALSO emits a quarantine `tool.result.rewrite` so `sakanacode-core` stays fail-closed (v0.5.4).
         let args = base_args(vec![skill_intake_manifest()], "tool.after_execute");
         let rep_deny = run_pipeline(&args, &attack).expect("skill attack deny ok");
         assert_eq!(rep_deny.decision, "deny");
@@ -2118,6 +2119,11 @@ mod tests {
         assert!(reason.contains("[naru-skill-intake-guard]"));
         assert!(reason.contains("base64_hits="));
         assert!(!reason.contains("/tmp/pwn.sh"), "decoded payload must not leak");
+        let deny_rw = rep_deny
+            .rewritten_text
+            .expect("deny mode must also populate quarantine rewrite for sakanacode-core");
+        assert!(deny_rw.contains("QUARANTINED"));
+        assert!(!deny_rw.contains("/tmp/pwn.sh"));
 
         // Benign SKILL.md (PNG data URI + api_key_env JSON config + quoted attack in fence) -> 0 FP allow
         let rep_benign = run_pipeline(&args, &benign).expect("skill benign ok");

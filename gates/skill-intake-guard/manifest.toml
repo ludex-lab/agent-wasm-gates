@@ -1,5 +1,5 @@
 name = "@naru/skill-intake-guard"
-version = "0.1.1"
+version = "0.1.2"
 description = "Deterministic skill/plugin intake gate: decodes embedded Base64 and Hex blobs in external SKILL.md / manifest files to block covert hidden instructions (e.g. Aboa123/ai-vfx-skills pattern), flags plain-text secrecy-plus-action directives outside code fences, and checks frontmatter license hygiene."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
@@ -19,7 +19,7 @@ hooks = ["tool.after_execute"]
 middleware_actions = ["tool.decision", "tool.result.rewrite"]
 
 [parameters]
-# "deny" (default, fail-closed) or "rewrite" (quarantine/redact offending payload with warning banner)
+# "deny" (default, dual-action fail-closed: emits quarantine rewrite + deny decision) or "rewrite" (quarantine rewrite only)
 mode = "deny"
 # When true, inspect all tool outputs; when false, inspect only paths matching `skill_path_markers` or markdown containing YAML skill frontmatter.
 inspect_all_tool_outputs = false

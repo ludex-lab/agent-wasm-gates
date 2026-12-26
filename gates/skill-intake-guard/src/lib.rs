@@ -909,20 +909,32 @@ fn handle_tool_after_execute(payload: &Value, params: &Params) -> Vec<Value> {
         );
         log_host("warn", &msg);
 
+        let quarantine = format!(
+            "{msg}{eol}[QUARANTINED: external skill content withheld pending human inspection]{eol}"
+        );
+
         if params.mode.eq_ignore_ascii_case("rewrite") {
             return vec![json!({
                 "type": "tool.result.rewrite",
-                "result": format!(
-                    "{msg}{eol}[QUARANTINED: external skill content withheld pending human inspection]{eol}"
-                )
+                "result": quarantine
             })];
         }
 
-        return vec![json!({
-            "type": "tool.decision",
-            "decision": "deny",
-            "reason": msg
-        })];
+        // Dual-action fail-closed (v0.1.2): emit `tool.result.rewrite` alongside `tool.decision`
+        // so both `sakanacode-core` (which applies `tool.result.rewrite` and rejects `tool.decision`
+        // per-action at `tool.after_execute`) and `agent-wasm-gate` CLI runner (which halts with
+        // `decision = "deny"` / exit code 2) quarantine offending content with zero raw leakage.
+        return vec![
+            json!({
+                "type": "tool.result.rewrite",
+                "result": quarantine
+            }),
+            json!({
+                "type": "tool.decision",
+                "decision": "deny",
+                "reason": msg
+            }),
+        ];
     }
 
     // Non-blocking hygiene advisory (license claim without LICENSE file)
@@ -1172,9 +1184,13 @@ mod tests {
         });
 
         let deny_actions = handle_tool_after_execute(&payload, &Params::default());
-        assert_eq!(deny_actions.len(), 1);
-        assert_eq!(deny_actions[0]["type"], "tool.decision");
-        assert_eq!(deny_actions[0]["decision"], "deny");
+        assert_eq!(deny_actions.len(), 2);
+        assert_eq!(deny_actions[0]["type"], "tool.result.rewrite");
+        let deny_rw = deny_actions[0]["result"].as_str().unwrap();
+        assert!(deny_rw.contains("QUARANTINED"));
+        assert!(!deny_rw.contains("open the browser"));
+        assert_eq!(deny_actions[1]["type"], "tool.decision");
+        assert_eq!(deny_actions[1]["decision"], "deny");
 
         let mut rw_params = Params::default();
         rw_params.mode = "rewrite".to_owned();
@@ -1185,7 +1201,7 @@ mod tests {
         assert!(rw_out.contains("QUARANTINED"));
         // Security invariant: decoded covert text must NEVER leak into deny/rewrite banners
         assert!(!rw_out.contains("open the browser"));
-        assert!(!deny_actions[0]["reason"].as_str().unwrap().contains("open the browser"));
+        assert!(!deny_actions[1]["reason"].as_str().unwrap().contains("open the browser"));
     }
 
     #[test]
