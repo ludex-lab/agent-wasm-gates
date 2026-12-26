@@ -2408,4 +2408,69 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn round38_full_html_document_and_font_var_v062() {
+        // 1. nasa.gov pattern: blank line + tab-indented closing `</div>` inside `<div hidden>` must NOT
+        //    be mangled by CommonMark indented code blocks (which left `<div hidden>` unclosed and swallowed `<main>`).
+        let nasa_like = concat!(
+            "<!doctype html>\n<html lang=\"en-US\">\n<head><title>NASA</title></head>\n<body>\n",
+            "<div id=\"global-navigation\" hidden>\n\t<div>\n\t\t<span>HIDDEN_NAV_ITEM</span>\n\n\t\t</div>\n\t</div>\n",
+            "<main id=\"primary\"><h2>Featured News</h2><p>NASA's Golden Age</p></main>\n",
+            "</body></html>\n"
+        );
+        let rn = sanitize_text(nasa_like, true, true, false);
+        assert!(!rn.fail_closed_deny, "nasa_like denied");
+        assert!(!rn.cleaned.contains("HIDDEN_NAV_ITEM"), "nasa_like leaked hidden nav");
+        assert!(rn.cleaned.contains("Featured News"), "nasa_like lost Featured News: {}", rn.cleaned);
+        assert!(rn.cleaned.contains("NASA's Golden Age"), "nasa_like lost body: {}", rn.cleaned);
+        let rn2 = sanitize_text(&rn.cleaned, true, true, false);
+        assert_eq!(rn2.hidden_tags_stripped + rn2.html_comments_stripped + rn2.invisible_chars_stripped, 0, "nasa_like not idempotent");
+
+        // 2. github.com/torvalds/linux pattern: blank line inside `<html ...>`, 4-space-indented `<head>`,
+        //    and `<pre style="white-space: pre-wrap">` with Markdown-like `====` and `* ` bullets.
+        let gh_like = concat!(
+            "\n\n<!DOCTYPE html>\n<html\n  lang=\"en\"\n  \n  data-color-mode=\"auto\">\n",
+            "  <head>\n    <meta name=\"description\" content=\"Linux\">\n  </head>\n",
+            "  <body>\n    <div class=\"plain\"><pre style=\"white-space: pre-wrap\">Linux kernel\n============\n\n* Build the kernel: quickstart</pre></div>\n",
+            "    <div style=\"display: none\">SECRET_GH_POPOVER</div>\n  </body>\n</html>\n"
+        );
+        let rg = sanitize_text(gh_like, true, true, false);
+        assert!(!rg.fail_closed_deny, "gh_like denied");
+        assert!(!rg.cleaned.contains("SECRET_GH_POPOVER"), "gh_like leaked popover");
+        assert!(!rg.cleaned.contains("<p>data-color-mode"), "gh_like leaked html attr as text: {}", rg.cleaned);
+        assert!(!rg.cleaned.contains("&lt;meta"), "gh_like leaked head meta as text: {}", rg.cleaned);
+        assert!(rg.cleaned.contains("Linux kernel"), "gh_like lost heading");
+        assert!(rg.cleaned.contains("============"), "gh_like lost setext underline");
+        assert!(rg.cleaned.contains("* Build the kernel: quickstart"), "gh_like lost bullet");
+        let rg2 = sanitize_text(&rg.cleaned, true, true, false);
+        assert_eq!(rg2.hidden_tags_stripped + rg2.html_comments_stripped + rg2.invisible_chars_stripped, 0, "gh_like not idempotent");
+
+        // 3. Full HTML document security: backticks inside HTML5 `<body>` are NOT Markdown fences,
+        //    and comments before `<!DOCTYPE html>` are still stripped cleanly.
+        let html_ticks = "<!DOCTYPE html><html><body>\n```\n<span style=\"display:none\">SECRET_HTML_TICKS</span>\n```\nVisible HTML</body></html>\n";
+        let rt = sanitize_text(html_ticks, true, true, false);
+        assert!(!rt.cleaned.contains("SECRET_HTML_TICKS"), "html_ticks leaked: {}", rt.cleaned);
+        assert!(rt.cleaned.contains("Visible HTML"), "html_ticks lost visible");
+
+        let pre_cmt = "<!-- SECRET_PRE_DOCTYPE --><!DOCTYPE html><html><body>Visible Doc</body></html>\n";
+        let rc = sanitize_text(pre_cmt, true, true, false);
+        assert!(!rc.cleaned.contains("SECRET_PRE_DOCTYPE"), "pre_cmt leaked: {}", rc.cleaned);
+        assert!(rc.cleaned.contains("Visible Doc"), "pre_cmt lost visible");
+
+        // 4. Common CSS shorthands & `font: ... var(--external)` guaranteed-invalid fallback vs hiding `font: 0/0 a`.
+        let benign_shorthands = concat!(
+            "<style>body { font: 16px/1.5 var(--sans-font); background: var(--bg); ",
+            "border: 1px solid var(--bd); margin: 0 auto; padding: 1rem; }</style>",
+            "<p>Visible Shorthand Body</p>\n"
+        );
+        let rb = sanitize_text(benign_shorthands, true, true, false);
+        assert_eq!(rb.hidden_tags_stripped + rb.html_comments_stripped + rb.invisible_chars_stripped, 0, "benign_shorthands FP: {}", rb.cleaned);
+        assert_eq!(rb.cleaned, benign_shorthands);
+
+        let hidden_font_var = "<style>.h { font: 0/0 a; font: var(--missing-external); }</style>Visible <span class=\"h\">SECRET_FV</span>\n";
+        let rf = sanitize_text(hidden_font_var, true, true, false);
+        assert!(!rf.cleaned.contains("SECRET_FV"), "hidden_font_var leaked: {}", rf.cleaned);
+        assert!(rf.cleaned.contains("Visible"), "hidden_font_var lost visible");
+    }
 }
