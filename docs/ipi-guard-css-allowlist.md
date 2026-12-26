@@ -1,6 +1,6 @@
-# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.1`)
+# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.2`)
 
-This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.1`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist.
+This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.2`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist. Standalone HTML documents (starting with `<!doctype ...>` or `<html ...>` after optional BOM, whitespace, and leading HTML comments) are parsed directly with WHATWG `html5ever` without CommonMark preprocessing so blank lines and tab/4-space indentation never corrupt HTML tag nesting.
 
 Publishing this allowlist separates two fundamentally different audit outcomes:
 
@@ -98,7 +98,7 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
   - `<color>` (all 148 standard CSS Color 4 named colors, `transparent`, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`, and `rgb()`/`rgba()` canonicalized to `rgba(r, g, b, a)`; `currentcolor` and `hsl()`/`hsla()`/`oklch()`/`lab()`/`color-mix()`/`light-dark()` validated without forcing `hsl()` ↔ named-color equality)
   - `<custom-ident>` and literal keyword alternations (`a | b`)
 - **Unregistered custom properties:** Internal whitespace is preserved verbatim (only leading/trailing whitespace trimmed, matching Chrome 159).
-- **Cycle & fallback semantics:** `var(--a, fallback)` resolves cyclic references to the guaranteed-invalid fallback; syntax mismatch on a registered property falls back to inherited value (if `inherits: true`) or `initial-value`. Locally defined custom properties are also substituted into cascaded `color` / `font-size` / hiding declarations before closed-grammar evaluation; undefined external `var(--token)` with no local definition and no fallback on `color` / `font-size` falls back to inherited visible values (guaranteed-invalid per CSS Custom Properties §3).
+- **Cycle & fallback semantics:** `var(--a, fallback)` resolves cyclic references to the guaranteed-invalid fallback; syntax mismatch on a registered property falls back to inherited value (if `inherits: true`) or `initial-value`. Locally defined custom properties are also substituted into cascaded `color` / `font-size` / `font` / hiding declarations before closed-grammar evaluation; undefined external `var(--token)` with no local definition and no fallback on `color` / `font-size` / `font` falls back to inherited visible values (guaranteed-invalid per CSS Custom Properties §3).
 
 ---
 

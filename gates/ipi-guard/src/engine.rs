@@ -5244,7 +5244,48 @@ struct Html5DomSnapshot {
     has_unhiding_stylesheet: bool,
 }
 
+/// True when `s` is a standalone HTML5 document (`<!doctype ...>` or `<html ...>`,
+/// after optional BOM, ASCII whitespace, and leading HTML comments).
+/// Standalone HTML documents must be parsed directly by WHATWG `html5ever` without
+/// passing through CommonMark (`pulldown-cmark`), because CommonMark terminates Type-6
+/// HTML blocks at blank lines and turns subsequent tab/4-space-indented closing tags
+/// (e.g. `\n\n\t\t</div>` inside a `hidden` nav on nasa.gov, or multi-line `<html\n\n ...>`
+/// and indented `<head>` on github.com) into `<pre><code>` blocks, corrupting DOM nesting.
+fn is_full_html_document(s: &str) -> bool {
+    let mut rest = s.trim_start_matches('\u{FEFF}').trim_start();
+    loop {
+        if let Some(after_open) = rest.strip_prefix("<!--") {
+            if let Some(end_idx) = after_open.find("-->") {
+                rest = after_open[end_idx + 3..].trim_start();
+                continue;
+            }
+            return false;
+        }
+        break;
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 10
+        && b[..9].eq_ignore_ascii_case(b"<!doctype")
+        && b[9].is_ascii_whitespace()
+    {
+        return true;
+    }
+    if b.len() >= 6
+        && b[..5].eq_ignore_ascii_case(b"<html")
+        && (b[5].is_ascii_whitespace() || matches!(b[5], b'>' | b'/'))
+    {
+        return true;
+    }
+    false
+}
+
 fn parse_commonmark_to_html5_dom(md: &str) -> RcDom {
+    if is_full_html_document(md) {
+        return parse_document(RcDom::default(), ParseOpts::default())
+            .from_utf8()
+            .read_from(&mut md.as_bytes())
+            .unwrap_or_else(|_| RcDom::default());
+    }
     let mut html_buf = String::with_capacity(md.len() + 64);
     pulldown_cmark::html::push_html(&mut html_buf, Parser::new_ext(md, Options::empty()));
     parse_document(RcDom::default(), ParseOpts::default())
@@ -11215,14 +11256,16 @@ fn dom_elem_eval_hiding_ns(
                                 Some(rv) => std::borrow::Cow::Owned(rv),
                                 None => {
                                     // Unresolved `var(--external)` with no local definition and no fallback:
-                                    // in offline HTML (Chrome 159), guaranteed-invalid `color`/`font-size` inherits parent (visible)
-                                    // rather than wiping an entire web page (`body { color: var(--fg); }`).
+                                    // in offline HTML (Chrome 159), guaranteed-invalid `color`/`font-size`/`font` inherits parent (visible)
+                                    // rather than wiping an entire web page (`body { color: var(--fg); font: 16px var(--sans); }`).
                                     if matches!(prop.as_str(), "color" | "-webkit-text-fill-color")
                                         && !saw_transparent_color
                                     {
                                         continue;
                                     }
-                                    if prop == "font-size" && !saw_hidden_fs {
+                                    if matches!(prop.as_str(), "font-size" | "font")
+                                        && !saw_hidden_fs
+                                    {
                                         continue;
                                     }
                                     std::borrow::Cow::Borrowed(val.as_str())
@@ -11240,6 +11283,14 @@ fn dom_elem_eval_hiding_ns(
                         && matches!(
                             eval_css_font_size_spec(&eff_val, true),
                             CssFontSizeSpec::AbsolutePx(px) if px < 1.0
+                        )
+                    {
+                        saw_hidden_fs = true;
+                    }
+                    if prop == "font"
+                        && matches!(
+                            parse_css_font_shorthand(&eff_val, true),
+                            Some(CssFontSizeSpec::AbsolutePx(px)) if px < 1.0
                         )
                     {
                         saw_hidden_fs = true;
@@ -13036,7 +13087,7 @@ fn recover_with_markdown_fidelity(
 ) -> Option<(String, usize)> {
     let mut orig_svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
-    let prefix_end = if orig_svg_idx.has_any_hiding_stylesheet_rule {
+    let prefix_end = if orig_svg_idx.has_any_hiding_stylesheet_rule || is_full_html_document(pass1) {
         0
     } else {
         find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners)
