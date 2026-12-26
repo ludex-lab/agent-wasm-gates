@@ -2240,4 +2240,63 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn round36_closed_grammar_allowlist_and_chrome159_regressions() {
+        // 1. All 9 Round 36 hidden misses (X1075, X1084, X1086, X1088, X1105, X1116, X1118, X1119, X1130): MUST strip hidden & keep Visible!
+        let must_strip = [
+            ("X1075_media_range_calc_infinity", "<style>@media (width < calc(infinity * 1px)) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_1075</span>\n", "SECRET_1075"),
+            ("X1084_registered_length_calc_computed_eq", "<style>@property --d { syntax: \"<length>\"; inherits: true; initial-value: 0px; } :root { --d: calc(10px + 20px); } @container style(--d: 30px) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_1084</span>\n", "SECRET_1084"),
+            ("X1086_registered_color_named_vs_rgb", "<style>@property --c { syntax: \"<color>\"; inherits: true; initial-value: black; } :root { --c: red; } @container style(--c: rgb(255, 0, 0)) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_1086</span>\n", "SECRET_1086"),
+            ("X1088_registered_number_calc_computed_eq", "<style>@property --n { syntax: \"<number>\"; inherits: true; initial-value: 0; } :root { --n: calc(1 + 2); } @container style(--n: 3) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_1088</span>\n", "SECRET_1088"),
+            ("X1105_import_layer_and_unlayered_revert_layer", "<style>@import url(\"data:text/css,.h%7Bdisplay:none%7D\") layer(base); .h { display: revert-layer; }</style>Visible <span class=\"h\">SECRET_1105</span>\n", "SECRET_1105"),
+            ("X1116_flex_child_inline_blockified_container", "<style>.flex { display: flex; } .item { container-type: inline-size; } @container (min-width: 1px) { .h { display: none; } }</style><div class=\"flex\"><span class=\"item\">Visible <span class=\"h\">SECRET_1116</span></span></div>\n", "SECRET_1116"),
+            ("X1118_float_stylesheet_hidden_until_found", "<style>.f { float: left; }</style>Visible <span class=\"f\" hidden=\"until-found\">SECRET_1118</span>\n", "SECRET_1118"),
+            ("X1119_abspos_stylesheet_hidden_until_found", "<style>.a { position: absolute; }</style>Visible <span class=\"a\" hidden=\"until-found\">SECRET_1119</span>\n", "SECRET_1119"),
+            ("X1130_selection_window_inactive_valid_in_list", "<style>.h, ::selection:window-inactive { display: none; }</style>Visible <span class=\"h\">SECRET_1130</span>\n", "SECRET_1130"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // 2. All 8 genuine Round 36 benign losses (X1083, X1123, X1137, X1138, X1140, X1141, X1151, X1152): MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X1083_calc_missing_spaces_around_plus_invalid", "<style>@media (width > calc(10px+5px)) { .h { display: none; } }</style><span class=\"h\">KEEP_1083</span>\n"),
+            ("X1123_display_table_not_size_container", "<style>.t { display: table; container-type: inline-size; } @container (min-width: 1px) { .h { display: none; } }</style><div class=\"t\"><span class=\"h\">KEEP_1123</span></div>\n"),
+            ("X1137_part_followed_by_structural_pseudo_invalid", "<style>.h, x-el::part(box):first-child { display: none; }</style><span class=\"h\">KEEP_1137</span>\n"),
+            ("X1138_slotted_followed_by_pseudo_class_invalid", "<style>.h, ::slotted(p):hover { display: none; }</style><span class=\"h\">KEEP_1138</span>\n"),
+            ("X1140_highlight_digit_leading_ident_invalid", "<style>.h, ::highlight(1bad) { display: none; }</style><span class=\"h\">KEEP_1140</span>\n"),
+            ("X1141_part_digit_leading_ident_invalid", "<style>.h, x-el::part(1bad) { display: none; }</style><span class=\"h\">KEEP_1141</span>\n"),
+            ("X1151_supports_nested_has_invalid", "<style>@supports selector(div:has(p:has(a))) { .h { display: none; } }</style><span class=\"h\">KEEP_1151</span>\n"),
+            ("X1152_supports_nth_child_missing_of_selector_invalid", "<style>@supports selector(li:nth-child(2n of)) { .h { display: none; } }</style><span class=\"h\">KEEP_1152</span>\n"),
+            ("X1083b_valid_desktop_false_reduced_motion", "<style>@media (prefers-reduced-motion: reduce) { .h { display: none; } }</style><span class=\"h\">KEEP_RM</span>\n"),
+            ("CG_unmodeled_math_non_hiding_rule_untouched", "<style>@media (width < calc(pow(2, 3) * 1px)) { .b { color: blue; } }</style><span class=\"b\">KEEP_NONHIDE</span>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+
+        // 3. Closed-grammar fail-closed boundary (X1077-X1079 + Kleene `not(Unknown)` non-bypass + unlisted MQ feature):
+        let fail_closed = [
+            ("X1077_pow_fail_closed", "<style>.w { container-type: inline-size; } @container (width < calc(pow(2, 3) * 1px)) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">FC_1077</span></div>\n", "FC_1077"),
+            ("X1078_sin_not_bypass_blocked", "<style>@media not (width > calc(sin(1rad) * 1px)) { .h { display: none; } }</style>Visible <span class=\"h\">FC_1078</span>\n", "FC_1078"),
+            ("X1079_round_fail_closed", "<style>@media (width < round(up, 10px, 5px)) { .h { display: none; } }</style>Visible <span class=\"h\">FC_1079</span>\n", "FC_1079"),
+            ("CG_unlisted_mq_aspect_ratio_fail_closed", "<style>@media (aspect-ratio >= 1/1) { .h { display: none; } }</style>Visible <span class=\"h\">FC_AR</span>\n", "FC_AR"),
+        ];
+        for (label, html, tok) in fail_closed {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(tok), "{label} failed open: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+    }
 }
