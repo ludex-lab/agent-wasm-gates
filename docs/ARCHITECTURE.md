@@ -29,13 +29,20 @@
 ### Why This Priority Order Matters
 
 1. **`300` — `@naru/tool-schema-pin`:** Pins tool schemas before execution and detects mid-session schema widening or undeclared parameter injection.
-2. **`275` — `@naru/skill-intake-guard`:** Runs *before* `@naru/ipi-guard` on `tool.after_execute`. If an external `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, or manifest embeds Base64/Hex covert instructions or plaintext secrecy-plus-action directives, it immediately returns `deny` (fail-closed) without echoing the decoded payload back into the model's context.
+2. **`275` — `@naru/skill-intake-guard` (`v0.1.3`):** Runs *before* `@naru/ipi-guard` on `tool.after_execute`. Inspects external `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, and manifests for covert Base64 (including UTF-16LE PowerShell `-EncodedCommand`), Hex, ROT13, URL-percent (`%xx`), ASCII-decimal, reversed-string, pipe-to-shell, and plaintext secrecy-plus-action directives. On match, emits **both** `tool.decision = deny` and a `[QUARANTINED]` `tool.result.rewrite` (ensuring zero-overlay 100% fail-closed enforcement across both `agent-wasm-gate` and `sakanacode-core`) without ever echoing the decoded payload back into model context or logs.
 3. **`250` — `@yeoul/boundary-guard`:** Enforces filesystem read boundaries on `tool.before_execute` (blocking private paths on both POSIX and Windows) and redacts outward secret/path leaks on `model.after_response`.
 4. **`225` — `@yeoul/output-hygiene-guard`:** Deterministic outbound hygiene check (empty replies, control/reasoning token leaks, unintended script/character corruption, CRLF preservation).
-5. **`200` — `@naru/ipi-guard`:** Three-pass Indirect Prompt Injection sanitizer for untrusted Markdown/HTML/SVG/MathML/CSS:
+5. **`200` — `@naru/ipi-guard` (`v0.6.0`):** Three-pass Indirect Prompt Injection sanitizer for untrusted Markdown/HTML/SVG/MathML/CSS:
    - **Pass 1:** Strips zero-width, bidi override, and Unicode tag smuggling while preserving legitimate emoji/script joiners and optional leading UTF-8 BOM.
    - **Pass 2:** CommonMark 0.31 structural fast-path (`pulldown-cmark`) that preserves fenced/inline code blocks and strips comments and hidden HTML elements.
-   - **Pass 3:** Full WHATWG HTML5 DOM verification (`pulldown-cmark` → `html5ever`) evaluating a closed CSS4/3D transform/stylesheet grammar plus SVG/MathML visibility allowlists. Enforces exact whitespace-collapsed visible-text equality and zero remaining hidden elements on every exit (falling back to fail-closed `deny` if violated).
+   - **Pass 3:** Full WHATWG HTML5 DOM verification (`pulldown-cmark` → `html5ever`) evaluating a **published Closed-Grammar CSS Allowlist** ([ipi-guard-css-allowlist.md](ipi-guard-css-allowlist.md)) with **Kleene 3-valued logic** (`not(Unknown) = Unknown → True` fail-closed on hiding rules, while syntax errors inside allowlisted constructs strictly evaluate `False`) plus SVG/MathML visibility allowlists. Enforces exact whitespace-collapsed visible-text equality and zero remaining hidden elements on every exit (falling back to fail-closed dual-action `deny` + quarantine `rewrite` if violated).
+
+## 1.5 Two-Stage Immune Architecture (Innate WASM + Optional Adaptive Local SLM)
+
+Deterministic WASM gates excel at **known and structural concealment** (`< 2 ms` warm `.cwasm`, `$0` API cost, 0% false positives on benign documentation), whereas completely novel natural-language phrasing or multi-file split-carrier instructions (e.g., a benign parameterized `SKILL.md` paired with an external variable map) benefit from semantic inspection:
+
+- **Stage 1 (Innate Immunity — `agent-wasm-gates`):** Blocks structural concealment, encoded directives (Base64/Hex/ROT13/URL-`%xx`/ASCII-decimal/reversed), hidden HTML/CSS/SVG/MathML, schema drift, and boundary leaks deterministically before any LLM sees the payload.
+- **Stage 2 (Adaptive Immunity — Optional Local 4B–8B SLM or Human Queue):** Inspects surviving external skill/brief payloads and routes suspicious natural-language or cross-carrier combinations to `HUMAN_REVIEW_PENDING` rather than silent auto-approval. Cross-OS benchmarks (Windows 11 x86_64 + RTX 4070 Ti `qwen3.5:4b`, `ledger/batang-windows-x86_64-proof.md`) measured `1.54 ms` median Stage 1 + `~248 ms` Stage 2 with `0/20` false positives on benign/hard-negative skills and `20/20` attack isolation on synthetic evaluation sets.
 
 ## 2. Dual-Target Engine Sharing (`wasm32-wasip2` + Import-0 `wasm32-unknown-unknown`)
 
