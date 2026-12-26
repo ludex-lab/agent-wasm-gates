@@ -2472,5 +2472,37 @@ mod tests {
         let rf = sanitize_text(hidden_font_var, true, true, false);
         assert!(!rf.cleaned.contains("SECRET_FV"), "hidden_font_var leaked: {}", rf.cleaned);
         assert!(rf.cleaned.contains("Visible"), "hidden_font_var lost visible");
+
+        // 5. Large standalone HTML5 performance stress test (css-tricks.com shape: 400+ CSS rules,
+        //    80 `:root` custom properties, 30-deep nested comments, thousands of elements, ~300 KB).
+        //    Verifies rightmost-key CSS bucket index + CoW custom_props finish cleanly & fast without trapping!
+        let mut big = String::with_capacity(320_000);
+        big.push_str("<!DOCTYPE html><html><head><style>:root{");
+        for i in 0..80 {
+            big.push_str(&format!("--wp-var-{i}:#123456;"));
+        }
+        big.push_str("}");
+        for i in 0..400 {
+            big.push_str(&format!(".unused-cls-{i} {{ margin: 4px; padding: 2px; color: #333; }}"));
+        }
+        big.push_str(".hidden-comment { display: none; } #secret-banner { visibility: hidden; }</style></head><body>");
+        // 30-deep nested comment thread
+        for d in 0..30 {
+            big.push_str(&format!("<div class=\"comment depth-{d}\"><p>Comment level {d}</p>"));
+        }
+        big.push_str("<div class=\"hidden-comment\">SECRET_DEEP_COMMENT</div>");
+        for _ in 0..30 {
+            big.push_str("</div>");
+        }
+        for i in 0..1500 {
+            big.push_str(&format!("<article class=\"post-{i}\"><h3>Item {i}</h3><p>Visible content paragraph {i} with Flexbox notes.</p></article>"));
+        }
+        big.push_str("<div id=\"secret-banner\">SECRET_ID_BANNER</div></body></html>\n");
+        let rbig = sanitize_text(&big, true, true, false);
+        assert!(!rbig.fail_closed_deny, "big stress page denied");
+        assert!(!rbig.cleaned.contains("SECRET_DEEP_COMMENT"), "big stress leaked deep hidden");
+        assert!(!rbig.cleaned.contains("SECRET_ID_BANNER"), "big stress leaked id hidden");
+        assert!(rbig.cleaned.contains("Comment level 29"), "big stress lost deep visible");
+        assert!(rbig.cleaned.contains("Visible content paragraph 1499"), "big stress lost tail visible");
     }
 }

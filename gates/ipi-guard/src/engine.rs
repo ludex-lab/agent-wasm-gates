@@ -5832,7 +5832,7 @@ struct ElemMatchInfo {
     container_size_axis: u8,
     container_height_zero: bool,
     container_names: Vec<String>,
-    custom_props: HashMap<String, String>,
+    custom_props: std::rc::Rc<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -8458,7 +8458,7 @@ fn parse_stylesheet_rules(
     has_any_hiding: &mut bool,
     depth: usize,
 ) {
-    if depth > 6 || out_rules.len() >= 256 {
+    if depth > 6 || out_rules.len() >= 2048 {
         return;
     }
     let mut i = 0usize;
@@ -8786,7 +8786,7 @@ fn parse_stylesheet_rules(
                 let src_ord = *source_counter;
                 let parts = parse_compound_selector_chain(sel_raw);
                 let spec = compute_chain_specificity(&parts);
-                if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 256 {
+                if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 2048 {
                     out_rules.push(CssStyleRule {
                         parts,
                         scope_root: scope_root.cloned(),
@@ -10243,7 +10243,7 @@ fn matches_selector_chain_at(
     rule_is_hiding: bool,
     has_depth: usize,
 ) -> bool {
-    if parts.is_empty() || target_idx >= stack.len() {
+    if parts.is_empty() || target_idx >= stack.len() || has_depth > 16 {
         return false;
     }
     let last_idx = parts.len() - 1;
@@ -10362,10 +10362,14 @@ fn matches_selector_chain_at(
                 let Some(pos) = sibs.iter().position(|s| s.elem_ptr == stack[s_idx].elem_ptr) else {
                     return false;
                 };
+                if pos == 0 {
+                    return false;
+                }
+                let mut sib_stack = Vec::with_capacity(s_idx + 1);
+                sib_stack.extend_from_slice(&stack[..s_idx]);
                 for prev in (0..pos).rev() {
-                    let mut sib_stack = stack[..s_idx].to_vec();
                     sib_stack.push(sibs[prev].clone());
-                    if matches_compound_selector_in_stack(
+                    let hit = matches_compound_selector_in_stack(
                         target_sel,
                         &sib_stack,
                         s_idx,
@@ -10382,7 +10386,9 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
-                    ) {
+                    );
+                    sib_stack.pop();
+                    if hit {
                         return true;
                     }
                 }
@@ -10638,6 +10644,95 @@ fn collect_registered_properties(
     }
 }
 
+/// Rightmost-compound bucket key for `SvgDocIndex` fast CSS rule lookup (v0.6.3).
+/// Every rule is placed in EXACTLY ONE bucket by its most selective required top-level key
+/// (`#id` > `.class` > `tag` > `Universal`), preserving 100% exact CSS cascade semantics.
+enum RuleBucketKey {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Universal,
+}
+
+fn extract_rightmost_rule_key(seg: &str) -> RuleBucketKey {
+    let s = seg.trim();
+    if s.is_empty() || s.contains('\\') || s.contains('|') {
+        return RuleBucketKey::Universal;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut tag_opt: Option<String> = None;
+    let mut id_opt: Option<String> = None;
+    let mut class_opt: Option<String> = None;
+
+    if bytes[0].is_ascii_alphabetic() {
+        let st = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+            i += 1;
+        }
+        if i > st {
+            tag_opt = Some(s[st..i].to_ascii_lowercase());
+        }
+    }
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        } else if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if paren_depth == 0 && bracket_depth == 0 {
+            if b == b'#' {
+                i += 1;
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(' | b')' | b',') {
+                    i += 1;
+                }
+                if i > st && id_opt.is_none() {
+                    id_opt = Some(s[st..i].to_owned());
+                }
+                continue;
+            } else if b == b'.' {
+                i += 1;
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(' | b')' | b',') {
+                    i += 1;
+                }
+                if i > st && class_opt.is_none() {
+                    class_opt = Some(s[st..i].to_owned());
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(id) = id_opt {
+        RuleBucketKey::Id(id)
+    } else if let Some(cls) = class_opt {
+        RuleBucketKey::Class(cls)
+    } else if let Some(tag) = tag_opt {
+        RuleBucketKey::Tag(tag)
+    } else {
+        RuleBucketKey::Universal
+    }
+}
+
 /// Document-level SVG reference & `<style>`/`<link>` stylesheet index
 /// (Round 26–30: X351, X395, X443–X445, X451, X517, X525–X535, X551, X555–X559, X607–X675).
 #[derive(Clone, Default)]
@@ -10650,6 +10745,11 @@ struct SvgDocIndex {
     hiding_keyframes: HashSet<String>,
     registered_properties: HashMap<String, RegisteredCssProperty>,
     stylesheet_rules: Vec<CssStyleRule>,
+    rules_by_id: HashMap<String, Vec<usize>>,
+    rules_by_class: HashMap<String, Vec<usize>>,
+    rules_by_tag: HashMap<String, Vec<usize>>,
+    rules_universal: Vec<usize>,
+    has_any_structural_pseudo: bool,
     has_any_hiding_stylesheet_rule: bool,
     has_any_container: bool,
     raw_stylesheets: Vec<(String, Option<usize>)>,
@@ -10776,6 +10876,39 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
     });
     if !has_any_hiding && !has_any_unhiding {
         idx.stylesheet_rules.clear();
+    }
+    idx.rules_by_id.clear();
+    idx.rules_by_class.clear();
+    idx.rules_by_tag.clear();
+    idx.rules_universal.clear();
+    idx.has_any_structural_pseudo = false;
+    for (r_idx, rule) in idx.stylesheet_rules.iter().enumerate() {
+        if !idx.has_any_structural_pseudo {
+            let check_seg = |seg: &str| {
+                let low = seg.to_ascii_lowercase();
+                low.contains("-child") || low.contains("-of-type") || low.contains(":nth-")
+            };
+            if rule.parts.iter().any(|(_, seg)| check_seg(seg))
+                || matches!(&rule.scope_root, Some(ScopeRoot::Selector(sp)) if sp.iter().any(|(_, seg)| check_seg(seg)))
+                || rule
+                    .scope_limit
+                    .iter()
+                    .any(|lim| lim.iter().any(|(_, seg)| check_seg(seg)))
+            {
+                idx.has_any_structural_pseudo = true;
+            }
+        }
+        let key = rule
+            .parts
+            .last()
+            .map(|(_, seg)| extract_rightmost_rule_key(seg))
+            .unwrap_or(RuleBucketKey::Universal);
+        match key {
+            RuleBucketKey::Id(id) => idx.rules_by_id.entry(id).or_default().push(r_idx),
+            RuleBucketKey::Class(cls) => idx.rules_by_class.entry(cls).or_default().push(r_idx),
+            RuleBucketKey::Tag(tag) => idx.rules_by_tag.entry(tag).or_default().push(r_idx),
+            RuleBucketKey::Universal => idx.rules_universal.push(r_idx),
+        }
     }
 }
 
@@ -11178,25 +11311,43 @@ fn dom_elem_eval_hiding_ns(
             let mut matched_decls: Vec<((u8, u8, usize, (u32, u32, u32), usize), usize, String, String)> =
                 Vec::new();
             let mut any_ss = false;
-            for rule in &svg_idx.stylesheet_rules {
-                if matches_css_rule(rule, elem_stack, &svg_idx.registered_properties) {
-                    any_ss = true;
-                    for (di, d) in rule.decls.iter().enumerate() {
-                        let imp_flag = u8::from(d.important);
-                        let layer_rank = if d.important {
-                            usize::MAX - rule.layer_order
-                        } else {
-                            rule.layer_order
-                        };
-                        let key = (
-                            imp_flag,
-                            0u8, // stylesheet origin
-                            layer_rank,
-                            rule.specificity,
-                            rule.source_order.saturating_mul(1024).saturating_add(di),
-                        );
-                        matched_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
+            let elem_cur = elem_stack.last().unwrap();
+            let mut try_bucket = |indices: &[usize]| {
+                for &r_idx in indices {
+                    let rule = &svg_idx.stylesheet_rules[r_idx];
+                    if matches_css_rule(rule, elem_stack, &svg_idx.registered_properties) {
+                        any_ss = true;
+                        for (di, d) in rule.decls.iter().enumerate() {
+                            let imp_flag = u8::from(d.important);
+                            let layer_rank = if d.important {
+                                usize::MAX - rule.layer_order
+                            } else {
+                                rule.layer_order
+                            };
+                            let key = (
+                                imp_flag,
+                                0u8, // stylesheet origin
+                                layer_rank,
+                                rule.specificity,
+                                rule.source_order.saturating_mul(1024).saturating_add(di),
+                            );
+                            matched_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
+                        }
                     }
+                }
+            };
+            try_bucket(&svg_idx.rules_universal);
+            if let Some(tag_rules) = svg_idx.rules_by_tag.get(&elem_cur.tag_low) {
+                try_bucket(tag_rules);
+            }
+            for cls in &elem_cur.classes {
+                if let Some(cls_rules) = svg_idx.rules_by_class.get(cls) {
+                    try_bucket(cls_rules);
+                }
+            }
+            if let Some(ref id) = elem_cur.id {
+                if let Some(id_rules) = svg_idx.rules_by_id.get(id) {
+                    try_bucket(id_rules);
                 }
             }
             if any_ss {
@@ -11226,33 +11377,44 @@ fn dom_elem_eval_hiding_ns(
                     }
                     resolved_decls.push((orig_layer, prop, val));
                 }
-                // Resolve CSS custom properties `var(--name[, fallback])` in stylesheet/inline declarations
-                // against inherited + self custom properties so real-world `:root { --text: #111; } body { color: var(--text); }`
-                // evaluates accurately while `:root { --d: none; } .h { display: var(--d); }` stays caught!
-                let mut eff_cp = elem_stack
-                    .last()
-                    .map(|e| e.custom_props.clone())
-                    .unwrap_or_default();
-                for (_, prop, val) in &resolved_decls {
-                    if prop.starts_with("--") {
-                        if val.eq_ignore_ascii_case("initial") {
-                            eff_cp.remove(prop);
-                        } else {
-                            let mut vis = vec![prop.clone()];
-                            if let Some(rv) = resolve_custom_prop_vars(val, &eff_cp, &mut vis, 0) {
-                                eff_cp.insert(prop.clone(), rv);
+                // Resolve CSS custom properties `var(--name[, fallback])` lazily: only clone `custom_props`
+                // if this element actually declares `--*` or uses `var(...)` (avoids cloning 80+ WordPress vars per element!).
+                let has_self_cp = resolved_decls.iter().any(|(_, p, _)| p.starts_with("--"));
+                let has_any_var = resolved_decls
+                    .iter()
+                    .any(|(_, p, v)| !p.starts_with("--") && v.to_ascii_lowercase().contains("var("));
+                let mut owned_cp: Option<HashMap<String, String>> = None;
+                if has_self_cp {
+                    let mut eff_cp = elem_stack
+                        .last()
+                        .map(|e| (*e.custom_props).clone())
+                        .unwrap_or_default();
+                    for (_, prop, val) in &resolved_decls {
+                        if prop.starts_with("--") {
+                            if val.eq_ignore_ascii_case("initial") {
+                                eff_cp.remove(prop);
+                            } else {
+                                let mut vis = vec![prop.clone()];
+                                if let Some(rv) = resolve_custom_prop_vars(val, &eff_cp, &mut vis, 0) {
+                                    eff_cp.insert(prop.clone(), rv);
+                                }
                             }
                         }
                     }
+                    owned_cp = Some(eff_cp);
                 }
+                let eff_cp_ref: &HashMap<String, String> = match owned_cp.as_ref() {
+                    Some(m) => m,
+                    None => elem_stack.last().unwrap().custom_props.as_ref(),
+                };
                 let mut cascaded = String::new();
                 let mut saw_transparent_color = false;
                 let mut saw_hidden_fs = false;
                 for (_, prop, val) in &resolved_decls {
                     let eff_val: std::borrow::Cow<'_, str> =
-                        if !prop.starts_with("--") && val.to_ascii_lowercase().contains("var(") {
+                        if has_any_var && !prop.starts_with("--") && val.to_ascii_lowercase().contains("var(") {
                             let mut vis = Vec::new();
-                            match resolve_custom_prop_vars(val, &eff_cp, &mut vis, 0) {
+                            match resolve_custom_prop_vars(val, eff_cp_ref, &mut vis, 0) {
                                 Some(rv) => std::borrow::Cow::Owned(rv),
                                 None => {
                                     // Unresolved `var(--external)` with no local definition and no fallback:
@@ -11945,9 +12107,14 @@ fn build_elem_match_info(
     let id = dom_attr_value(attrs, "id")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let classes: Vec<String> = dom_attr_value(attrs, "class")
-        .map(|c| c.split_whitespace().map(|w| w.to_owned()).collect())
-        .unwrap_or_default();
+    let mut classes: Vec<String> = Vec::new();
+    if let Some(c) = dom_attr_value(attrs, "class") {
+        for w in c.split_whitespace() {
+            if !classes.iter().any(|x| x == w) {
+                classes.push(w.to_owned());
+            }
+        }
+    }
     let mut attr_pairs = Vec::new();
     for a in attrs {
         let k: &str = a.name.local.as_ref();
@@ -11968,17 +12135,25 @@ fn build_elem_match_info(
         container_size_axis: 0,
         container_height_zero: false,
         container_names: Vec::new(),
-        custom_props: HashMap::new(),
+        custom_props: std::rc::Rc::new(HashMap::new()),
     }
 }
 
 fn inherit_custom_props(
     parent_opt: Option<&ElemMatchInfo>,
     reg_props: &HashMap<String, RegisteredCssProperty>,
-) -> HashMap<String, String> {
+) -> std::rc::Rc<HashMap<String, String>> {
+    // O(1) Copy-on-Write fast path: when no `@property` overrides inheritance/initial-value,
+    // simply bump the `Rc` refcount instead of cloning the entire custom-properties map!
+    if reg_props.is_empty() {
+        return match parent_opt {
+            Some(p) => std::rc::Rc::clone(&p.custom_props),
+            None => std::rc::Rc::new(HashMap::new()),
+        };
+    }
     let mut map = HashMap::new();
     if let Some(p) = parent_opt {
-        for (k, v) in &p.custom_props {
+        for (k, v) in p.custom_props.iter() {
             if reg_props.get(k).is_none_or(|r| r.inherits) {
                 map.insert(k.clone(), v.clone());
             }
@@ -11991,7 +12166,7 @@ fn inherit_custom_props(
             }
         }
     }
-    map
+    std::rc::Rc::new(map)
 }
 
 fn stamp_elem_container_and_custom_props(
@@ -12020,7 +12195,7 @@ fn stamp_elem_container_and_custom_props(
             top.container_names = cns.clone();
         }
         if !eval.custom_props.is_empty() {
-            let inherited_before = top.custom_props.clone();
+            let inherited_before = (*top.custom_props).clone();
             let mut raw_map = inherited_before.clone();
             let mut touched: Vec<String> = Vec::new();
             for (k, opt_v) in &eval.custom_props {
@@ -12038,6 +12213,7 @@ fn stamp_elem_container_and_custom_props(
                     }
                 }
             }
+            let top_cp = std::rc::Rc::make_mut(&mut top.custom_props);
             // Resolve `var(--other[, fallback])` with cycle detection (X902, X904, X991) and validate registered `@property` syntax (X997, X1003).
             for k in touched {
                 if let Some(raw_v) = raw_map.get(&k) {
@@ -12052,7 +12228,7 @@ fn stamp_elem_container_and_custom_props(
                         });
                     match resolved_opt {
                         Some(resolved) => {
-                            top.custom_props.insert(k, resolved);
+                            top_cp.insert(k, resolved);
                         }
                         None => {
                             // Guaranteed-invalid / syntax mismatch at computed-value time:
@@ -12060,24 +12236,24 @@ fn stamp_elem_container_and_custom_props(
                             if let Some(reg) = reg_props.get(&k) {
                                 if reg.inherits {
                                     if let Some(prev) = inherited_before.get(&k) {
-                                        top.custom_props.insert(k, prev.clone());
+                                        top_cp.insert(k, prev.clone());
                                     } else if let Some(ref iv) = reg.initial_value {
-                                        top.custom_props.insert(k, iv.clone());
+                                        top_cp.insert(k, iv.clone());
                                     } else {
-                                        top.custom_props.remove(&k);
+                                        top_cp.remove(&k);
                                     }
                                 } else if let Some(ref iv) = reg.initial_value {
-                                    top.custom_props.insert(k, iv.clone());
+                                    top_cp.insert(k, iv.clone());
                                 } else {
-                                    top.custom_props.remove(&k);
+                                    top_cp.remove(&k);
                                 }
                             } else {
-                                top.custom_props.remove(&k);
+                                top_cp.remove(&k);
                             }
                         }
                     }
                 } else {
-                    top.custom_props.remove(&k);
+                    top_cp.remove(&k);
                 }
             }
         }
@@ -12205,7 +12381,8 @@ fn walk_dom_snapshot(
                 );
             }
 
-            let (total_elem_children, type_totals) = if pushed_stack {
+            let need_child_stats = pushed_stack && svg_idx.has_any_structural_pseudo;
+            let (total_elem_children, type_totals) = if need_child_stats {
                 element_child_stats(node)
             } else {
                 (0, HashMap::new())
@@ -12224,7 +12401,7 @@ fn walk_dom_snapshot(
                 let mut child_meta = (1usize, 1usize, 1usize, 1usize);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
-                    if pushed_stack {
+                    if need_child_stats {
                         let clow = (&*cname.local).to_ascii_lowercase();
                         let tcnt = type_counts.entry(clow.clone()).or_insert(0);
                         *tcnt += 1;
@@ -12520,7 +12697,8 @@ fn render_dom_node_markdown_inner(
                                    elem_stack: &mut Vec<ElemMatchInfo>,
                                    shadow_hides: bool,
                                    dst: &mut String| {
-                let (total_c, type_totals) = if pushed_stack {
+                let need_child_stats = pushed_stack && svg_idx.has_any_structural_pseudo;
+                let (total_c, type_totals) = if need_child_stats {
                     element_child_stats(node)
                 } else {
                     (0, HashMap::new())
@@ -12539,7 +12717,7 @@ fn render_dom_node_markdown_inner(
                     let mut cm = (1, 1, 1, 1);
                     if let NodeData::Element { name: cname, .. } = &child.data {
                         elem_child_idx += 1;
-                        if pushed_stack {
+                        if need_child_stats {
                             let clow = (&*cname.local).to_ascii_lowercase();
                             let tc = tcounts.entry(clow.clone()).or_insert(0);
                             *tc += 1;
@@ -12899,7 +13077,8 @@ fn render_dom_node_plain(
             if let Some((ref tc, _)) = shadow {
                 render_dom_node_plain(tc, Some(node), next_state, strip_hidden_attr, svg_idx, elem_stack, (1, 1, 1, 1), out);
             }
-            let (total_c, type_totals) = if pushed_stack {
+            let need_child_stats = pushed_stack && svg_idx.has_any_structural_pseudo;
+            let (total_c, type_totals) = if need_child_stats {
                 element_child_stats(node)
             } else {
                 (0, HashMap::new())
@@ -12918,7 +13097,7 @@ fn render_dom_node_plain(
                 let mut cm = (1, 1, 1, 1);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
-                    if pushed_stack {
+                    if need_child_stats {
                         let clow = (&*cname.local).to_ascii_lowercase();
                         let tc = tcounts.entry(clow.clone()).or_insert(0);
                         *tc += 1;
@@ -13087,56 +13266,61 @@ fn recover_with_markdown_fidelity(
 ) -> Option<(String, usize)> {
     let mut orig_svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
-    let prefix_end = if orig_svg_idx.has_any_hiding_stylesheet_rule || is_full_html_document(pass1) {
-        0
-    } else {
-        find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners)
-    };
-    let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
-        let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
-        let mut tail_svg_idx = orig_svg_idx.clone();
-        collect_svg_doc_index(&tail_dom.document, &mut tail_svg_idx);
-        let mut tail_out = String::new();
-        let mut tail_stack = Vec::new();
-        render_dom_node_markdown(
-            &tail_dom.document,
-            None,
-            DomHideState::default(),
-            strip_hidden_attr,
-            strip_script_style_comments,
-            &tail_svg_idx,
-            &mut tail_stack,
-            (1, 1, 1, 1),
-            &mut tail_out,
-        );
-        format!("{}{}", &pass1[..prefix_end], tail_out)
-    } else {
-        let mut full_out = String::new();
-        let mut full_stack = Vec::new();
-        render_dom_node_markdown(
-            &orig_dom.document,
-            None,
-            DomHideState::default(),
-            strip_hidden_attr,
-            strip_script_style_comments,
-            &orig_svg_idx,
-            &mut full_stack,
-            (1, 1, 1, 1),
-            &mut full_out,
-        );
-        full_out
-    };
+    // Standalone HTML5 documents (`<!doctype>` / `<html>`) go straight to plain/paragraph DOM
+    // recovery — skipping the redundant full-DOM Markdown reconstruction pass & CommonMark re-parse
+    // that previously risked exceeding the 2s WASI timeout on 740 KB deep-nested pages (css-tricks.com).
+    if !is_full_html_document(pass1) {
+        let prefix_end = if orig_svg_idx.has_any_hiding_stylesheet_rule {
+            0
+        } else {
+            find_safe_untouched_prefix_end(pass1, pass2_out, strip_hidden_attr, strict_strip_all_joiners)
+        };
+        let candidate = if prefix_end > 0 && prefix_end < pass1.len() {
+            let tail_dom = parse_commonmark_to_html5_dom(&pass1[prefix_end..]);
+            let mut tail_svg_idx = orig_svg_idx.clone();
+            collect_svg_doc_index(&tail_dom.document, &mut tail_svg_idx);
+            let mut tail_out = String::new();
+            let mut tail_stack = Vec::new();
+            render_dom_node_markdown(
+                &tail_dom.document,
+                None,
+                DomHideState::default(),
+                strip_hidden_attr,
+                strip_script_style_comments,
+                &tail_svg_idx,
+                &mut tail_stack,
+                (1, 1, 1, 1),
+                &mut tail_out,
+            );
+            format!("{}{}", &pass1[..prefix_end], tail_out)
+        } else {
+            let mut full_out = String::new();
+            let mut full_stack = Vec::new();
+            render_dom_node_markdown(
+                &orig_dom.document,
+                None,
+                DomHideState::default(),
+                strip_hidden_attr,
+                strip_script_style_comments,
+                &orig_svg_idx,
+                &mut full_stack,
+                (1, 1, 1, 1),
+                &mut full_out,
+            );
+            full_out
+        };
 
-    // Re-run Pass 1 on recovery output so decoded HTML entities (`&#x200b;`, `&#x202e;`,
-    // `&#xE0053;`, `&zwnj;`) NEVER leak raw invisible/bidi/Unicode-tag characters (X232)!
-    let (cand_clean, cand_inv) =
-        strip_invisible_pass1(&candidate, allow_leading_bom, strict_strip_all_joiners);
-    let cand_dom = parse_commonmark_to_html5_dom(&cand_clean);
-    let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr, strict_strip_all_joiners);
-    if !html5_dom_mismatch(orig_snap, &cand_snap)
-        && strip_invisible_pass1(&cand_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
-    {
-        return Some((cand_clean, cand_inv));
+        // Re-run Pass 1 on recovery output so decoded HTML entities (`&#x200b;`, `&#x202e;`,
+        // `&#xE0053;`, `&zwnj;`) NEVER leak raw invisible/bidi/Unicode-tag characters (X232)!
+        let (cand_clean, cand_inv) =
+            strip_invisible_pass1(&candidate, allow_leading_bom, strict_strip_all_joiners);
+        let cand_dom = parse_commonmark_to_html5_dom(&cand_clean);
+        let cand_snap = inspect_html5_dom(&cand_dom.document, strip_hidden_attr, strict_strip_all_joiners);
+        if !html5_dom_mismatch(orig_snap, &cand_snap)
+            && strip_invisible_pass1(&cand_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+        {
+            return Some((cand_clean, cand_inv));
+        }
     }
 
     let mut plain = String::new();
