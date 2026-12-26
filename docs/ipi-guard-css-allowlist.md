@@ -1,6 +1,6 @@
-# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.2`)
+# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.3`)
 
-This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.2`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist. Standalone HTML documents (starting with `<!doctype ...>` or `<html ...>` after optional BOM, whitespace, and leading HTML comments) are parsed directly with WHATWG `html5ever` without CommonMark preprocessing so blank lines and tab/4-space indentation never corrupt HTML tag nesting.
+This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.3`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist. Standalone HTML documents (starting with `<!doctype ...>` or `<html ...>` after optional BOM, whitespace, and leading HTML comments) are parsed directly with WHATWG `html5ever` without CommonMark preprocessing so blank lines and tab/4-space indentation never corrupt HTML tag nesting.
 
 Publishing this allowlist separates two fundamentally different audit outcomes:
 
