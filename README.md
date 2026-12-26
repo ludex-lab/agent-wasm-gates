@@ -1,6 +1,19 @@
 # `agent-wasm-gates`
 
-Air-gapped **WASI Preview 2 (`wasm32-wasip2`)** governance gates implementing the standard `sakanacode:middleware@0.1.0` (`middleware.wit`) interface, plus a capability-zero stdin/stdout CLI runner (`agent-wasm-gate`) that works with **any** AI coding agent or CLI hook (Claude Code, Codex CLI, Antigravity, Cursor, `sakanacode-core`, or custom Python/Rust adapters).
+Air-gapped **WASI Preview 2 (`wasm32-wasip2`)** & **import-0 Core WASM (`wasm32-unknown-unknown`)** governance gates implementing the `sakanacode:middleware@0.1.0` (`middleware.wit`) interface, plus a capability-zero stdin/stdout CLI runner (`agent-wasm-gate`) that works with **any** AI coding agent or CLI hook (Claude Code, Codex CLI, Antigravity, Cursor, `sakanacode-core`, `wasmi` kernels, or custom Python/Rust adapters).
+
+> **Immune-System Security Model:** Treat deterministic WASM gates as **Stage 1 innate immunity** (`< 2 ms` warm `.cwasm`, `$0` API cost, zero host privileges) positioned outside the probabilistic LLM loop — blocking concealed prompt injections, encoded supply-chain skill payloads, tool-schema widening, and privacy leaks before any model sees untrusted text, while optionally handing ambiguous natural-language payloads to a **Stage 2** local SLM/human review queue.
+
+## Gate Catalog (`v0.6.0`)
+
+| Priority | Gate | Version | Hooks | Target & Size | Role |
+|---:|---|---|---|---|---|
+| `300` | `@naru/tool-schema-pin` | `v0.2.2` | `model.before_call`, `tool.before_execute` | `wasm32-wasip2` (`159 KiB`) | Pins tool schemas & blocks mid-session argument widening |
+| `275` | `@naru/skill-intake-guard` | `v0.1.3` | `tool.after_execute` | `wasm32-wasip2` (`168 KiB`) | Blocks external `SKILL.md` covert payloads (Base64, Hex, ROT13, URL-`%xx`, ASCII decimal, reversed strings, plaintext secrecy+action) with dual-action `deny` + `[QUARANTINED]` rewrite & zero payload echo |
+| `250` | `@yeoul/boundary-guard` | `v0.2.1` | `tool.before_execute`, `model.after_response` | `wasm32-wasip2` (`153 KiB`) | Blocks private POSIX/Windows path reads & redacts outward host-path / identity leaks |
+| `225` | `@yeoul/output-hygiene-guard` | `v0.1.0` | `model.after_response` | `wasm32-wasip2` (`144 KiB`) | Deterministic outbound hygiene (empty replies, leaked control/reasoning tokens, script corruption, CRLF-safe) |
+| `200` | `@naru/ipi-guard` | **`v0.6.0`** | `tool.after_execute` | `wasm32-wasip2` (`1.2 MiB`) | 3-pass IPI sanitizer (Unicode tags/bidi, CommonMark 0.31, HTML5 DOM + **Closed-Grammar CSS Allowlist** & Kleene 3-valued logic) |
+| — | `naru_ipi_guard_core` | **`v0.6.0`** | Direct ABI v1 (`inspect`) | `wasm32-unknown-unknown` (**0 imports**, `1.1 MiB`) | Exact same `@naru/ipi-guard` engine compiled for `wasmi` / `no_std` embedded & AI OS kernels |
 
 ## Design Principles
 
@@ -43,8 +56,9 @@ shasum -a 256 -c SHA256SUMS.txt
 # 3. Run the 3-scenario demo (Base64 SKILL.md attack deny · benign allow · hidden-HTML IPI strip)
 bash scripts/demo-skill-intake.sh
 
-# 4. Run the zero-dependency Python client test suite
+# 4. Run the zero-dependency Python client test suite & pre-public audit
 python3 -B -m unittest discover -s adapters/python
+bash scripts/audit-public-release.sh
 ```
 
 ### Host Integrations & Docs
@@ -52,7 +66,7 @@ python3 -B -m unittest discover -s adapters/python
 - **Claude Code hooks:** Copy [adapters/claude-code/settings.snippet.json](adapters/claude-code/settings.snippet.json) into `.claude/settings.json` and point it to [adapters/claude-code/hook.sh](adapters/claude-code/hook.sh).
 - **Codex CLI / Shell wrappers:** Invoke [adapters/codex-cli/hook.sh](adapters/codex-cli/hook.sh) on `tool.before_execute`, `tool.after_execute`, or `model.after_response`.
 - **Python 3 SDK (stdlib-only):** Import `WasmGateClient` from [adapters/python/wasm_gate_client.py](adapters/python/wasm_gate_client.py) (supports `--sha256`, `--precompile`, and `--cache-readonly --cwasm-sha256`).
-- **Deep dives:** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), and the formal [CSS Closed-Grammar Allowlist (`v0.6.0`)](docs/ipi-guard-css-allowlist.md).
+- **Deep dives:** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/ipi-guard-css-allowlist.md](docs/ipi-guard-css-allowlist.md), [SECURITY.md](SECURITY.md), and [docs/PUBLIC-RELEASE-CHECKLIST.md](docs/PUBLIC-RELEASE-CHECKLIST.md).
 
 ## Contributing (Branch & PR Convention)
 
