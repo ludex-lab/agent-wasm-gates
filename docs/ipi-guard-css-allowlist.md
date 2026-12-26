@@ -1,6 +1,6 @@
-# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.0`)
+# `@naru/ipi-guard` Closed-Grammar CSS Allowlist Specification (`v0.6.1`)
 
-This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.0`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist.
+This document defines the exact, finite CSS grammar that `@naru/ipi-guard` (`v0.6.1`) evaluates precisely, and the **fail-closed boundary** applied whenever a **hiding-relevant** CSS rule crosses outside this allowlist.
 
 Publishing this allowlist separates two fundamentally different audit outcomes:
 
@@ -35,9 +35,9 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
 | `@supports` | Evaluated | `(prop: val)`, `selector(<single-complex-selector>)`, `font-format(<keyword>)`, `font-tech(<keyword>)`, `not`/`and`/`or` |
 | `@container` | Evaluated (with Kleene fail-closed on out-of-allowlist size math/queries) | Named/unnamed size queries (`inline-size`/`size`), `style(--prop[: val])`, `not`/`and`/`or` |
 | `@layer` | Evaluated | Statement order (`@layer a, b;`), named/nested/anonymous blocks, `!important` layer reversal, layer-aware `revert-layer` |
-| `@scope` | Evaluated | Explicit `(@scope (<root>) [to (<limit>)])` and implicit parent scoping |
+| `@scope` | Evaluated | Explicit `(@scope (<root>) [to (<limit>)])` and implicit parent scoping; `&` maps to `:scope`, and selectors without `:scope` match strict descendants only |
 | `@property` | Evaluated | Custom property registration (`syntax`, `inherits`, `initial-value`) with computed-value canonicalization |
-| `@keyframes` / `@-webkit-keyframes` | Evaluated | Hiding keyframe detection referenced by `animation` / `animation-name` |
+| `@keyframes` / `@-webkit-keyframes` | Conservative fail-closed (timing outside allowlist) | Any `animation` / `animation-name` referencing a hiding `@keyframes` is treated as hiding without evaluating `animation-duration` (`0s`), `animation-delay`, or `animation-fill-mode` (time-dependent animation scheduling is explicitly outside the static allowlist) |
 | `@import` | Evaluated | Top-level `data:text/css` URIs (only before non-`@charset`/`@layer`-statement rules), with `layer`, `layer(name)`, `supports(...)`, and `<media>` |
 | `@charset` | Allowed (no-op) | Valid before `@import` |
 | Unknown / unrecognized `@foo` | Dropped (CSS Syntax 3) | Does not invalidate subsequent `@import` |
@@ -74,10 +74,10 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
 
 ### 4.1 Evaluated Math Allowlist
 
-- **Operators:** `+`, `-` (strict CSS Values 4 whitespace required on both sides; e.g. `calc(10px+5px)` is `Invalid → False`), `*`, `/`, nested parentheses.
+- **Operators & dimensional rules:** `+`, `-` (strict CSS Values 4 whitespace required on both sides; matching dimensions required so `calc(10px + 5)` is `Invalid → False`), `*` (`length * length` is `Invalid → False`), `/`, nested parentheses. In `@media`/`@container` length comparisons, bare nonzero unitless numbers (e.g. `width > 100`) are `Invalid → False` (`0` is allowed).
 - **Functions:** `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `sign()`, `sqrt()`.
 - **CSS Values 4 constants:** `infinity`, `+infinity`, `-infinity`, `pi`, `-pi`, `e`, `-e`.
-- **Units:** `px`, `em` (`16px`), `rem` (`16px`), `cm`, `mm`, `q`, `in`, `pt`, `pc`, `vw`, `vh`, `vmin`, `vmax`, `ch`, `ex`, `ic`, `cap`, `lh`, `rlh`, `cqw`, `cqh`, `cqi`, `cqb`, `vi`, `vb`.
+- **Units (`800×600` baseline viewport/container):** `px`, `em` (`16px`), `rem` (`16px`), `cm`, `mm`, `q`, `in`, `pt`, `pc`, `vw`/`svw`/`lvw`/`dvw`/`vi` (`8px`), `vh`/`svh`/`lvh`/`dvh`/`vb` (`6px`), `vmin` (`6px`), `vmax` (`8px`), `cqw`/`cqi` (`vp_w/100`), `cqh`/`cqb` (`vp_h/100`), `cqmin`, `cqmax`, `ch`, `ex`, `ic`, `cap`, `lh`, `rlh`.
 
 ### 4.2 Out-of-Allowlist Math Functions (Fail-Closed `Unknown → True` on Hiding Rules)
 
@@ -95,9 +95,10 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
   - `<length>` (lengths + §4.1 math canonicalized to `px`)
   - `<percentage>` (canonicalized to `%`)
   - `<length-percentage>`
-  - `<color>` (all 148 standard CSS Color 4 named colors, `transparent`, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()` canonicalized to `rgba(r, g, b, a)`; `currentcolor` preserved; CSS Color 4/5 `oklch()`/`lab()`/`color-mix()`/`light-dark()` validated via alpha grammar)
+  - `<color>` (all 148 standard CSS Color 4 named colors, `transparent`, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`, and `rgb()`/`rgba()` canonicalized to `rgba(r, g, b, a)`; `currentcolor` and `hsl()`/`hsla()`/`oklch()`/`lab()`/`color-mix()`/`light-dark()` validated without forcing `hsl()` ↔ named-color equality)
   - `<custom-ident>` and literal keyword alternations (`a | b`)
-- **Cycle & fallback semantics:** `var(--a, fallback)` resolves cyclic references to the guaranteed-invalid fallback; syntax mismatch on a registered property falls back to inherited value (if `inherits: true`) or `initial-value`.
+- **Unregistered custom properties:** Internal whitespace is preserved verbatim (only leading/trailing whitespace trimmed, matching Chrome 159).
+- **Cycle & fallback semantics:** `var(--a, fallback)` resolves cyclic references to the guaranteed-invalid fallback; syntax mismatch on a registered property falls back to inherited value (if `inherits: true`) or `initial-value`. Locally defined custom properties are also substituted into cascaded `color` / `font-size` / hiding declarations before closed-grammar evaluation; undefined external `var(--token)` with no local definition and no fallback on `color` / `font-size` falls back to inherited visible values (guaranteed-invalid per CSS Custom Properties §3).
 
 ---
 
@@ -113,7 +114,7 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
   - `:dir()`, `:lang()`, `:state()`, `:host()`, `:host-context()`, `:matches()`, `:-webkit-any()`
 - **Pseudo-elements:**
   - Standard non-functional (`::before`, `::after`, `::first-line`, `::first-letter`, `::selection`, `::marker`, `::placeholder`, `::backdrop`, `::file-selector-button`, `::cue`, `::cue-region`, `::target-text`, `::spelling-error`, `::grammar-error`, `::view-transition`, `::details-content`, `::picker-icon`, `::checkmark`, `::scroll-marker`, `::scroll-marker-group`, `::column`, `::search-text`)
-  - Functional (`::part(<ident>+)`, `::highlight(<custom-ident>)`, `::slotted(<single-compound-selector>)`, `::view-transition-*`, `::picker()`, `::scroll-button()`, `::cue()`, `::cue-region()`, `::active-view-transition-type()`) — validates CSS `<ident>` syntax (rejects unescaped digit-leading names like `1bad`)
+  - Functional (`::part(<ident>+)`, `::highlight(<custom-ident>)`, `::slotted(<single-compound-selector>)`, `::picker(select)` only, `::view-transition-*`, `::scroll-button()`, `::cue()`, `::cue-region()`, `::active-view-transition-type()`) — validates CSS `<ident>` syntax (rejects unescaped digit-leading names like `1bad`)
   - Chaining rules: `::before::marker` / `::after::marker` allowed; `::selection:window-inactive` allowed; `::part()` rejects structural pseudo-classes and `:has()`; `::slotted()` rejects all following pseudo-classes; `::before`/`::after` reject following pseudo-classes.
   - `::-webkit-*`: accepted in normal selector lists (matching Chrome 159 parser), restricted to known Chrome scrollbar/form pseudo-elements inside `@supports selector(...)`.
 
@@ -122,5 +123,6 @@ Conditional CSS guards (`@media`, `@container`, `<style media>`, `<link media>`,
 ## 7. Box Model, Containment, and HTML `hidden`
 
 - **Blockification:** `float: left|right|inline-start|inline-end`, `position: absolute|fixed`, or a direct parent with `display: flex|inline-flex|grid|inline-grid` blockifies inline boxes (unless `display: contents`), enabling both `container-type: inline-size|size` and `hidden="until-found"` (`content-visibility: hidden`).
-- **Non-container exclusions (CSS Containment 3 §2.2):** Non-atomic inline boxes, `display: contents`, `display: table` / `inline-table`, internal table boxes (`table-row`, `table-row-group`, `table-header-group`, `table-footer-group`, `table-column`, `table-column-group`, `table-caption`), native HTML table elements (`<table>`, `<thead>`, `<tbody>`, `<tfoot>`, `<tr>`, `<col>`, `<colgroup>`, `<caption>` unless overridden by a non-table `display`), and ruby boxes cannot establish size containers.
-- **Inline hiding declarations:** Any hiding-relevant declaration (`display`, `visibility`, `opacity`, `font-size`, `color`, `transform`, `clip-path`, `mask`, `filter`, `content-visibility`, `text-indent`, `position`+offscreen inset, `zoom`, `all`, etc.) using dynamic/unmodeled CSS values (`var()`, `env()`, unknown functions) fails closed (`out_of_grammar = true`).
+- **Non-container exclusions (CSS Containment 3 §2.2 / Chrome 159):** Non-atomic inline boxes, `display: contents`, `display: table` / `inline-table`, internal table boxes including `table-cell` (`table-row`, `table-row-group`, `table-header-group`, `table-footer-group`, `table-column`, `table-column-group`, `table-caption`, `table-cell`), native HTML table elements (`<table>`, `<thead>`, `<tbody>`, `<tfoot>`, `<tr>`, `<td>`, `<th>`, `<col>`, `<colgroup>`, `<caption>` unless overridden by a non-table `display`), and ruby boxes cannot establish size containers.
+- **`font:` shorthand grammar:** Evaluates global keywords (`inherit`/`initial`/`unset`/`revert`/`revert-layer`), system font keywords (`caption`/`icon`/`menu`/`message-box`/`small-caption`/`status-bar`), and standard CSS Fonts 4 `[style|variant|weight|stretch]* <size>[/<line-height>] <family>` via the closed `font-size` evaluator (`font: 16px/1.6 sans-serif` stays visible; `font: 0/0 a` hides; unparseable/dynamic shorthands fail closed).
+- **Inline hiding declarations:** Any hiding-relevant declaration (`display`, `visibility`, `opacity`, `font-size`, `color`, `transform`, `clip-path`, `mask`, `filter`, `content-visibility`, `text-indent`, `position`+offscreen inset, `zoom`, `all`, etc.) using unresolved dynamic/unmodeled CSS values (`env()`, unknown functions, or dynamic `display: var(...)`) fails closed (`out_of_grammar = true`).
