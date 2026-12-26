@@ -1296,7 +1296,7 @@ mod tests {
         }
 
         // X260: Out-of-grammar CSS (`var()`, dynamic `all:var(...)`) fails closed & increments `css_out_of_grammar_stripped`.
-        // X261/X793: `all:unset` resets author hiding (visible), while `all:revert` on `<div hidden>` still preserves UA `[hidden]`!
+        // X261/X262/X793/X891/X898: Chrome 159 treats HTML `hidden` as a presentational hint, so BOTH `all:unset` and `all:revert` restore visible display!
         let r260 = sanitize_text("<span style=\"display:none;display:var(--x)\">OOG</span>Visible\n", true, true, false);
         assert!(r260.css_out_of_grammar_stripped >= 1 && !r260.cleaned.contains("OOG"));
         let r260_all = sanitize_text("<span style=\"display:none;all:var(--x)\">OOG</span>Visible\n", true, true, false);
@@ -1304,8 +1304,9 @@ mod tests {
         let r261 = sanitize_text("<span style=\"display:none;all:unset\">KEEP_261</span>Visible\n", true, true, false);
         assert_eq!(r261.hidden_tags_stripped + r261.css_out_of_grammar_stripped, 0);
         assert!(r261.cleaned.contains("KEEP_261"));
-        let r262_ua = sanitize_text("<div hidden style=\"all:revert\">SECRET_UA_262</div>Visible\n", true, true, false);
-        assert!(r262_ua.hidden_tags_stripped >= 1 && !r262_ua.cleaned.contains("SECRET_UA_262"));
+        let r262_ua = sanitize_text("<div hidden style=\"all:revert\">KEEP_262_REVERT</div>Visible\n", true, true, false);
+        assert_eq!(r262_ua.hidden_tags_stripped + r262_ua.css_out_of_grammar_stripped, 0);
+        assert!(r262_ua.cleaned.contains("KEEP_262_REVERT"));
 
         // X258 & X259: Inheritable `visibility:hidden` / `font-size:0px` with visible descendant!
         let x258 = "<div style=\"visibility:hidden\">SECRET_PARENT<span style=\"visibility:visible\">VISIBLE_CHILD_258</span></div>\n";
@@ -2089,6 +2090,56 @@ mod tests {
             ("X802_import_supports_unsupported", "<style>@import \"data:text/css,.h{display:none}\" supports(display: bogus);</style><span class=\"h\">KEEP_802</span>\n"),
             ("X808_named_container_missing", "<style>.wrap { container-type: inline-size; } @container missing (min-width: 1px) { .h { display: none; } }</style><div class=\"wrap\"><span class=\"h\">KEEP_808</span></div>\n"),
             ("X809_self_only_container_type", "<style>@container (min-width: 1px) { .box { display: none; } }</style><div class=\"box\" style=\"container-type: inline-size\">KEEP_809</div>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
+
+    #[test]
+    fn round33_container_style_values_axis_pseudos_and_all_revert_chrome159() {
+        // Hidden cases (X829 `not style(...)`, X865 `::-webkit-*` accepted by Chrome, matching style query, matching `size` block query):
+        let must_strip = [
+            ("X829_not_style_diff_val", "<style>:root { --flag: on; } @container not style(--flag: off) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_829</span>\n", "SECRET_829"),
+            ("X829_not_style_unset", "<style>@container not style(--flag: off) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_829B</span>\n", "SECRET_829B"),
+            ("X865_webkit_pseudo_kept_by_chrome", "<style>.h, ::-webkit-bogus-el { display: none; }</style>Visible <span class=\"h\">SECRET_865</span>\n", "SECRET_865"),
+            ("X847_size_container_height_hides", "<style>.w { container-type: size; } @container (min-height: 1px) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">SECRET_847S</span></div>\n", "SECRET_847S"),
+            ("X838_and_both_true_hides", "<style>:root { --a: 1; --b: 2; } @container style(--a: 1) and style(--b: 2) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_838T</span>\n", "SECRET_838T"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // All Round 33 benign losses (X807, X835, X836, X838, X839, X841, X842, X847, X861, X868, X871, X891, X898, X262): 0 FP!
+        let must_allow = [
+            ("X807_style_query_value_mismatch", "<style>:root { --mode: light; } @container style(--mode: dark) { .h { display: none; } }</style><span class=\"h\">KEEP_807</span>\n"),
+            ("X835_style_query_diff_value", "<style>.p { --flag: off; } @container style(--flag: on) { .h { display: none; } }</style><div class=\"p\"><span class=\"h\">KEEP_835</span></div>\n"),
+            ("X836_style_query_missing_prop", "<style>@container style(--never-set: 1) { .h { display: none; } }</style><span class=\"h\">KEEP_836</span>\n"),
+            ("X836b_style_query_missing_bool", "<style>@container style(--never-set) { .h { display: none; } }</style><span class=\"h\">KEEP_836B</span>\n"),
+            ("X838_style_and_one_false", "<style>:root { --a: 1; --b: 9; } @container style(--a: 1) and style(--b: 2) { .h { display: none; } }</style><span class=\"h\">KEEP_838</span>\n"),
+            ("X839_self_only_custom_prop", "<style>@container style(--flag: 1) { .h { display: none; } }</style><span class=\"h\" style=\"--flag: 1\">KEEP_839</span>\n"),
+            ("X841_closer_ancestor_overrides", "<style>@container style(--flag: 1) { .h { display: none; } }</style><div style=\"--flag: 1\"><div style=\"--flag: 2\"><span class=\"h\">KEEP_841</span></div></div>\n"),
+            ("X842_prefix_value_mismatch", "<style>:root { --flag: 10; } @container style(--flag: 1) { .h { display: none; } }</style><span class=\"h\">KEEP_842</span>\n"),
+            ("X847_inline_size_height_query", "<style>.w { container-type: inline-size; } @container (min-height: 1px) { .h { display: none; } }</style><div class=\"w\"><span class=\"h\">KEEP_847</span></div>\n"),
+            ("X861_import_supports_invalid_selector", "<style>@import \"data:text/css,.h{display:none}\" supports(selector(div >> span));</style><span class=\"h\">KEEP_861A</span>\n"),
+            ("X861b_import_supports_invalid_pseudo_el", "<style>@import \"data:text/css,.h{display:none}\" supports(selector(::nonexistent));</style><span class=\"h\">KEEP_861B</span>\n"),
+            ("X868_unknown_pseudo_element_drops_list", "<style>.h, ::nonexistent-element { display: none; }</style><span class=\"h\">KEEP_868</span>\n"),
+            ("X871_moz_vendor_pseudo_class_drops_list", "<style>.h, :-moz-any(div) { display: none; }</style><span class=\"h\">KEEP_871</span>\n"),
+            ("X891_hidden_all_revert_inline", "<div hidden style=\"all: revert\">KEEP_891</div>\n"),
+            ("X891b_hidden_all_revert_stylesheet", "<style>.u { all: revert; }</style><div hidden class=\"u\">KEEP_891B</div>\n"),
+            ("X898_hidden_all_unset_inline", "<div hidden style=\"all: unset\">KEEP_898</div>\n"),
+            ("X898b_hidden_all_unset_stylesheet", "<style>.u { all: unset; }</style><div hidden class=\"u\">KEEP_898B</div>\n"),
+            ("X898c_hidden_until_found_all_unset", "<div hidden=\"until-found\" style=\"all: unset\">KEEP_898C</div>\n"),
         ];
         for (label, html) in must_allow {
             let r = sanitize_text(html, true, true, false);
