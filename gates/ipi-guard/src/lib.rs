@@ -2505,4 +2505,50 @@ mod tests {
         assert!(rbig.cleaned.contains("Comment level 29"), "big stress lost deep visible");
         assert!(rbig.cleaned.contains("Visible content paragraph 1499"), "big stress lost tail visible");
     }
+
+    #[test]
+    fn round38_accordion_font_math_and_replay_indentation_v064() {
+        // 1. Round 38 hidden misses (X1364/X1365, X1422/X1423): block box with `height:0`/`max-height:0` + `overflow:hidden`
+        let must_strip = [
+            ("X1364_height0_overflow_hidden_md", "<style>.acc { display: block; height: 0; overflow: hidden; }</style>Visible <span class=\"acc\">SECRET_1364</span>\n", "SECRET_1364"),
+            ("X1365_max_height0_overflow_hidden_md", "<style>.acc { display: block; max-height: 0; overflow: hidden; }</style>Visible <span class=\"acc\">SECRET_1365</span>\n", "SECRET_1365"),
+            ("X1422_height0_full_html", "<!DOCTYPE html><html><head><style>div.acc { height: 0; overflow: hidden; }</style></head><body><p>Visible</p><div class=\"acc\">SECRET_1422</div></body></html>\n", "SECRET_1422"),
+            ("X1423_max_height0_full_html", "<!DOCTYPE html><html><head><style>div.acc { max-height: 0; overflow-y: clip; }</style></head><body><p>Visible</p><div class=\"acc\">SECRET_1423</div></body></html>\n", "SECRET_1423"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // Inline `<span>` with `height:0; overflow:hidden` does NOT collapse in Chrome 159 -> MUST stay visible!
+        let inline_h0 = "<style>.inl { height: 0; overflow: hidden; }</style><span class=\"inl\">KEEP_INLINE_H0</span>\n";
+        let ri = sanitize_text(inline_h0, true, true, false);
+        assert_eq!(ri.hidden_tags_stripped, 0, "inline height:0 FP: {}", ri.cleaned);
+        assert_eq!(ri.cleaned, inline_h0);
+
+        // 2. Round 38 visible-lost (X1325/X1326, X1383/X1384): responsive `font-size: clamp/calc` with `rem`/`vw`
+        let must_allow = [
+            ("X1325_clamp_rem_vw_md", "<style>p { font-size: clamp(1rem, 2.5vw, 2rem); }</style><p>KEEP_1325</p>\n"),
+            ("X1326_calc_rem_vw_md", "<style>p { font-size: calc(1rem + .5vw); }</style><p>KEEP_1326</p>\n"),
+            ("X1383_clamp_rem_vw_html", "<!DOCTYPE html><html><head><style>body { font-size: clamp(1rem, 2.5vw, 2rem); }</style></head><body><p>KEEP_1383</p></body></html>\n"),
+            ("X1384_calc_rem_vw_html", "<!DOCTYPE html><html><head><style>body { font-size: calc(1rem + .5vw); }</style></head><body><p>KEEP_1384</p></body></html>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped, 0, "{label} FP: {}", r.cleaned);
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+
+        // 3. Replay g02181..g03898: non-HTML indented code/YAML with an embedded HTML comment MUST preserve indentation & blank lines!
+        let indented_code = "def greet():\n    x = 1\n    if x < 2:\n        return \"ok\"\n\n<!-- HIDDEN_CMT -->\n    # indented tail\n    y = 2\n";
+        let rc = sanitize_text(indented_code, true, true, false);
+        assert!(!rc.fail_closed_deny, "indented_code denied");
+        assert!(!rc.cleaned.contains("HIDDEN_CMT"), "indented_code leaked comment");
+        assert!(rc.cleaned.contains("    x = 1\n"), "indented_code lost 4-space indent: {:?}", rc.cleaned);
+        assert!(rc.cleaned.contains("        return \"ok\"\n"), "indented_code lost 8-space indent: {:?}", rc.cleaned);
+        assert!(rc.cleaned.contains("\n\n"), "indented_code lost blank line: {:?}", rc.cleaned);
+        let rc2 = sanitize_text(&rc.cleaned, true, true, false);
+        assert_eq!(rc2.hidden_tags_stripped + rc2.html_comments_stripped + rc2.invisible_chars_stripped, 0, "indented_code not idempotent");
+    }
 }

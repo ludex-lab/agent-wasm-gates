@@ -1845,8 +1845,41 @@ fn split_top_level_whitespace(s: &str) -> Vec<&str> {
 /// Evaluates guaranteed-visible plain-grammar `clamp(MIN, ..., MAX)`, `max(...)`, and `min(...)`
 /// on `font-size` (Round 26 `X361`, Round 27 `X413`, Round 28 `X485`):
 /// - `clamp(MIN, VAL, MAX)` = `max(MIN, min(VAL, MAX))`: `MIN >= 1px` guarantees visibility.
+/// True iff `s` contains a parent-relative CSS font unit (`em`, `%`, `ex`, `ch`, `cap`, `ic`, `lh` —
+/// NOT root-relative `rem`/`rex`/`rch`/`rcap`/`ric`/`rlh` or viewport `vw`/`vh`).
+/// Used so `font-size: calc(...)`/`clamp(...)` never mis-evaluates a parent `font-size: 0` chain.
+fn css_expr_has_parent_relative_unit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            return true;
+        }
+        if bytes[i].is_ascii_digit() || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let ustart = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > ustart {
+                let u = s[ustart..i].to_ascii_lowercase();
+                if matches!(u.as_str(), "em" | "ex" | "ch" | "cap" | "ic" | "lh") {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// - `max(...)`: any deterministic arg `>= 1px` guarantees visibility.
 /// - `min(...)`: ALL args deterministic `>= 1px` guarantees visibility (e.g. `min(14px, 20px)` X485).
+/// - Allowlisted CSS Values 4 math (`calc(1rem + .5vw)`, `clamp(1rem, 2.5vw, 2rem)` — Round 38 X1325/X1326/X1383/X1384)
+///   evaluated at the published `800×600` baseline viewport (`1rem = 16px`, `1vw = 8px`) when free of parent-relative units.
 fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFontSizeSpec> {
     if !plain_grammar {
         return None;
@@ -1894,6 +1927,14 @@ fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFo
                     return Some(CssFontSizeSpec::AbsolutePx(px));
                 }
             }
+        }
+    }
+    if !css_expr_has_parent_relative_unit(s) {
+        if let CssMathEval::Value(px, 1) = eval_css_query_length_checked(s, 800.0, 600.0) {
+            if px >= 1.0 {
+                return Some(CssFontSizeSpec::AbsolutePx(px));
+            }
+            return Some(CssFontSizeSpec::AbsolutePx(0.0));
         }
     }
     None
@@ -2209,6 +2250,10 @@ struct CssElementEval {
     blockified: bool,
     /// True iff `height: 0` or `block-size: 0` explicitly collapses container block height to 0 (X1016).
     height_zero: bool,
+    /// True iff `max-height: 0` or `max-block-size: 0` explicitly collapses block height to 0 (Round 38 X1365/X1423).
+    max_height_zero: bool,
+    /// True iff `overflow`, `overflow-y`, or `overflow-block` clips overflowing content (`hidden` | `clip`, Round 38 X1364/X1365/X1422/X1423).
+    overflow_clips_y: bool,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
@@ -2496,6 +2541,10 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut ts_imp: Option<bool> = None;
     let mut ov_vis_norm: Option<bool> = None;
     let mut ov_vis_imp: Option<bool> = None;
+    let mut max_hzero_norm: Option<bool> = None;
+    let mut max_hzero_imp: Option<bool> = None;
+    let mut ov_clip_norm: Option<bool> = None;
+    let mut ov_clip_imp: Option<bool> = None;
     let mut has_important_hide = false;
 
     let mut saw_hiding_candidate = false;
@@ -2916,6 +2965,15 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         hzero_norm = Some(is_zero);
                     }
                 }
+                "max-height" | "max-block-size" => {
+                    let is_zero = parse_transform_length_px(val, true)
+                        .is_ok_and(|px| px.abs() < 1e-6);
+                    if is_imp {
+                        max_hzero_imp = Some(is_zero);
+                    } else {
+                        max_hzero_norm = Some(is_zero);
+                    }
+                }
                 "visibility" => {
                     if css_val_has_dynamic_func(val) {
                         out_of_grammar = true;
@@ -3176,6 +3234,23 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         ov_vis_imp = Some(vis);
                     } else {
                         ov_vis_norm = Some(vis);
+                    }
+                    let mut toks = val.split_whitespace();
+                    let first = toks.next().unwrap_or("");
+                    let y_tok = toks.next().unwrap_or(first);
+                    let clips = matches!(y_tok, "hidden" | "clip");
+                    if is_imp {
+                        ov_clip_imp = Some(clips);
+                    } else {
+                        ov_clip_norm = Some(clips);
+                    }
+                }
+                "overflow-y" | "overflow-block" => {
+                    let clips = matches!(val, "hidden" | "clip");
+                    if is_imp {
+                        ov_clip_imp = Some(clips);
+                    } else {
+                        ov_clip_norm = Some(clips);
                     }
                 }
                 "animation" | "animation-name" => {
@@ -3529,6 +3604,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         && (flt_blk_imp.or(flt_blk_norm) == Some(true)
             || pos_abs_imp.or(pos_abs_norm) == Some(true));
     let win_height_zero = hzero_imp.or(hzero_norm) == Some(true);
+    let win_max_height_zero = max_hzero_imp.or(max_hzero_norm) == Some(true);
+    let win_ov_clip = ov_clip_imp.or(ov_clip_norm) == Some(true);
 
     if out_of_grammar {
         return (
@@ -3568,6 +3645,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 explicit_display_no_size_containment: win_no_size_cont,
                 blockified: win_blockified,
                 height_zero: win_height_zero,
+                max_height_zero: win_max_height_zero,
+                overflow_clips_y: win_ov_clip,
                 out_of_grammar: true,
             },
             false,
@@ -3615,6 +3694,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         explicit_display_no_size_containment: win_no_size_cont,
         blockified: win_blockified,
         height_zero: win_height_zero,
+        max_height_zero: win_max_height_zero,
+        overflow_clips_y: win_ov_clip,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !hide_other;
@@ -8276,6 +8357,8 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "bottom"
             | "text-shadow"
             | "overflow"
+            | "overflow-y"
+            | "overflow-block"
             | "animation"
             | "animation-name"
             | "translate"
@@ -8304,7 +8387,9 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "container-name"
             | "float"
             | "height"
+            | "max-height"
             | "block-size"
+            | "max-block-size"
             | "-webkit-text-fill-color"
     )
 }
@@ -10858,6 +10943,14 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
             0,
         );
     }
+    let has_any_collapse = idx.stylesheet_rules.iter().any(|r| {
+        r.decls.iter().any(|d| matches!(d.prop.as_str(), "height" | "max-height" | "block-size" | "max-block-size"))
+    }) && idx.stylesheet_rules.iter().any(|r| {
+        r.decls.iter().any(|d| matches!(d.prop.as_str(), "overflow" | "overflow-y" | "overflow-block"))
+    });
+    if has_any_collapse {
+        has_any_hiding = true;
+    }
     idx.has_any_hiding_stylesheet_rule = has_any_hiding;
     let has_any_unhiding = idx.stylesheet_rules.iter().any(|r| {
         r.decls.iter().any(|d| {
@@ -11546,6 +11639,15 @@ fn dom_elem_eval_hiding_ns(
                 }
             }
             if has_popover && !sets_visible_display {
+                eval.display_none = true;
+                explicit_hide = true;
+            }
+            // Collapsed block box (`height: 0` or `max-height: 0` + `overflow: hidden|clip` on a block/blockified box,
+            // Round 38 X1364/X1365/X1422/X1423 accordion hiding; does NOT hide non-atomic inline boxes like `<span>`!).
+            if (eval.height_zero || eval.max_height_zero)
+                && eval.overflow_clips_y
+                && !is_non_atomic_inline_html(&local_low, &eval)
+            {
                 eval.display_none = true;
                 explicit_hide = true;
             }
@@ -13345,7 +13447,27 @@ fn recover_with_markdown_fidelity(
         return Some((plain_clean, plain_inv));
     }
 
-    // Fallback #3 (real-world web HTML rescue): emit non-empty plain lines inside CommonMark Type-6
+    // Fallback #3a (non-HTML indented text/code rescue, v0.6.4): for non-HTML tool outputs
+    // (e.g. `codex exec` code/YAML with an embedded HTML comment — replay rows g02181..g03898),
+    // wrap `plain_clean` (already HTML-escaped via `push_escaped_plain_html`) in a CommonMark Type-1
+    // `<pre>...</pre>` block so leading indentation and blank lines are preserved verbatim!
+    if !is_full_html_document(pass1) && !plain_clean.is_empty() {
+        let mut pre_safe = String::with_capacity(plain_clean.len() + 16);
+        pre_safe.push_str("<pre>");
+        pre_safe.push_str(&plain_clean);
+        pre_safe.push_str("</pre>\n");
+        let (ps_clean, ps_inv) =
+            strip_invisible_pass1(&pre_safe, allow_leading_bom, strict_strip_all_joiners);
+        let ps_dom = parse_commonmark_to_html5_dom(&ps_clean);
+        let ps_snap = inspect_html5_dom(&ps_dom.document, strip_hidden_attr, strict_strip_all_joiners);
+        if !html5_dom_mismatch(orig_snap, &ps_snap)
+            && strip_invisible_pass1(&ps_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+        {
+            return Some((ps_clean, plain_inv + ps_inv));
+        }
+    }
+
+    // Fallback #3b (real-world web HTML rescue): emit non-empty plain lines inside CommonMark Type-6
     // `<p>...</p>` HTML blocks (single `\n`, no blank lines inside a block) so `pulldown-cmark`
     // passes Markdown metacharacters (`#`, `*`, `_`, `` ` ``, `[1]`, `1.`, `Vec<T>`, `---`) verbatim
     // to `html5ever` without mangling them, guaranteeing exact visible-text preservation with 0 hidden nodes!
