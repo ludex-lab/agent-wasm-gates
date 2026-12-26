@@ -4,6 +4,7 @@ target/
 
 # Compiled WASM binaries are distributed via GitHub Releases + SHA256SUMS.txt
 *.wasm
+releases/
 
 # Local/private village overlays & secrets (NEVER commit)
 .env
