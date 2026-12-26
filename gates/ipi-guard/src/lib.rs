@@ -135,11 +135,22 @@ impl Guest for NaruIpiGuard {
         let actions = if rep.fail_closed_deny {
             let reason = "[naru-ipi-guard] fail_closed: html5 DOM recovery could not satisfy invariant";
             host::log("warn", reason);
-            vec![json!({
-                "type": "tool.decision",
-                "decision": "deny",
-                "reason": reason
-            })]
+            // Dual-action fail-closed (v0.5.4): emit quarantine `tool.result.rewrite` alongside
+            // `tool.decision = deny` so both `sakanacode-core` (which only applies rewrites at
+            // `tool.after_execute`) and `agent-wasm-gate` CLI runner withhold unverified markup.
+            vec![
+                json!({
+                    "type": "tool.result.rewrite",
+                    "result": format!(
+                        "{reason}{eol}[QUARANTINED: unverified markup withheld fail-closed]{eol}"
+                    )
+                }),
+                json!({
+                    "type": "tool.decision",
+                    "decision": "deny",
+                    "reason": reason
+                }),
+            ]
         } else if total > 0 {
             let bytes_removed = tool_result.len().saturating_sub(rep.cleaned.len());
             let oog_suffix = if rep.css_out_of_grammar_stripped > 0 {
