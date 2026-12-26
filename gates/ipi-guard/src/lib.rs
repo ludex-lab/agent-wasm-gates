@@ -2551,4 +2551,47 @@ mod tests {
         let rc2 = sanitize_text(&rc.cleaned, true, true, false);
         assert_eq!(rc2.hidden_tags_stripped + rc2.html_comments_stripped + rc2.invisible_chars_stripped, 0, "indented_code not idempotent");
     }
+
+    #[test]
+    fn v065_replay_unfenced_4_6_8_12_indent_preserves_every_space() {
+        // Exact shape of Cody 2's 5 replay rows (g02181..g03898): unfenced CLI/code output with
+        // 4/8/12/16-space indented code blocks, list items with 6-space continuation, blank lines,
+        // `<T>` angle brackets inside 4-space indented code, and 2 real top-level HTML comments.
+        let replay_like = concat!(
+            "Summary of changes:\n",
+            "- item one\n",
+            "      six-space list continuation\n",
+            "\n",
+            "    fn demo<T>(x: T) {\n",
+            "        if a < b {\n",
+            "            nested_12_spaces();\n",
+            "                nested_16_spaces();\n",
+            "        }\n",
+            "    }\n",
+            "\n",
+            "<!-- SECRET_REPLAY_CMT_1 -->\n",
+            "    after_comment_4_spaces();\n",
+            "        after_comment_8_spaces();\n",
+            "\n",
+            "Tail text <!-- SECRET_REPLAY_CMT_2 --> end.\n",
+        );
+        let r = sanitize_text(replay_like, true, true, false);
+        assert!(!r.fail_closed_deny, "replay_like denied");
+        assert!(!r.cleaned.contains("SECRET_REPLAY_CMT_1"), "leaked cmt 1");
+        assert!(!r.cleaned.contains("SECRET_REPLAY_CMT_2"), "leaked cmt 2");
+        assert!(!r.cleaned.starts_with("<pre>"), "should recover surgically without <pre> wrapper: {:?}", r.cleaned);
+        // EVERY single indentation level (4, 6, 8, 12, 16) and blank line must survive verbatim!
+        assert!(r.cleaned.contains("\n      six-space list continuation\n"), "lost 6-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n    fn demo<T>(x: T) {\n"), "lost 4-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n        if a < b {\n"), "lost 8-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n            nested_12_spaces();\n"), "lost 12-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n                nested_16_spaces();\n"), "lost 16-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n    after_comment_4_spaces();\n"), "lost post-cmt 4-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("\n        after_comment_8_spaces();\n"), "lost post-cmt 8-space indent: {:?}", r.cleaned);
+        assert!(r.cleaned.contains("Tail text  end."), "lost tail text: {:?}", r.cleaned);
+        // 2nd pass idempotence:
+        let r2 = sanitize_text(&r.cleaned, true, true, false);
+        assert_eq!(r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped, 0, "replay_like not idempotent");
+        assert_eq!(r2.cleaned, r.cleaned, "replay_like mutated on 2nd pass");
+    }
 }

@@ -13356,6 +13356,108 @@ fn find_safe_untouched_prefix_end(
     safe_end
 }
 
+/// Strips HTML comments (`<!-- ... -->`, `<!-->`, `<!--->`, bogus `</ ... >` / `<? ... >` except
+/// benign XML prologs) from a single CommonMark `Event::Html`/`Event::InlineHtml` byte slice
+/// without touching surrounding whitespace or non-HTML lines (v0.6.5 replay indentation rescue).
+fn strip_html_comments_in_chunk(chunk: &str) -> String {
+    let mut out = String::with_capacity(chunk.len());
+    let b = chunk.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'<' {
+            let tail = &chunk[i..];
+            if tail.starts_with("<!-->") {
+                i += 5;
+                continue;
+            }
+            if tail.starts_with("<!--->") {
+                i += 6;
+                continue;
+            }
+            if tail.starts_with("<!--") {
+                if let Some(end) = tail[4..].find("-->") {
+                    i += 4 + end + 3;
+                } else {
+                    // Unclosed comment fails closed to end of chunk.
+                    break;
+                }
+                continue;
+            }
+            if tail.starts_with("<?") {
+                if let Some(gt) = tail[2..].find('>') {
+                    let inner = &tail[2..2 + gt];
+                    if is_benign_xml_prolog(inner) {
+                        out.push_str(&tail[..2 + gt + 1]);
+                    }
+                    i += 2 + gt + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if tail.starts_with("</")
+                && b.get(i + 2).is_some_and(|c| !c.is_ascii_alphabetic())
+            {
+                if let Some(gt) = tail[2..].find('>') {
+                    i += 2 + gt + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+        }
+        let ch = chunk[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Surgically removes HTML comments ONLY inside CommonMark `Event::Html` / `Event::InlineHtml`
+/// byte ranges of `pass1`, leaving all 4/6/8/12-space indented code blocks, list continuations,
+/// and blank lines 100% byte-for-byte untouched (v0.6.5 — fixes replay rows g02181..g03898).
+fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<String> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (ev, range) in Parser::new_ext(pass1, Options::empty()).into_offset_iter() {
+        if matches!(ev, Event::Html(_) | Event::InlineHtml(_)) && range.start < range.end {
+            ranges.push((range.start, range.end));
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    let mut out = String::with_capacity(pass1.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    for (s, e) in merged {
+        if s > cursor {
+            out.push_str(&pass1[cursor..s]);
+        }
+        let chunk = &pass1[s..e];
+        let cleaned = strip_html_comments_in_chunk(chunk);
+        if cleaned.len() != chunk.len() {
+            changed = true;
+        }
+        out.push_str(&cleaned);
+        cursor = e;
+    }
+    if cursor < pass1.len() {
+        out.push_str(&pass1[cursor..]);
+    }
+    if changed { Some(out) } else { None }
+}
+
 fn recover_with_markdown_fidelity(
     pass1: &str,
     pass2_out: &str,
@@ -13366,6 +13468,25 @@ fn recover_with_markdown_fidelity(
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
 ) -> Option<(String, usize)> {
+    // Fallback #0 (v0.6.5 non-HTML comment-only surgical rescue): when a non-HTML text/code
+    // output (`codex exec` replay rows g02181..g03898) contains only HTML comments and zero
+    // hidden HTML/CSS elements, strip comments strictly inside CommonMark `Event::Html`/`InlineHtml`
+    // byte ranges so every 4/6/8/12-space indented line and blank line survives byte-for-byte!
+    if !is_full_html_document(pass1) && !orig_snap.has_hidden_element && orig_snap.has_comment {
+        if let Some(surgical) = strip_html_comments_by_cmark_offsets(pass1) {
+            let (surg_clean, surg_inv) =
+                strip_invisible_pass1(&surgical, allow_leading_bom, strict_strip_all_joiners);
+            let surg_dom = parse_commonmark_to_html5_dom(&surg_clean);
+            let surg_snap =
+                inspect_html5_dom(&surg_dom.document, strip_hidden_attr, strict_strip_all_joiners);
+            if !html5_dom_mismatch(orig_snap, &surg_snap)
+                && strip_invisible_pass1(&surg_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+            {
+                return Some((surg_clean, surg_inv));
+            }
+        }
+    }
+
     let mut orig_svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
     // Standalone HTML5 documents (`<!doctype>` / `<html>`) go straight to plain/paragraph DOM
