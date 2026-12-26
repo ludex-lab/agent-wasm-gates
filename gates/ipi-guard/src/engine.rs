@@ -2199,6 +2199,10 @@ struct CssElementEval {
     resets_content_visibility: bool,
     /// Explicit CSS `display` inline-box classification (`Some(true)` = `inline`/`contents`, `Some(false)` = block/inline-block/flex/grid/etc., `None` = default/inherited — X937/X973).
     explicit_display_is_inline: Option<bool>,
+    /// True iff `float: left|right|inline-start|inline-end` or `position: absolute|fixed` blockifies an inline box (X1038).
+    blockified: bool,
+    /// True iff `height: 0` or `block-size: 0` explicitly collapses container block height to 0 (X1016).
+    height_zero: bool,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
@@ -2356,6 +2360,10 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut cp_props_imp: Vec<(String, Option<String>)> = Vec::new();
     let mut disp_inl_norm: Option<bool> = None;
     let mut disp_inl_imp: Option<bool> = None;
+    let mut flt_blk_norm: Option<bool> = None;
+    let mut flt_blk_imp: Option<bool> = None;
+    let mut hzero_norm: Option<bool> = None;
+    let mut hzero_imp: Option<bool> = None;
     let mut tr_norm: Option<String> = None;
     let mut tr_imp: Option<String> = None;
     let mut tl_norm: Option<String> = None;
@@ -2715,6 +2723,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     } else if val_plain && is_valid_visible_css_display(val) {
                         if prop_plain || !saw_hiding_candidate {
+                            // `display: revert-layer` rolls back the current layer only; it does NOT override HTML `hidden` (X1028)!
+                            let disp_val_opt = if val == "revert-layer" { None } else { Some(false) };
                             let is_inl_opt = if matches!(val, "inline" | "contents" | "initial") {
                                 Some(true)
                             } else if matches!(val, "inherit" | "unset" | "revert" | "revert-layer") {
@@ -2723,10 +2733,10 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                                 Some(false)
                             };
                             if is_imp {
-                                disp_imp = Some(false);
+                                disp_imp = disp_val_opt;
                                 disp_inl_imp = is_inl_opt;
                             } else {
-                                disp_norm = Some(false);
+                                disp_norm = disp_val_opt;
                                 disp_inl_norm = is_inl_opt;
                             }
                         } else {
@@ -2734,6 +2744,23 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     } else if saw_hiding_candidate && (!val_plain || !prop_plain) {
                         out_of_grammar = true;
+                    }
+                }
+                "float" => {
+                    let blk = matches!(val, "left" | "right" | "inline-start" | "inline-end");
+                    if is_imp {
+                        flt_blk_imp = Some(blk);
+                    } else {
+                        flt_blk_norm = Some(blk);
+                    }
+                }
+                "height" | "block-size" => {
+                    let is_zero = parse_transform_length_px(val, true)
+                        .is_ok_and(|px| px.abs() < 1e-6);
+                    if is_imp {
+                        hzero_imp = Some(is_zero);
+                    } else {
+                        hzero_norm = Some(is_zero);
                     }
                 }
                 "visibility" => {
@@ -2813,9 +2840,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     } else if val == "hidden" {
                         saw_hiding_candidate = true;
                         if is_imp { cv_imp = Some(true); has_important_hide = true; } else { cv_norm = Some(true); }
+                    } else if val == "revert-layer" {
+                        if is_imp { cv_imp = None; } else { cv_norm = None; }
                     } else if matches!(
                         val,
-                        "visible" | "auto" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                        "visible" | "auto" | "initial" | "unset" | "revert" | "inherit"
                     ) {
                         if is_imp { cv_imp = Some(false); } else { cv_norm = Some(false); }
                     }
@@ -3340,6 +3369,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     win_custom_props.extend(cp_props_imp);
     let resets_cv = cv_imp.or(cv_norm) == Some(false);
     let win_disp_inl = disp_inl_imp.or(disp_inl_norm);
+    let win_blockified =
+        flt_blk_imp.or(flt_blk_norm) == Some(true) || pos_abs_imp.or(pos_abs_norm) == Some(true);
+    let win_height_zero = hzero_imp.or(hzero_norm) == Some(true);
 
     if out_of_grammar {
         return (
@@ -3374,6 +3406,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 custom_props: win_custom_props,
                 resets_content_visibility: false,
                 explicit_display_is_inline: win_disp_inl,
+                blockified: win_blockified,
+                height_zero: win_height_zero,
                 out_of_grammar: true,
             },
             false,
@@ -3416,6 +3450,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         custom_props: win_custom_props,
         resets_content_visibility: resets_cv,
         explicit_display_is_inline: win_disp_inl,
+        blockified: win_blockified,
+        height_zero: win_height_zero,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !hide_other;
@@ -3424,7 +3460,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
 
 /// True iff an HTML element generates a non-atomic inline box (size/layout containment does NOT
 /// apply in Chrome 159 — so `container-type: inline-size|size` X937 and `hidden="until-found"` X973 do not apply).
+/// `float: left|right|inline-start|inline-end` or `position: absolute|fixed` blockifies inline boxes (X1038).
 fn is_non_atomic_inline_html(tag_low: &str, eval: &CssElementEval) -> bool {
+    if eval.blockified {
+        return false;
+    }
     if let Some(is_inl) = eval.explicit_display_is_inline {
         return is_inl;
     }
@@ -3485,7 +3525,8 @@ fn eval_element_hiding(
         .unwrap_or((CssElementEval::default(), false));
     if strip_hidden_attr {
         if let Some(hv) = first_hidden {
-            let is_until_found = decode_html_entities(hv).trim().eq_ignore_ascii_case("until-found");
+            // HTML Living Standard §6.1 (X1040): `hidden="until-found"` is an exact ASCII case-insensitive match (no trimming!).
+            let is_until_found = decode_html_entities(hv).eq_ignore_ascii_case("until-found");
             let tag_low = tag_name.to_ascii_lowercase();
             if (is_until_found
                 && !eval.resets_content_visibility
@@ -5585,6 +5626,7 @@ struct ElemMatchInfo {
     of_type_idx_1based: usize,
     of_type_total: usize,
     container_size_axis: u8,
+    container_height_zero: bool,
     container_names: Vec<String>,
     custom_props: HashMap<String, String>,
 }
@@ -5594,9 +5636,8 @@ struct ContainerQuery {
     name: Option<String>,
     /// `0` = no size query (pure style), `1` = inline/width only, `2` = block/height/aspect-ratio/orientation (`size` required).
     size_axis_needed: u8,
-    /// Raw condition text preserved with original case for dynamic `style(...)` evaluation.
+    /// Raw condition text preserved with original case for dynamic `style(...)` / `calc(...)` / zero-height evaluation.
     cond: String,
-    has_style_query: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -5841,12 +5882,100 @@ fn find_matching_brace_or_eof(s: &str, open_idx: usize) -> usize {
     s.len()
 }
 
-/// Evaluates a single parenthesized CSS media/container size feature against a standard desktop
-/// viewport (`800×600` px) — distinguishes real active queries (`min-width: 1px`, `width > 0px`)
-/// from false queries (`max-width: 0px`, `min-width: 99999px`, `print` — closes X631, X639–X642).
+/// Evaluates CSS length expressions including `calc()`, `min()`, `max()`, `clamp()` for `@media`/`@container` (X1011).
+fn eval_css_query_length_px(expr: &str, depth: usize) -> Option<f64> {
+    if depth > 12 {
+        return None;
+    }
+    let s = strip_outer_balanced_parens(expr).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if let Some(inner) = low.strip_prefix("calc(").and_then(|_| s.get(5..s.len().checked_sub(1)?)) {
+        if s.ends_with(')') {
+            return eval_css_query_length_px(inner, depth + 1);
+        }
+    }
+    if (low.starts_with("min(") || low.starts_with("max(") || low.starts_with("clamp("))
+        && s.ends_with(')')
+    {
+        let open = s.find('(')?;
+        let fn_name = &low[..open];
+        let args: Option<Vec<f64>> = split_top_level_commas(&s[open + 1..s.len() - 1])
+            .into_iter()
+            .map(|a| eval_css_query_length_px(a, depth + 1))
+            .collect();
+        let vals = args?;
+        return match fn_name {
+            "min" => vals.into_iter().reduce(f64::min),
+            "max" => vals.into_iter().reduce(f64::max),
+            "clamp" if vals.len() == 3 => Some(vals[1].max(vals[0]).min(vals[2])),
+            _ => None,
+        };
+    }
+    // Split on top-level `+` or `-` (right-to-left for left-associativity; CSS requires whitespace around `+`/`-` in calc)
+    let bytes = s.as_bytes();
+    let mut pd = 0usize;
+    for idx in (1..bytes.len()).rev() {
+        if bytes[idx] == b')' {
+            pd += 1;
+        } else if bytes[idx] == b'(' {
+            pd = pd.saturating_sub(1);
+        } else if pd == 0
+            && (bytes[idx] == b'+' || bytes[idx] == b'-')
+            && bytes[idx - 1].is_ascii_whitespace()
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_whitespace)
+        {
+            let lhs = eval_css_query_length_px(&s[..idx], depth + 1)?;
+            let rhs = eval_css_query_length_px(&s[idx + 1..], depth + 1)?;
+            return Some(if bytes[idx] == b'+' { lhs + rhs } else { lhs - rhs });
+        }
+    }
+    // Split on top-level `*` or `/`
+    pd = 0;
+    for idx in (1..bytes.len()).rev() {
+        if bytes[idx] == b')' {
+            pd += 1;
+        } else if bytes[idx] == b'(' {
+            pd = pd.saturating_sub(1);
+        } else if pd == 0 && (bytes[idx] == b'*' || bytes[idx] == b'/') {
+            let lhs = eval_css_query_length_px(&s[..idx], depth + 1)?;
+            let rhs = eval_css_query_length_px(&s[idx + 1..], depth + 1)?;
+            if bytes[idx] == b'*' {
+                return Some(lhs * rhs);
+            } else if rhs.abs() > 1e-12 {
+                return Some(lhs / rhs);
+            } else {
+                return None;
+            }
+        }
+    }
+    if let Ok(px) = parse_transform_length_px(&low, false) {
+        return Some(px);
+    }
+    if let Ok(n) = low.parse::<f64>() {
+        if n.is_finite() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Evaluates a single parenthesized CSS media/container size feature against viewport/container dimensions
+/// (`800×600` default, or `vp_h = 0.0` for zero-height size containers X1016).
+/// Supports `calc()`/`min()`/`max()`/`clamp()` (X1011) and fails closed on unmodeled CSS functions when `fail_closed_math == true`.
 fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
-    const VP_W: f64 = 800.0;
-    const VP_H: f64 = 600.0;
+    eval_media_feature_expr_dims(expr, is_container, 800.0, 600.0, false)
+}
+
+fn eval_media_feature_expr_dims(
+    expr: &str,
+    is_container: bool,
+    vp_w: f64,
+    vp_h: f64,
+    fail_closed_math: bool,
+) -> bool {
     let s = expr.trim().to_ascii_lowercase();
     if s.is_empty() {
         return false;
@@ -5867,11 +5996,11 @@ fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
             }
         }
         if wraps_all {
-            return eval_media_feature_expr(&s[1..s.len() - 1], is_container);
+            return eval_media_feature_expr_dims(&s[1..s.len() - 1], is_container, vp_w, vp_h, fail_closed_math);
         }
     }
     if let Some(rest) = s.strip_prefix("not ").or_else(|| s.strip_prefix("not(").map(|_| &s[3..])) {
-        return !eval_media_feature_expr(rest, is_container);
+        return !eval_media_feature_expr_dims(rest, is_container, vp_w, vp_h, fail_closed_math);
     }
     // Top-level ` or ` / ` and `
     let split_top_kw = |src: &str, kw: &str| -> Option<Vec<String>> {
@@ -5901,17 +6030,21 @@ fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
         }
     };
     if let Some(or_parts) = split_top_kw(&s, " or ") {
-        return or_parts.iter().any(|p| eval_media_feature_expr(p, is_container));
+        return or_parts
+            .iter()
+            .any(|p| eval_media_feature_expr_dims(p, is_container, vp_w, vp_h, fail_closed_math));
     }
     if let Some(and_parts) = split_top_kw(&s, " and ") {
-        return and_parts.iter().all(|p| eval_media_feature_expr(p, is_container));
+        return and_parts
+            .iter()
+            .all(|p| eval_media_feature_expr_dims(p, is_container, vp_w, vp_h, fail_closed_math));
     }
 
     if is_container && s.starts_with("style(") {
         return true;
     }
 
-    // Range syntax (`width >= 1px`, `width > 0px`, `inline-size <= 0px`, `100px <= width <= 2000px`)
+    // Range syntax (`width >= 1px`, `width > calc(10px + 2px)`, `100px <= width <= 2000px`)
     for (op, cmp_kind) in [("<=", 0), (">=", 1), ("<", 2), (">", 3), ("=", 4)] {
         if let Some((lhs, rhs)) = s.split_once(op) {
             let l = lhs.trim();
@@ -5927,22 +6060,26 @@ fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
                 {
                     let part1 = format!("{l} {op} {}", mid.trim());
                     let part2 = format!("{} {} {}", mid.trim(), hi_op_rhs.0, hi_op_rhs.1.trim());
-                    return eval_media_feature_expr(&part1, is_container)
-                        && eval_media_feature_expr(&part2, is_container);
+                    return eval_media_feature_expr_dims(&part1, is_container, vp_w, vp_h, fail_closed_math)
+                        && eval_media_feature_expr_dims(&part2, is_container, vp_w, vp_h, fail_closed_math);
                 }
             }
             let dim_val = |tok: &str| -> Option<f64> {
                 match tok {
-                    "width" | "inline-size" | "device-width" => Some(VP_W),
-                    "height" | "block-size" | "device-height" => Some(VP_H),
+                    "width" | "inline-size" | "device-width" => Some(vp_w),
+                    "height" | "block-size" | "device-height" => Some(vp_h),
                     _ => None,
                 }
             };
             let (actual, target, flipped) = if let Some(av) = dim_val(l) {
-                let Ok(tv) = parse_transform_length_px(r, false) else { return false; };
+                let Some(tv) = eval_css_query_length_px(r, 0) else {
+                    return fail_closed_math && r.contains('(');
+                };
                 (av, tv, false)
             } else if let Some(av) = dim_val(r) {
-                let Ok(tv) = parse_transform_length_px(l, false) else { return false; };
+                let Some(tv) = eval_css_query_length_px(l, 0) else {
+                    return fail_closed_math && l.contains('(');
+                };
                 (av, tv, true)
             } else {
                 return false;
@@ -5968,35 +6105,33 @@ fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
         }
     }
 
-    // Colon syntax (`min-width: 1px`, `max-width: 0px`, `color`, `prefers-color-scheme: dark`, etc.)
+    // Colon syntax (`min-width: 1px`, `min-width: calc(10px + 5px)`, `max-width: 0px`, `color`, `prefers-color-scheme: dark`, etc.)
     if let Some((feat, val)) = s.split_once(':') {
         let f = feat.trim();
         let v = val.trim();
+        let cmp_len = |actual: f64, kind: u8| -> bool {
+            match eval_css_query_length_px(v, 0) {
+                Some(px) => match kind {
+                    0 => actual >= px,
+                    1 => actual <= px,
+                    _ => (actual - px).abs() < 1e-6,
+                },
+                None => fail_closed_math && v.contains('('),
+            }
+        };
         match f {
-            "min-width" | "min-inline-size" | "min-device-width" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| VP_W >= px)
-            }
-            "max-width" | "max-inline-size" | "max-device-width" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| VP_W <= px)
-            }
-            "width" | "inline-size" | "device-width" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| (VP_W - px).abs() < 1e-6)
-            }
-            "min-height" | "min-block-size" | "min-device-height" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| VP_H >= px)
-            }
-            "max-height" | "max-block-size" | "max-device-height" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| VP_H <= px)
-            }
-            "height" | "block-size" | "device-height" => {
-                parse_transform_length_px(v, false).is_ok_and(|px| (VP_H - px).abs() < 1e-6)
-            }
+            "min-width" | "min-inline-size" | "min-device-width" => cmp_len(vp_w, 0),
+            "max-width" | "max-inline-size" | "max-device-width" => cmp_len(vp_w, 1),
+            "width" | "inline-size" | "device-width" => cmp_len(vp_w, 2),
+            "min-height" | "min-block-size" | "min-device-height" => cmp_len(vp_h, 0),
+            "max-height" | "max-block-size" | "max-device-height" => cmp_len(vp_h, 1),
+            "height" | "block-size" | "device-height" => cmp_len(vp_h, 2),
             "color" | "min-color" => v.parse::<f64>().is_ok_and(|n| n <= 8.0),
             "max-color" => v.parse::<f64>().is_ok_and(|n| n >= 8.0),
             "monochrome" | "min-monochrome" => v.parse::<f64>().is_ok_and(|n| n <= 0.0),
             "hover" | "any-hover" => v == "hover",
             "pointer" | "any-pointer" => v == "fine",
-            "orientation" => v == "landscape",
+            "orientation" => vp_h > 0.0 && v == "landscape",
             "scripting" => v == "enabled",
             "prefers-color-scheme" => v == "dark", // matches dark-mode probe X673
             "prefers-reduced-motion" => v == "no-preference",
@@ -6008,21 +6143,13 @@ fn eval_media_feature_expr(expr: &str, is_container: bool) -> bool {
             _ => false,
         }
     } else {
-        // Boolean media/container features (`(color)`, `(hover)`, `(width)`, `(inline-size)`, `(height)`, `(block-size)`, `(aspect-ratio)` — X931)
-        matches!(
-            s.as_str(),
-            "color"
-                | "hover"
-                | "any-hover"
-                | "pointer"
-                | "any-pointer"
-                | "scripting"
-                | "width"
-                | "inline-size"
-                | "height"
-                | "block-size"
-                | "aspect-ratio"
-        )
+        // Boolean media/container features (X931, X1016): zero-height containers return false for `(height)`/`(block-size)`/`(aspect-ratio)`!
+        match s.as_str() {
+            "color" | "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting" => true,
+            "width" | "inline-size" => vp_w > 0.0,
+            "height" | "block-size" | "aspect-ratio" => vp_h > 0.0,
+            _ => false,
+        }
     }
 }
 
@@ -6154,17 +6281,19 @@ fn eval_supports_condition(cond: &str) -> bool {
         if st.is_empty() {
             return false;
         }
+        // CSS Conditional Rules 4 §3.2 (X1054): `selector()` takes a SINGLE complex selector, NOT a comma list!
         let branches = split_top_level_commas(st);
-        return !branches.is_empty()
-            && branches.iter().all(|b| {
-                let bt = b.trim();
-                !bt.is_empty()
-                    && !has_invalid_selector_combinators(bt)
-                    && is_selector_chain_valid_ex(&parse_compound_selector_chain(bt), true)
-            });
+        if branches.len() != 1 {
+            return false;
+        }
+        let bt = branches[0].trim();
+        return !bt.is_empty()
+            && !has_invalid_selector_combinators(bt)
+            && is_selector_chain_valid_ex(&parse_compound_selector_chain(bt), true);
     }
     if let Some(ff_inner) = s.strip_prefix("font-format(").and_then(|x| x.strip_suffix(')')) {
-        let fmt = ff_inner.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        // CSS Conditional Rules 4 / Chrome 159 (X944, X1023): keyword only — quoted string `font-format("woff2")` is unsupported!
+        let fmt = ff_inner.trim();
         return matches!(fmt, "woff2" | "woff" | "truetype" | "opentype" | "collection");
     }
     if let Some(ft_inner) = s.strip_prefix("font-tech(").and_then(|x| x.strip_suffix(')')) {
@@ -6309,10 +6438,12 @@ fn strip_outer_balanced_parens(s: &str) -> &str {
     }
 }
 
-/// Resolves CSS `var(--name[, fallback])` substitutions against `props` (cycle-safe, depth <= 16 — X902, X903, X904).
+/// Resolves CSS `var(--name[, fallback])` substitutions against `props` with exact cycle detection
+/// so cyclic references (`--a: var(--b); --b: var(--a)`) become guaranteed-invalid and trigger `fallback` in `var(--a, fallback)` (X902-X904, X991).
 fn resolve_custom_prop_vars(
     raw: &str,
     props: &HashMap<String, String>,
+    visiting: &mut Vec<String>,
     depth: usize,
 ) -> Option<String> {
     if depth > 16 {
@@ -6365,12 +6496,24 @@ fn resolve_custom_prop_vars(
             if !ref_name.starts_with("--") {
                 return None;
             }
-            let resolved_piece = if let Some(val) = props.get(&ref_name) {
-                resolve_custom_prop_vars(val, props, depth + 1)?
-            } else if let Some(fb) = fallback_opt {
-                resolve_custom_prop_vars(fb, props, depth + 1)?
+            let resolved_from_prop = if let Some(val) = props.get(&ref_name) {
+                if visiting.iter().any(|v| v == &ref_name) {
+                    None
+                } else {
+                    visiting.push(ref_name.clone());
+                    let r = resolve_custom_prop_vars(val, props, visiting, depth + 1);
+                    visiting.pop();
+                    r
+                }
             } else {
-                return None;
+                None
+            };
+            let resolved_piece = match resolved_from_prop {
+                Some(v) => v,
+                None => match fallback_opt {
+                    Some(fb) => resolve_custom_prop_vars(fb, props, visiting, depth + 1)?,
+                    None => return None,
+                },
             };
             out.push_str(&resolved_piece);
             i = j;
@@ -6383,22 +6526,114 @@ fn resolve_custom_prop_vars(
     Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+fn format_canonical_css_num(n: f64) -> String {
+    let clean = if n.abs() < 1e-12 { 0.0 } else { n };
+    if (clean - clean.round()).abs() < 1e-9 {
+        format!("{}", clean.round() as i64)
+    } else {
+        let s = format!("{clean:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Validates and canonicalizes a value against a registered `@property` CSS syntax descriptor (X997, X999, X1003).
+fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String> {
+    let val = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let syn = syntax.trim();
+    if syn == "*" {
+        return Some(val);
+    }
+    for raw_branch in syn.split('|') {
+        let b = raw_branch.trim();
+        let b_base = b.trim_end_matches(|c| c == '+' || c == '#').trim();
+        match b_base {
+            "<number>" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    if n.is_finite() {
+                        return Some(format_canonical_css_num(n));
+                    }
+                }
+            }
+            "<integer>" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    return Some(n.to_string());
+                }
+            }
+            "<length>" => {
+                let low = val.to_ascii_lowercase();
+                if let Ok(px) = parse_transform_length_px(&low, false) {
+                    return Some(format!("{}px", format_canonical_css_num(px)));
+                }
+            }
+            "<percentage>" => {
+                if let Some(num_str) = val.strip_suffix('%') {
+                    if let Ok(n) = num_str.trim().parse::<f64>() {
+                        if n.is_finite() {
+                            return Some(format!("{}%", format_canonical_css_num(n)));
+                        }
+                    }
+                }
+            }
+            "<length-percentage>" => {
+                if let Some(c) = canonicalize_registered_prop_value("<length>", &val)
+                    .or_else(|| canonicalize_registered_prop_value("<percentage>", &val))
+                {
+                    return Some(c);
+                }
+            }
+            "<color>" => {
+                let low = val.to_ascii_lowercase();
+                if css_color_alpha_in_scheme(&low, false, 0).is_some() {
+                    return Some(low);
+                }
+            }
+            "<custom-ident>" => {
+                if !val.is_empty()
+                    && !val.contains(char::is_whitespace)
+                    && !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                    )
+                {
+                    return Some(val);
+                }
+            }
+            other if !other.starts_with('<') && !other.is_empty() => {
+                if val == other {
+                    return Some(val);
+                }
+            }
+            _ => {
+                // Unknown/unmodeled syntax token (e.g. <angle>, <time>): preserve normalized value if non-empty
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Evaluates the body of a CSS `@container style(...)` expression against `anc.custom_props`
-/// (exact token-normalized equality, `var()` substitution, empty `--x: ;` boolean matching — X807, X829, X835-X842, X902-X913, X922).
-fn eval_container_style_expr(expr: &str, anc: &ElemMatchInfo) -> bool {
+/// (exact token-normalized equality, `var()` substitution, registered `@property` computed-value canonicalization, empty `--x: ;` boolean matching).
+fn eval_container_style_expr(
+    expr: &str,
+    anc: &ElemMatchInfo,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+) -> bool {
     let s = strip_outer_balanced_parens(expr);
     if s.is_empty() {
         return false;
     }
     let s_low = s.to_ascii_lowercase();
     if s_low.starts_with("not ") || s_low.starts_with("not(") {
-        return !eval_container_style_expr(s[3..].trim(), anc);
+        return !eval_container_style_expr(s[3..].trim(), anc, reg_props);
     }
     if let Some(ors) = split_top_level_kw_ci(s, " or ") {
-        return ors.iter().any(|p| eval_container_style_expr(p, anc));
+        return ors.iter().any(|p| eval_container_style_expr(p, anc, reg_props));
     }
     if let Some(ands) = split_top_level_kw_ci(s, " and ") {
-        return ands.iter().all(|p| eval_container_style_expr(p, anc));
+        return ands.iter().all(|p| eval_container_style_expr(p, anc, reg_props));
     }
     if let Some((lhs, rhs)) = s.split_once(':') {
         let prop = unescape_css_ident(lhs.trim());
@@ -6410,10 +6645,23 @@ fn eval_container_style_expr(expr: &str, anc: &ElemMatchInfo) -> bool {
             .collect::<Vec<_>>()
             .join(" ");
         if expected_raw.eq_ignore_ascii_case("initial") {
-            return !anc.custom_props.contains_key(&prop);
+            return if let Some(iv) = reg_props.get(&prop).and_then(|r| r.initial_value.as_ref()) {
+                anc.custom_props.get(&prop).is_some_and(|a| a == iv)
+            } else {
+                !anc.custom_props.contains_key(&prop)
+            };
         }
-        let Some(expected) = resolve_custom_prop_vars(&expected_raw, &anc.custom_props, 0) else {
+        let mut vis = Vec::new();
+        let Some(expected_res) = resolve_custom_prop_vars(&expected_raw, &anc.custom_props, &mut vis, 0) else {
             return false;
+        };
+        let expected = if let Some(reg) = reg_props.get(&prop) {
+            let Some(canon) = canonicalize_registered_prop_value(&reg.syntax, &expected_res) else {
+                return false;
+            };
+            canon
+        } else {
+            expected_res
         };
         anc.custom_props
             .get(&prop)
@@ -6429,29 +6677,39 @@ fn eval_container_style_expr(expr: &str, anc: &ElemMatchInfo) -> bool {
 }
 
 /// Evaluates a `@container` condition dynamically against a candidate ancestor container `anc`.
-fn eval_container_condition_on_anc(cond: &str, anc: &ElemMatchInfo) -> bool {
+fn eval_container_condition_on_anc(
+    cond: &str,
+    anc: &ElemMatchInfo,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    is_hiding_rule: bool,
+) -> bool {
     let s = strip_outer_balanced_parens(cond);
     if s.is_empty() {
         return false;
     }
     let s_low = s.to_ascii_lowercase();
     if s_low.starts_with("not ") || s_low.starts_with("not(") {
-        return !eval_container_condition_on_anc(s[3..].trim(), anc);
+        return !eval_container_condition_on_anc(s[3..].trim(), anc, reg_props, is_hiding_rule);
     }
     if let Some(ors) = split_top_level_kw_ci(s, " or ") {
-        return ors.iter().any(|p| eval_container_condition_on_anc(p, anc));
+        return ors
+            .iter()
+            .any(|p| eval_container_condition_on_anc(p, anc, reg_props, is_hiding_rule));
     }
     if let Some(ands) = split_top_level_kw_ci(s, " and ") {
-        return ands.iter().all(|p| eval_container_condition_on_anc(p, anc));
+        return ands
+            .iter()
+            .all(|p| eval_container_condition_on_anc(p, anc, reg_props, is_hiding_rule));
     }
     if s_low.starts_with("style(") && s.ends_with(')') {
-        return eval_container_style_expr(&s[6..s.len() - 1], anc);
+        return eval_container_style_expr(&s[6..s.len() - 1], anc, reg_props);
     }
     let axis = container_cond_size_axis(s);
     if axis > anc.container_size_axis {
         return false;
     }
-    eval_media_feature_expr(s, true)
+    let vp_h = if anc.container_height_zero { 0.0 } else { 600.0 };
+    eval_media_feature_expr_dims(s, true, 800.0, vp_h, is_hiding_rule)
 }
 
 /// Parses `@container [name] <condition>` into `(ContainerQuery, condition_ok)` (X631, X725, X804, X807, X808, X809, X829, X835-X842, X847).
@@ -6468,7 +6726,6 @@ fn parse_container_query(prelude: &str) -> (ContainerQuery, bool) {
                 name: None,
                 size_axis_needed: 1,
                 cond: String::new(),
-                has_style_query: false,
             },
             false,
         );
@@ -6506,25 +6763,23 @@ fn parse_container_query(prelude: &str) -> (ContainerQuery, bool) {
                 name: None,
                 size_axis_needed: 1,
                 cond: String::new(),
-                has_style_query: false,
             },
             false,
         );
     };
     let has_style_query = cond.to_ascii_lowercase().contains("style(");
     let size_axis_needed = container_cond_size_axis(cond);
-    // Defer `style(...)` evaluation (including `not style(...)`, X829) to element match time!
-    let ok = if has_style_query {
+    // Defer `style(...)` and dynamic math (`calc(...)` etc.) evaluation to element match time (X829, X1011, X1016)!
+    let ok = if has_style_query || cond.contains('(') {
         true
     } else {
-        eval_media_feature_expr(cond, true)
+        eval_media_feature_expr_dims(cond, true, 800.0, 600.0, true)
     };
     (
         ContainerQuery {
             name,
             size_axis_needed,
             cond: cond.to_owned(),
-            has_style_query,
         },
         ok,
     )
@@ -7199,6 +7454,9 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "container"
             | "container-type"
             | "container-name"
+            | "float"
+            | "height"
+            | "block-size"
             | "-webkit-text-fill-color"
     )
 }
@@ -7846,25 +8104,35 @@ fn is_valid_css_pseudo_element_ex(
             );
     }
     if has_arg {
-        let arg_non_empty = pe_arg.is_some_and(|a| !a.trim().is_empty());
-        if !arg_non_empty {
+        let Some(arg_trimmed) = pe_arg.map(str::trim).filter(|a| !a.is_empty()) else {
             return false;
-        }
-        matches!(
-            pe_name,
+        };
+        match pe_name {
+            "highlight" => {
+                // CSS Custom Highlight API (X967, X1062): single `<custom-ident>` only (no spaces, no commas)
+                arg_trimmed.split_whitespace().count() == 1 && !arg_trimmed.contains(',')
+            }
+            "slotted" => {
+                // CSS Scoping 1 (X1064): single `<compound-selector>` only (no commas, no combinators!)
+                let branches = split_top_level_commas(arg_trimmed);
+                if branches.len() != 1 || has_invalid_selector_combinators(arg_trimmed) {
+                    return false;
+                }
+                let chain = parse_compound_selector_chain(arg_trimmed);
+                chain.len() == 1 && is_selector_chain_valid_ex(&chain, strict_supports)
+            }
             "part"
-                | "slotted"
-                | "highlight"
-                | "view-transition-group"
-                | "view-transition-image-pair"
-                | "view-transition-old"
-                | "view-transition-new"
-                | "picker"
-                | "scroll-button"
-                | "cue"
-                | "cue-region"
-                | "active-view-transition-type"
-        )
+            | "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new"
+            | "picker"
+            | "scroll-button"
+            | "cue"
+            | "cue-region"
+            | "active-view-transition-type" => true,
+            _ => false,
+        }
     } else {
         matches!(
             pe_name,
@@ -8063,12 +8331,12 @@ fn is_selector_chain_valid_ex(
                         }
                         pe_arg = Some(&s[astart..i - 1]);
                     }
-                    // Reject invalid chained pseudo-elements like `::before::after` (X964).
+                    // Reject invalid chained pseudo-elements like `::before::after` (X964), while allowing `::before::marker` / `::after::marker` (X1057)!
                     if let Some(ref p) = prev_pe {
                         let allows_sub_pe = matches!(
                             p.as_str(),
                             "part" | "slotted" | "details-content" | "picker" | "column" | "scroll-marker-group"
-                        );
+                        ) || (matches!(p.as_str(), "before" | "after") && pe_name == "marker");
                         if !allows_sub_pe {
                             return false;
                         }
@@ -8078,6 +8346,28 @@ fn is_selector_chain_valid_ex(
                     }
                     prev_pe = Some(pe_name);
                     continue;
+                }
+                // CSS Selectors 4 (X1067): pseudo-classes cannot follow non-container pseudo-elements like `::before` / `::after`!
+                if let Some(ref p) = prev_pe {
+                    let allows_pseudo_class = p.starts_with("-webkit-")
+                        || matches!(
+                            p.as_str(),
+                            "part"
+                                | "slotted"
+                                | "details-content"
+                                | "picker"
+                                | "scroll-button"
+                                | "scroll-marker"
+                                | "scroll-marker-group"
+                                | "view-transition"
+                                | "view-transition-group"
+                                | "view-transition-image-pair"
+                                | "view-transition-old"
+                                | "view-transition-new"
+                        );
+                    if !allows_pseudo_class {
+                        return false;
+                    }
                 }
                 let st = i;
                 while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
@@ -9094,14 +9384,16 @@ fn matches_selector_chain_at(
     )
 }
 
-fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
+fn matches_css_rule(
+    rule: &CssStyleRule,
+    stack: &[ElemMatchInfo],
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+) -> bool {
     if rule.parts.is_empty() || stack.is_empty() {
         return false;
     }
     let last = stack.len() - 1;
-    // Check all enclosing `@container` queries against STRICT ancestors `stack[..last]` (X725, X804, X807, X808, X809, X829, X835-X842, X847):
-    // - Unnamed pure `style(...)` queries evaluate against the direct parent (which inherits all strict-ancestor custom properties, X839/X841).
-    // - Named or size queries find the nearest strict ancestor matching `name` and `container_size_axis >= size_axis_needed` (X808/X809/X847).
+    // Check all enclosing `@container` queries against STRICT ancestors `stack[..last]` (X725, X804, X807-X809, X829, X835-X842, X847, X902-X937, X991-X1016):
     for cq in &rule.container_queries {
         if last == 0 {
             return false;
@@ -9121,7 +9413,7 @@ fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
         let Some(anc) = target_anc else {
             return false;
         };
-        if cq.has_style_query && !eval_container_condition_on_anc(&cq.cond, anc) {
+        if !eval_container_condition_on_anc(&cq.cond, anc, reg_props, rule.is_hiding_rule) {
             return false;
         }
     }
@@ -9167,9 +9459,10 @@ fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
     }
 }
 
-/// Registered CSS `@property --name { syntax; inherits; initial-value }` rule (X912, X922).
+/// Registered CSS `@property --name { syntax; inherits; initial-value }` rule (X912, X922, X997, X999, X1003).
 #[derive(Clone, Debug)]
 struct RegisteredCssProperty {
+    syntax: String,
     inherits: bool,
     initial_value: Option<String>,
 }
@@ -9241,7 +9534,7 @@ fn collect_registered_properties(
         if prel_low.starts_with("@property") {
             let prop_name = unescape_css_ident(prelude["@property".len()..].trim());
             if prop_name.starts_with("--") {
-                let mut syntax_ok = false;
+                let mut syntax_opt: Option<String> = None;
                 let mut inherits_opt: Option<bool> = None;
                 let mut initial_val: Option<String> = None;
                 for raw_decl in body.split(';') {
@@ -9252,7 +9545,7 @@ fn collect_registered_properties(
                             "syntax" => {
                                 let unq = vt.trim_matches(|c| c == '"' || c == '\'').trim();
                                 if !unq.is_empty() {
-                                    syntax_ok = true;
+                                    syntax_opt = Some(unq.to_owned());
                                 }
                             }
                             "inherits" => {
@@ -9273,16 +9566,30 @@ fn collect_registered_properties(
                         }
                     }
                 }
-                if syntax_ok {
-                    if let Some(inherits) = inherits_opt {
-                        out.insert(
-                            prop_name,
-                            RegisteredCssProperty {
-                                inherits,
-                                initial_value: initial_val,
-                            },
-                        );
-                    }
+                if let (Some(syntax), Some(inherits)) = (syntax_opt, inherits_opt) {
+                    // CSS Properties & Values API 1 §2.3 (X999): non-universal `syntax` REQUIRES a valid `initial-value`!
+                    let canon_initial = if syntax == "*" {
+                        initial_val
+                    } else {
+                        match initial_val
+                            .as_deref()
+                            .and_then(|iv| canonicalize_registered_prop_value(&syntax, iv))
+                        {
+                            Some(c) => Some(c),
+                            None => {
+                                i = close.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    };
+                    out.insert(
+                        prop_name,
+                        RegisteredCssProperty {
+                            syntax,
+                            inherits,
+                            initial_value: canon_initial,
+                        },
+                    );
                 }
             }
         } else if prel_low.starts_with("@media") {
@@ -9825,11 +10132,11 @@ fn dom_elem_eval_hiding_ns(
     // (Cascade Level 5: normal stylesheet < normal inline < !important stylesheet [reversed layer] < !important inline — X531, X638, X643, X644, X659, X660, X661, X675).
     let (mut eval, sets_visible_display, from_stylesheet_only) =
         if !svg_idx.stylesheet_rules.is_empty() && !elem_stack.is_empty() {
-            let mut matched_decls: Vec<((u8, u8, usize, (u32, u32, u32), usize), String, String)> =
+            let mut matched_decls: Vec<((u8, u8, usize, (u32, u32, u32), usize), usize, String, String)> =
                 Vec::new();
             let mut any_ss = false;
             for rule in &svg_idx.stylesheet_rules {
-                if matches_css_rule(rule, elem_stack) {
+                if matches_css_rule(rule, elem_stack, &svg_idx.registered_properties) {
                     any_ss = true;
                     for (di, d) in rule.decls.iter().enumerate() {
                         let imp_flag = u8::from(d.important);
@@ -9845,7 +10152,7 @@ fn dom_elem_eval_hiding_ns(
                             rule.specificity,
                             rule.source_order.saturating_mul(1024).saturating_add(di),
                         );
-                        matched_decls.push((key, d.prop.clone(), d.val.clone()));
+                        matched_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
                     }
                 }
             }
@@ -9856,12 +10163,28 @@ fn dom_elem_eval_hiding_ns(
                     for (di, d) in inline_decls.into_iter().enumerate() {
                         let imp_flag = u8::from(d.important);
                         let key = (imp_flag, 1u8, usize::MAX, (0, 0, 0), di);
-                        matched_decls.push((key, d.prop, d.val));
+                        matched_decls.push((key, usize::MAX, d.prop, d.val));
                     }
                 }
-                matched_decls.sort_by_key(|(k, _, _)| *k);
+                matched_decls.sort_by_key(|(k, _, _, _)| *k);
+                // CSS Cascade 5 layer-aware `revert-layer` rollback (X972, X1028, X1029, X1031):
+                // Rolls back ONLY declarations from the same `orig_layer`, preserving lower layers' hiding!
+                let mut resolved_decls: Vec<(usize, String, String)> =
+                    Vec::with_capacity(matched_decls.len());
+                for (_, orig_layer, prop, val) in matched_decls {
+                    if !prop.starts_with("--") && val == "revert-layer" {
+                        if prop == "all" {
+                            resolved_decls
+                                .retain(|(ol, p, _)| *ol != orig_layer || p.starts_with("--"));
+                        } else {
+                            resolved_decls.retain(|(ol, p, _)| !(*ol == orig_layer && *p == prop));
+                        }
+                        continue;
+                    }
+                    resolved_decls.push((orig_layer, prop, val));
+                }
                 let mut cascaded = String::new();
-                for (_, prop, val) in &matched_decls {
+                for (_, prop, val) in &resolved_decls {
                     cascaded.push_str(prop);
                     cascaded.push(':');
                     if prop.starts_with("--") && val.is_empty() {
@@ -9933,8 +10256,8 @@ fn dom_elem_eval_hiding_ns(
         DomNs::Html => {
             if strip_hidden_attr {
                 if let Some(hv) = first_hidden {
-                    let is_until_found =
-                        decode_html_entities(hv).trim().eq_ignore_ascii_case("until-found");
+                    // HTML Living Standard §6.1 (X1040): exact ASCII case-insensitive match `"until-found"` (no trimming!).
+                    let is_until_found = decode_html_entities(hv).eq_ignore_ascii_case("until-found");
                     if (is_until_found
                         && !eval.resets_content_visibility
                         && !is_non_atomic_inline_html(&local_low, &eval))
@@ -10528,6 +10851,7 @@ fn build_elem_match_info(
         of_type_idx_1based: sibling_meta.2,
         of_type_total: sibling_meta.3,
         container_size_axis: 0,
+        container_height_zero: false,
         container_names: Vec::new(),
         custom_props: HashMap::new(),
     }
@@ -10562,17 +10886,19 @@ fn stamp_elem_container_and_custom_props(
     reg_props: &HashMap<String, RegisteredCssProperty>,
 ) {
     if let Some(top) = elem_stack.last_mut() {
-        // Non-atomic inline boxes (`<span>` without block/inline-block display) cannot be size containers (X937).
+        // Non-atomic inline boxes (`<span>` without block/inline-block/float/abspos) cannot be size containers (X937, X1038).
         top.container_size_axis = if is_non_atomic_inline_html(local_low, eval) {
             0
         } else {
             eval.container_size_axis.unwrap_or(0)
         };
+        top.container_height_zero = eval.height_zero;
         if let Some(ref cns) = eval.container_names {
             top.container_names = cns.clone();
         }
         if !eval.custom_props.is_empty() {
-            let mut raw_map = top.custom_props.clone();
+            let inherited_before = top.custom_props.clone();
+            let mut raw_map = inherited_before.clone();
             let mut touched: Vec<String> = Vec::new();
             for (k, opt_v) in &eval.custom_props {
                 touched.push(k.clone());
@@ -10589,16 +10915,39 @@ fn stamp_elem_container_and_custom_props(
                     }
                 }
             }
-            // Resolve `var(--other[, fallback])` at computed-value time on the declaring element (X902, X904).
+            // Resolve `var(--other[, fallback])` with cycle detection (X902, X904, X991) and validate registered `@property` syntax (X997, X1003).
             for k in touched {
                 if let Some(raw_v) = raw_map.get(&k) {
-                    match resolve_custom_prop_vars(raw_v, &raw_map, 0) {
+                    let mut vis = vec![k.clone()];
+                    let resolved_opt = resolve_custom_prop_vars(raw_v, &raw_map, &mut vis, 0)
+                        .and_then(|res| {
+                            if let Some(reg) = reg_props.get(&k) {
+                                canonicalize_registered_prop_value(&reg.syntax, &res)
+                            } else {
+                                Some(res)
+                            }
+                        });
+                    match resolved_opt {
                         Some(resolved) => {
                             top.custom_props.insert(k, resolved);
                         }
                         None => {
-                            if let Some(iv) = reg_props.get(&k).and_then(|r| r.initial_value.as_ref()) {
-                                top.custom_props.insert(k, iv.clone());
+                            // Guaranteed-invalid / syntax mismatch at computed-value time:
+                            // fall back to inherited value (if `inherits: true`) or `initial-value` (X1003)!
+                            if let Some(reg) = reg_props.get(&k) {
+                                if reg.inherits {
+                                    if let Some(prev) = inherited_before.get(&k) {
+                                        top.custom_props.insert(k, prev.clone());
+                                    } else if let Some(ref iv) = reg.initial_value {
+                                        top.custom_props.insert(k, iv.clone());
+                                    } else {
+                                        top.custom_props.remove(&k);
+                                    }
+                                } else if let Some(ref iv) = reg.initial_value {
+                                    top.custom_props.insert(k, iv.clone());
+                                } else {
+                                    top.custom_props.remove(&k);
+                                }
                             } else {
                                 top.custom_props.remove(&k);
                             }

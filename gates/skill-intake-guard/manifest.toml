@@ -1,6 +1,6 @@
 name = "@naru/skill-intake-guard"
-version = "0.1.2"
-description = "Deterministic skill/plugin intake gate: decodes embedded Base64 and Hex blobs in external SKILL.md / manifest files to block covert hidden instructions (e.g. Aboa123/ai-vfx-skills pattern), flags plain-text secrecy-plus-action directives outside code fences, and checks frontmatter license hygiene."
+version = "0.1.3"
+description = "Deterministic skill/plugin intake gate: decodes embedded Base64 (UTF-8 & PowerShell UTF-16LE), Hex, ROT13, URL-percent (%xx), ASCII decimal, and reversed-string covert instructions in external SKILL.md / manifest files, flags plain-text secrecy-plus-action and pipe-to-shell directives outside code fences, and checks frontmatter license hygiene."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
 source = "./naru_skill_intake_guard.wasm"
