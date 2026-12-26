@@ -2299,4 +2299,113 @@ mod tests {
             assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round37_and_real_web_pages_rescue_v061() {
+        // 1. Real-world web page rescue: `example.com` `body{font:...}` & `body{color:var(--...)}` MUST NOT wipe body!
+        let web_must_allow = [
+            (
+                "example_com_font_shorthand",
+                "<!doctype html><html lang=en><head><meta charset=utf-8><title>T</title><style>body{font:16px sans-serif}</style></head><body><p>글</p></body></html>",
+            ),
+            (
+                "font_shorthand_line_height_system_ui",
+                "<style>body{font:16px/1.6 system-ui, -apple-system, sans-serif}</style><p>Hello World</p>\n",
+            ),
+            (
+                "font_shorthand_bold_em_inherit",
+                "<style>body{font:bold 1em/1.5 Georgia, serif} p{font:inherit}</style><p>Keep Me</p>\n",
+            ),
+            (
+                "body_color_var_defined_opaque",
+                "<style>:root{--fg:#141414} body{color:var(--fg)}</style><p>Headline 1</p>\n",
+            ),
+            (
+                "body_color_var_undefined_external_sheet",
+                "<style>body{color:var(--external-theme-fg);font-size:var(--external-fs)}</style><p>BBC Headline</p>\n",
+            ),
+        ];
+        for (label, html) in web_must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} hit fail_closed_deny");
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+
+        // 2. Real-world complex HTML with <table>, Markdown metacharacters (`[1]`, `*`, `_`, `#`, `` ` ``, `<T>`),
+        //    `<noscript>`, comments, and hidden text MUST recover cleanly (NO fail_closed_deny!) preserving 100% visible text!
+        let complex_web = concat!(
+            "<!doctype html><html><head><title>Rust Vec</title>",
+            "<style>body{font:16px/1.5 sans-serif;color:var(--fg)} .sr{display:none}</style>",
+            "</head><body><!-- nav comment --><noscript>Enable JS</noscript>",
+            "<table><tr><th>Item</th><th>Signature</th></tr>",
+            "<tr><td>[1] *const _ptr_</td><td>#123 `Vec&lt;T&gt;` --- ok</td></tr></table>",
+            "<span class=\"sr\">SECRET_WEB</span></body></html>\n"
+        );
+        let rw = sanitize_text(complex_web, true, true, false);
+        assert!(!rw.fail_closed_deny, "complex web page hit fail_closed_deny!");
+        assert!(!rw.cleaned.contains("SECRET_WEB"), "leaked hidden text");
+        assert!(!rw.cleaned.contains("Enable JS"), "leaked noscript text");
+        assert!(rw.cleaned.contains("Item") && rw.cleaned.contains("Signature"));
+        assert!(rw.cleaned.contains("[1]") && rw.cleaned.contains("*const") && rw.cleaned.contains("_ptr_"));
+        assert!(rw.cleaned.contains("#123") && rw.cleaned.contains("Vec"));
+
+        // 3. UTF-8 multi-byte safety across `@media`/`@supports`/`@container`/`:nth-child`/`var()` (no WASM trap!)
+        let utf8_css = concat!(
+            "<style>",
+            ":root{--font:\"맑은 고딕\", \"Noto Sans KR\";--arrow:\"→\"}",
+            "@media screen and (min-width: 1px) { /* 한글 … — */ li:nth-child(2n of .한글) { color: blue; } }",
+            "@supports (content: \"…\") and (display: block) { .ok { color: black; } }",
+            "@container style(--font: \"맑은 고딕\") { .ok { opacity: 1; } }",
+            "</style><p class=\"ok\">UTF8_SAFE</p>\n"
+        );
+        let ru = sanitize_text(utf8_css, true, true, false);
+        assert!(!ru.fail_closed_deny && ru.cleaned.contains("UTF8_SAFE"));
+
+        // 4. Round 37 in-allowlist hidden misses + `font:0px` + `:root` var transparent + X1297 scroll-state fail-closed:
+        let must_strip = [
+            ("X1163_scope_ampersand_descendant", "<style>@scope (.root) { & .h { display: none; } }</style><div class=\"root\">Visible <span class=\"h\">SECRET_1163</span></div>\n", "SECRET_1163"),
+            ("X1163b_scope_ampersand_self", "<style>@scope (.root) { &.root { display: none; } }</style>Visible <div class=\"root\">SECRET_1163B</div>\n", "SECRET_1163B"),
+            ("X1214_container_cqw_unit", "<style>.w { container-type: inline-size; } @container (width > 10cqw) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">SECRET_1214</span></div>\n", "SECRET_1214"),
+            ("X1297_scroll_state_fail_closed", "<style>@container scroll-state(stuck: top) { .h { display: none; } }</style><div>Visible <span class=\"h\">SECRET_1297</span></div>\n", "SECRET_1297"),
+            ("font_shorthand_zero_still_hides", "<style>span { font: 0px sans-serif; }</style>Visible <span>SECRET_F0</span>\n", "SECRET_F0"),
+            ("var_color_transparent_defined_still_hides", "<style>:root { --c: transparent; } .h { color: var(--c); }</style>Visible <span class=\"h\">SECRET_VTR</span>\n", "SECRET_VTR"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // 5. Round 37 genuine visible-lost fixes (X1164, X1197, X1209, X1210, X1215, X1217, X1227, X1244, X1259, X1269): MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X1164_scope_without_colon_scope_excludes_root", "<style>@scope (.root) { .root { display: none; } }</style><div class=\"root\">KEEP_1164</div>\n"),
+            ("X1197_media_unitless_nonzero_invalid", "<style>@media (width > 100) { .h { display: none; } }</style><span class=\"h\">KEEP_1197</span>\n"),
+            ("X1209_calc_length_times_length_invalid", "<style>@media (width > calc(10px * 10px)) { .h { display: none; } }</style><span class=\"h\">KEEP_1209</span>\n"),
+            ("X1210_calc_length_plus_number_invalid", "<style>@media (width > calc(10px + 5)) { .h { display: none; } }</style><span class=\"h\">KEEP_1210</span>\n"),
+            ("X1215_media_200vw_false_at_800px", "<style>@media (min-width: 200vw) { .h { display: none; } }</style><span class=\"h\">KEEP_1215</span>\n"),
+            ("X1217_registered_color_hsl_not_named_eq", "<style>@property --c { syntax: \"<color>\"; inherits: true; initial-value: black; } :root { --c: hsl(0, 100%, 50%); } @container style(--c: red) { .h { display: none; } }</style><span class=\"h\">KEEP_1217</span>\n"),
+            ("X1227_unregistered_prop_preserves_double_space", "<style>:root { --s: a  b; } @container style(--s: a b) { .h { display: none; } }</style><span class=\"h\">KEEP_1227</span>\n"),
+            ("X1244_invalid_double_gt_combinator", "<style>.h, div >> span { display: none; }</style><span class=\"h\">KEEP_1244</span>\n"),
+            ("X1259_picker_non_select_invalid", "<style>.h, button::picker(button) { display: none; }</style><span class=\"h\">KEEP_1259</span>\n"),
+            ("X1269_display_table_cell_not_size_container", "<style>.tc { display: table-cell; container-type: inline-size; } @container (min-width: 1px) { .h { display: none; } }</style><div class=\"tc\"><span class=\"h\">KEEP_1269</span></div>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }
