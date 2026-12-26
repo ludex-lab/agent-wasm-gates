@@ -813,9 +813,9 @@ fn parse_css_number_or_pct(val: &str) -> Option<f64> {
 /// grammar, returning `None` (fail-closed transparent) for unknown/dynamic color expressions
 /// (`var()`, malformed syntax). Supports hex, named colors, standard color functions (`rgb`,
 /// `rgba`, `hsl`, `hsla`, `hwb`, `lab`, `lch`, `oklab`, `oklch`, `color`), relative color syntax
-/// (`from <origin>`), `light-dark(c1, c2)`, and CSS Color 5 `color-mix(in <space>, c1, c2)`
-/// (closes X511, X512, X514 while preserving opaque X362, X573, X662, X663, X665!).
-fn css_color_alpha(val: &str, depth: usize) -> Option<f64> {
+/// (`from <origin>`), `light-dark(c1, c2)` (using light scheme by default per CSS Color 5, X736),
+/// and CSS Color 5 `color-mix(in <space>, c1, c2)`.
+fn css_color_alpha_in_scheme(val: &str, dark_scheme: bool, depth: usize) -> Option<f64> {
     if depth > 6 {
         return None;
     }
@@ -852,9 +852,9 @@ fn css_color_alpha(val: &str, depth: usize) -> Option<f64> {
             if args.len() != 2 {
                 return None;
             }
-            let a1 = css_color_alpha(args[0], depth + 1)?;
-            let a2 = css_color_alpha(args[1], depth + 1)?;
-            return Some(a1.min(a2));
+            let a1 = css_color_alpha_in_scheme(args[0], dark_scheme, depth + 1)?;
+            let a2 = css_color_alpha_in_scheme(args[1], dark_scheme, depth + 1)?;
+            return Some(if dark_scheme { a2 } else { a1 });
         }
         if func == "color-mix" {
             let args = split_top_level_commas(inner);
@@ -864,29 +864,29 @@ fn css_color_alpha(val: &str, depth: usize) -> Option<f64> {
             if !args[0].trim().starts_with("in ") {
                 return None;
             }
-            fn parse_mix_comp(comp: &str, depth: usize) -> Option<(f64, Option<f64>)> {
+            fn parse_mix_comp(comp: &str, dark_scheme: bool, depth: usize) -> Option<(f64, Option<f64>)> {
                 let toks = split_top_level_whitespace(comp.trim());
                 if toks.is_empty() || toks.len() > 2 {
                     return None;
                 }
                 if toks.len() == 1 {
-                    let a = css_color_alpha(toks[0], depth + 1)?;
+                    let a = css_color_alpha_in_scheme(toks[0], dark_scheme, depth + 1)?;
                     return Some((a, None));
                 }
                 if toks[0].ends_with('%') {
                     let p = parse_css_number_or_pct(toks[0])?;
-                    let a = css_color_alpha(toks[1], depth + 1)?;
+                    let a = css_color_alpha_in_scheme(toks[1], dark_scheme, depth + 1)?;
                     Some((a, Some(p)))
                 } else if toks[1].ends_with('%') {
                     let p = parse_css_number_or_pct(toks[1])?;
-                    let a = css_color_alpha(toks[0], depth + 1)?;
+                    let a = css_color_alpha_in_scheme(toks[0], dark_scheme, depth + 1)?;
                     Some((a, Some(p)))
                 } else {
                     None
                 }
             }
-            let (a1, p1_opt) = parse_mix_comp(args[1], depth)?;
-            let (a2, p2_opt) = parse_mix_comp(args[2], depth)?;
+            let (a1, p1_opt) = parse_mix_comp(args[1], dark_scheme, depth)?;
+            let (a2, p2_opt) = parse_mix_comp(args[2], dark_scheme, depth)?;
             let (w1, w2, alpha_mult) = match (p1_opt, p2_opt) {
                 (Some(p1), Some(p2)) => {
                     if p1 < 0.0 || p2 < 0.0 || (p1 + p2) <= 0.0 {
@@ -924,7 +924,7 @@ fn css_color_alpha(val: &str, depth: usize) -> Option<f64> {
             if toks.is_empty() {
                 return None;
             }
-            let origin_alpha = css_color_alpha(toks[0], depth + 1)?;
+            let origin_alpha = css_color_alpha_in_scheme(toks[0], dark_scheme, depth + 1)?;
             // Find top-level `/` outside parens
             let mut pdepth = 0usize;
             let mut slash_pos = None;
@@ -976,8 +976,12 @@ fn css_color_alpha(val: &str, depth: usize) -> Option<f64> {
     None
 }
 
+fn is_css_color_transparent_in_scheme(val: &str, dark_scheme: bool) -> bool {
+    css_color_alpha_in_scheme(val, dark_scheme, 0).map_or(true, |a| a < 0.01)
+}
+
 fn is_css_color_transparent(val: &str) -> bool {
-    css_color_alpha(val, 0).map_or(true, |a| a < 0.01)
+    is_css_color_transparent_in_scheme(val, false)
 }
 
 /// Returns true iff a CSS/SVG color has zero luminance or zero alpha (black or transparent),
@@ -2169,6 +2173,10 @@ struct CssElementEval {
     overflow_visible: bool,
     /// Animation names referenced by CSS `animation` / `animation-name` (X534).
     animation_names: Vec<String>,
+    /// True iff `color` / `-webkit-text-fill-color` evaluates to transparent in dark `color-scheme` (X736).
+    style_color_dark_transparent: bool,
+    /// Optional explicit CSS `color-scheme` (`Some(true)` = dark-only, `Some(false)` = light/normal).
+    color_scheme_dark: Option<bool>,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
@@ -2310,8 +2318,14 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut anim_imp: Option<Vec<String>> = None;
     let mut col_norm: Option<bool> = None;
     let mut col_imp: Option<bool> = None;
+    let mut col_dark_norm: Option<bool> = None;
+    let mut col_dark_imp: Option<bool> = None;
     let mut tfc_norm: Option<bool> = None;
     let mut tfc_imp: Option<bool> = None;
+    let mut tfc_dark_norm: Option<bool> = None;
+    let mut tfc_dark_imp: Option<bool> = None;
+    let mut cs_dark_norm: Option<bool> = None;
+    let mut cs_dark_imp: Option<bool> = None;
     let mut tr_norm: Option<String> = None;
     let mut tr_imp: Option<String> = None;
     let mut tl_norm: Option<String> = None;
@@ -2497,11 +2511,21 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         } else {
                             vis_norm = Some(true);
                         }
-                    } else if val_plain && prop_plain && val == "visible" {
+                    } else if val_plain && prop_plain && matches!(val, "visible" | "initial") {
                         if is_imp {
                             vis_imp = Some(false);
                         } else {
                             vis_norm = Some(false);
+                        }
+                    } else if val_plain
+                        && prop_plain
+                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer")
+                    {
+                        // `visibility` is inherited: `unset`/`inherit`/`revert` reverts self-hiding back to parent (X720).
+                        if is_imp {
+                            vis_imp = None;
+                        } else {
+                            vis_norm = None;
                         }
                     }
                 }
@@ -2517,6 +2541,16 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                             }
                         } else {
                             out_of_grammar = true;
+                        }
+                    } else if val_plain
+                        && prop_plain
+                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer")
+                    {
+                        // Explicitly overrides an earlier `font-size: 0` in the same cascade bucket (X720)!
+                        if is_imp {
+                            fs_imp = Some(CssFontSizeSpec::Inherit);
+                        } else {
+                            fs_norm = Some(CssFontSizeSpec::Inherit);
                         }
                     } else {
                         let spec = eval_css_font_size_spec(val, val_plain && prop_plain);
@@ -2544,13 +2578,19 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     } else if val == "hidden" {
                         saw_hiding_candidate = true;
                         if is_imp { cv_imp = Some(true); has_important_hide = true; } else { cv_norm = Some(true); }
-                    } else if matches!(val, "visible" | "auto" | "initial" | "unset") {
+                    } else if matches!(
+                        val,
+                        "visible" | "auto" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) {
                         if is_imp { cv_imp = Some(false); } else { cv_norm = Some(false); }
                     }
                 }
                 "opacity" => {
                     if css_val_has_dynamic_func(val) {
                         out_of_grammar = true;
+                    } else if matches!(val, "initial" | "unset" | "revert" | "revert-layer" | "inherit") {
+                        // `opacity` initial value is `1` (visible, X720).
+                        if is_imp { op_imp = Some(false); } else { op_norm = Some(false); }
                     } else if let Some(v) = parse_css_number_or_pct(val) {
                         let is_h = v < 0.01;
                         if is_h { saw_hiding_candidate = true; }
@@ -2560,6 +2600,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 "zoom" => {
                     if css_val_has_dynamic_func(val) {
                         out_of_grammar = true;
+                    } else if matches!(
+                        val,
+                        "normal" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) {
+                        if is_imp { zoom_imp = Some(1.0); } else { zoom_norm = Some(1.0); }
                     } else if let Some(v) = parse_css_number_or_pct(val) {
                         // Chrome 159 (X368): `zoom: 0` computes to `1` (visible); positive `< 1` shrinks!
                         if v > 0.0 {
@@ -2782,7 +2827,10 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         } else {
                             bf_norm = Some(true);
                         }
-                    } else if val == "visible" {
+                    } else if matches!(
+                        val,
+                        "visible" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) {
                         if is_imp {
                             bf_imp = Some(false);
                         } else {
@@ -2824,7 +2872,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     }
                 }
                 "fill" => {
-                    if is_imp {
+                    if matches!(val, "initial" | "unset" | "revert" | "revert-layer" | "inherit") {
+                        if is_imp { fill_imp = None; } else { fill_norm = None; }
+                    } else if is_imp {
                         fill_imp = Some(val.to_owned());
                     } else {
                         fill_norm = Some(val.to_owned());
@@ -2833,6 +2883,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 "fill-opacity" => {
                     if css_val_has_dynamic_func(val) {
                         out_of_grammar = true;
+                    } else if matches!(val, "initial" | "unset" | "revert" | "revert-layer" | "inherit") {
+                        if is_imp { fill_op_imp = Some(false); } else { fill_op_norm = Some(false); }
                     } else if let Some(v) = parse_css_number_or_pct(val) {
                         let is_zero = v < 0.01;
                         if is_imp {
@@ -2886,32 +2938,83 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         flt_url_norm = Some(url_id);
                     }
                 }
-                "color" => {
-                    let is_tr = is_css_color_transparent(val);
-                    if is_tr {
-                        saw_hiding_candidate = true;
-                        if is_imp {
-                            has_important_hide = true;
-                        }
-                    }
-                    if is_imp {
-                        col_imp = Some(is_tr);
+                "color-scheme" => {
+                    if matches!(val, "unset" | "inherit" | "revert" | "revert-layer") {
+                        if is_imp { cs_dark_imp = None; } else { cs_dark_norm = None; }
                     } else {
-                        col_norm = Some(is_tr);
+                        let toks: Vec<&str> = val.split_whitespace().collect();
+                        let dark_only = toks.contains(&"dark") && !toks.contains(&"light");
+                        if is_imp { cs_dark_imp = Some(dark_only); } else { cs_dark_norm = Some(dark_only); }
+                    }
+                }
+                "color" => {
+                    if matches!(val, "unset" | "inherit" | "revert" | "revert-layer") {
+                        if is_imp {
+                            col_imp = None;
+                            col_dark_imp = None;
+                        } else {
+                            col_norm = None;
+                            col_dark_norm = None;
+                        }
+                    } else if val == "initial" {
+                        if is_imp {
+                            col_imp = Some(false);
+                            col_dark_imp = Some(false);
+                        } else {
+                            col_norm = Some(false);
+                            col_dark_norm = Some(false);
+                        }
+                    } else {
+                        let is_tr = is_css_color_transparent_in_scheme(val, false);
+                        let is_tr_dark = is_css_color_transparent_in_scheme(val, true);
+                        if is_tr {
+                            saw_hiding_candidate = true;
+                            if is_imp {
+                                has_important_hide = true;
+                            }
+                        }
+                        if is_imp {
+                            col_imp = Some(is_tr);
+                            col_dark_imp = Some(is_tr_dark);
+                        } else {
+                            col_norm = Some(is_tr);
+                            col_dark_norm = Some(is_tr_dark);
+                        }
                     }
                 }
                 "-webkit-text-fill-color" => {
-                    let is_tr = is_css_color_transparent(val);
-                    if is_tr {
-                        saw_hiding_candidate = true;
+                    if matches!(val, "unset" | "inherit" | "revert" | "revert-layer") {
                         if is_imp {
-                            has_important_hide = true;
+                            tfc_imp = None;
+                            tfc_dark_imp = None;
+                        } else {
+                            tfc_norm = None;
+                            tfc_dark_norm = None;
                         }
-                    }
-                    if is_imp {
-                        tfc_imp = Some(is_tr);
+                    } else if val == "initial" {
+                        if is_imp {
+                            tfc_imp = Some(false);
+                            tfc_dark_imp = Some(false);
+                        } else {
+                            tfc_norm = Some(false);
+                            tfc_dark_norm = Some(false);
+                        }
                     } else {
-                        tfc_norm = Some(is_tr);
+                        let is_tr = is_css_color_transparent_in_scheme(val, false);
+                        let is_tr_dark = is_css_color_transparent_in_scheme(val, true);
+                        if is_tr {
+                            saw_hiding_candidate = true;
+                            if is_imp {
+                                has_important_hide = true;
+                            }
+                        }
+                        if is_imp {
+                            tfc_imp = Some(is_tr);
+                            tfc_dark_imp = Some(is_tr_dark);
+                        } else {
+                            tfc_norm = Some(is_tr);
+                            tfc_dark_norm = Some(is_tr_dark);
+                        }
                     }
                 }
                 _ => {}
@@ -2978,9 +3081,19 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
 
     let _ = has_important_hide;
     // X574: `color: transparent` with visible `text-shadow` renders legible text in Chrome!
+    let win_cs_dark = cs_dark_imp.or(cs_dark_norm);
     let mut win_col = tfc_imp.or(tfc_norm).or(col_imp).or(col_norm);
+    let mut win_col_dark = tfc_dark_imp
+        .or(tfc_dark_norm)
+        .or(col_dark_imp)
+        .or(col_dark_norm)
+        .unwrap_or(false);
+    if win_cs_dark == Some(true) && win_col_dark {
+        win_col = Some(true);
+    }
     if win_col == Some(true) && win_ts {
         win_col = Some(false);
+        win_col_dark = false;
     }
     let win_fill = fill_imp.or(fill_norm);
     let win_fill_op = fill_op_imp.or(fill_op_norm);
@@ -3016,6 +3129,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 perspective_prop_px: win_persp,
                 overflow_visible: win_ov_vis,
                 animation_names: anim_names,
+                style_color_dark_transparent: win_col_dark,
+                color_scheme_dark: win_cs_dark,
                 out_of_grammar: true,
             },
             false,
@@ -3051,6 +3166,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         perspective_prop_px: win_persp,
         overflow_visible: win_ov_vis,
         animation_names: anim_names,
+        style_color_dark_transparent: win_col_dark,
+        color_scheme_dark: win_cs_dark,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !saw_custom_prop && !hide_other;
@@ -5123,9 +5240,11 @@ fn svg_paint_server_is_valid(local_low: &str, node: &Handle, attrs: &[html5ever:
 
 // ---------- Stylesheet (`<style>` / `<link rel="stylesheet" href="data:...">`) Full CSS Cascade Analyzer (v0.5.2: X525–X535, X607, X614, X618, X627, X631, X638–X675) ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ElemMatchInfo {
     elem_ptr: usize,
+    node: Handle,
+    parent_node: Option<Handle>,
     tag_low: String,
     id: Option<String>,
     classes: Vec<String>,
@@ -5133,12 +5252,15 @@ struct ElemMatchInfo {
     child_idx_1based: usize,
     sibling_count: usize,
     of_type_idx_1based: usize,
+    of_type_total: usize,
 }
 
 #[derive(Clone, Debug)]
 enum SelCombinator {
     Descendant,
     Child,
+    AdjacentSibling,
+    GeneralSibling,
 }
 
 #[derive(Clone, Debug)]
@@ -5171,6 +5293,8 @@ struct CssStyleRule {
     source_order: usize,
     /// Individual parsed declarations (`prop`, `val`, `important`).
     decls: Vec<CssDeclEntry>,
+    /// True iff this rule contains at least one hiding declaration (for fail-closed unknown selector fallback).
+    is_hiding_rule: bool,
 }
 
 /// Decodes CSS escape sequences (`\XXXXXX[ws]` or `\<char>`) inside a selector token (X607).
@@ -5686,7 +5810,7 @@ fn eval_supports_condition(cond: &str) -> bool {
             "opacity" => parse_css_number_or_pct(v).is_some(),
             "color" | "background-color" | "fill" | "stroke" => {
                 !matches!(v, "bogus" | "invalid" | "notacolor" | "fake" | "unicorn" | "nope")
-                    && (v == "none" || css_color_alpha(v, 0).is_some())
+                    && (v == "none" || css_color_alpha_in_scheme(v, false, 0).is_some())
             }
             "font-size" | "transform" | "-webkit-transform" | "translate" | "rotate" | "scale"
             | "clip-path" | "-webkit-clip-path" | "mask" | "mask-image" | "filter" | "zoom"
@@ -5765,13 +5889,158 @@ fn is_active_style_or_link(local_low: &str, attrs: &[html5ever::Attribute]) -> b
     true
 }
 
+/// Returns true iff a CSS declaration block declares a non-`normal`/`none` `container-type` or `container` (X725).
+fn css_decl_block_has_container_type(decls: &str) -> bool {
+    for part in decls.split(';') {
+        if let Some((rp, rv)) = part.split_once(':') {
+            let p = decode_css_ident_or_val(rp);
+            let v_full = decode_css_ident_or_val(rv);
+            let (v, _) = split_css_important(&v_full);
+            if p == "container-type" {
+                if !v.is_empty()
+                    && !matches!(
+                        v,
+                        "normal" | "none" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    )
+                {
+                    return true;
+                }
+            } else if p == "container" {
+                let ty_part = v.split_once('/').map(|(_, r)| r.trim()).unwrap_or(v);
+                if ty_part
+                    .split_whitespace()
+                    .any(|t| matches!(t, "size" | "inline-size" | "scroll-state"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Scans an active stylesheet (respecting `@import` position X723, `@media`, `@supports`, `@layer`, `@scope`,
+/// and skipping `@container` itself) to determine if ANY element could establish a query container (X725).
+fn stylesheet_defines_container(css: &str, allow_import: bool, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let mut i = 0usize;
+    let b = css.as_bytes();
+    let mut saw_non_import_rule = !allow_import;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        let mut paren_d = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = Some(c);
+            } else if c == b'(' {
+                paren_d += 1;
+            } else if c == b')' {
+                paren_d = paren_d.saturating_sub(1);
+            } else if paren_d == 0 && (c == b'{' || c == b';') {
+                break;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b';' {
+            let stmt = css[start..i].trim();
+            let low = stmt.to_ascii_lowercase();
+            if low.starts_with("@charset") || low.starts_with("@layer ") {
+                // Allowed before `@import`
+            } else if low.starts_with("@import") {
+                if !saw_non_import_rule {
+                    if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
+                        if media_ok
+                            && stylesheet_defines_container(&strip_css_comments(&imported), true, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            } else if !stmt.starts_with('@') {
+                saw_non_import_rule = true;
+                if css_decl_block_has_container_type(stmt) {
+                    return true;
+                }
+            } else {
+                saw_non_import_rule = true;
+            }
+            i += 1;
+            continue;
+        }
+        saw_non_import_rule = true;
+        let prelude = css[start..i].trim();
+        let close = find_matching_brace_or_eof(css, i);
+        let body = &css[i + 1..close];
+        let prel_low = prelude.to_ascii_lowercase();
+        if prel_low.starts_with("@keyframes")
+            || prel_low.starts_with("@-webkit-keyframes")
+            || prel_low.starts_with("@container")
+        {
+            // Skip keyframes and self-referential `@container`
+        } else if prel_low.starts_with("@media") {
+            let mq = prelude["@media".len()..].trim();
+            if eval_media_query_list(mq) && stylesheet_defines_container(body, false, depth + 1) {
+                return true;
+            }
+        } else if prel_low.starts_with("@supports") {
+            let sc = prelude["@supports".len()..].trim();
+            if eval_supports_condition(sc) && stylesheet_defines_container(body, false, depth + 1) {
+                return true;
+            }
+        } else if prel_low.starts_with("@layer") || prel_low.starts_with("@scope") {
+            if stylesheet_defines_container(body, false, depth + 1) {
+                return true;
+            }
+        } else if !prelude.starts_with('@') {
+            if css_decl_block_has_container_type(body)
+                || stylesheet_defines_container(body, false, depth + 1)
+            {
+                return true;
+            }
+        }
+        i = close.saturating_add(1);
+    }
+    false
+}
+
 /// First pass over a stylesheet collecting `@keyframes <name>` blocks whose frames contain hiding CSS (X534).
-fn collect_hiding_keyframes(css: &str, out: &mut HashSet<String>, depth: usize) {
+fn collect_hiding_keyframes(
+    css: &str,
+    has_any_container: bool,
+    allow_import: bool,
+    out: &mut HashSet<String>,
+    depth: usize,
+) {
     if depth > 6 {
         return;
     }
     let mut i = 0usize;
     let b = css.as_bytes();
+    let mut saw_non_import_rule = !allow_import;
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -5806,17 +6075,25 @@ fn collect_hiding_keyframes(css: &str, out: &mut HashSet<String>, depth: usize) 
         }
         if b[i] == b';' {
             let stmt = css[start..i].trim();
-            if stmt.to_ascii_lowercase().starts_with("@import") {
-                if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
-                    if media_ok {
-                        let clean = strip_css_comments(&imported);
-                        collect_hiding_keyframes(&clean, out, depth + 1);
+            let stmt_low = stmt.to_ascii_lowercase();
+            if stmt_low.starts_with("@charset") || stmt_low.starts_with("@layer ") {
+                // Valid before `@import` per CSS Cascade 5
+            } else if stmt_low.starts_with("@import") {
+                if !saw_non_import_rule {
+                    if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
+                        if media_ok {
+                            let clean = strip_css_comments(&imported);
+                            collect_hiding_keyframes(&clean, has_any_container, true, out, depth + 1);
+                        }
                     }
                 }
+            } else {
+                saw_non_import_rule = true;
             }
             i += 1;
             continue;
         }
+        saw_non_import_rule = true;
         let prelude = css[start..i].trim();
         let close = find_matching_brace_or_eof(css, i);
         let body = &css[i + 1..close];
@@ -5845,19 +6122,19 @@ fn collect_hiding_keyframes(css: &str, out: &mut HashSet<String>, depth: usize) 
         } else if prel_low.starts_with("@media") {
             let mq = prelude["@media".len()..].trim();
             if eval_media_query_list(mq) {
-                collect_hiding_keyframes(body, out, depth + 1);
+                collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
             }
         } else if prel_low.starts_with("@supports") {
             let sc = prelude["@supports".len()..].trim();
             if eval_supports_condition(sc) {
-                collect_hiding_keyframes(body, out, depth + 1);
+                collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
             }
         } else if prel_low.starts_with("@container") {
-            if eval_container_prelude(prelude) {
-                collect_hiding_keyframes(body, out, depth + 1);
+            if has_any_container && eval_container_prelude(prelude) {
+                collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
             }
         } else if prel_low.starts_with("@layer") || prel_low.starts_with("@scope") {
-            collect_hiding_keyframes(body, out, depth + 1);
+            collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
         }
         i = close.saturating_add(1);
     }
@@ -6028,81 +6305,6 @@ fn compute_chain_specificity(parts: &[(Option<SelCombinator>, String)]) -> (u32,
     tot
 }
 
-/// Expands `:is(a, b)` and `:where(a, b)` into concrete selectors along with their CSS specificity
-/// (`:where()` contributes `(0,0,0)`; `:is()` contributes the max branch specificity — X528, X638).
-fn expand_is_where_with_spec(sel: &str) -> Vec<(String, (u32, u32, u32))> {
-    fn expand_inner(sel: &str, extra_spec: (u32, u32, u32), zero_spec_from_where: bool) -> Vec<(String, (u32, u32, u32))> {
-        let lower = sel.to_ascii_lowercase();
-        let is_pos = lower.find(":is(");
-        let wh_pos = lower.find(":where(");
-        let found = match (is_pos, wh_pos) {
-            (Some(a), Some(b)) => if a <= b { Some((a, 4usize, false)) } else { Some((b, 7usize, true)) },
-            (Some(a), None) => Some((a, 4usize, false)),
-            (None, Some(b)) => Some((b, 7usize, true)),
-            (None, None) => None,
-        };
-        let Some((pos, kw_len, is_where)) = found else {
-            let trimmed = sel.trim().to_owned();
-            let sp = if zero_spec_from_where {
-                extra_spec
-            } else {
-                let s = compute_chain_specificity(&parse_compound_selector_chain(&trimmed));
-                (s.0 + extra_spec.0, s.1 + extra_spec.1, s.2 + extra_spec.2)
-            };
-            return vec![(trimmed, sp)];
-        };
-        let after = &sel[pos + kw_len..];
-        let mut depth = 1usize;
-        let mut end_rel = None;
-        for (idx, ch) in after.char_indices() {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    end_rel = Some(idx);
-                    break;
-                }
-            }
-        }
-        let Some(end_idx) = end_rel else {
-            let trimmed = sel.trim().to_owned();
-            let sp = compute_chain_specificity(&parse_compound_selector_chain(&trimmed));
-            return vec![(trimmed, sp)];
-        };
-        let prefix = &sel[..pos];
-        let inner = &after[..end_idx];
-        let suffix = &after[end_idx + 1..];
-        let branches = split_top_level_commas(inner);
-        let outer_sp = compute_chain_specificity(&parse_compound_selector_chain(&format!("{prefix} {suffix}")));
-        let inner_max = if is_where {
-            (0, 0, 0)
-        } else {
-            branches
-                .iter()
-                .map(|br| compute_chain_specificity(&parse_compound_selector_chain(br)))
-                .max()
-                .unwrap_or((0, 0, 0))
-        };
-        let combined_spec = (
-            extra_spec.0 + outer_sp.0 + inner_max.0,
-            extra_spec.1 + outer_sp.1 + inner_max.1,
-            extra_spec.2 + outer_sp.2 + inner_max.2,
-        );
-        let mut out = Vec::new();
-        for branch in branches {
-            let combined = format!("{prefix}{branch}{suffix}");
-            for (exp_s, _) in expand_inner(&combined, combined_spec, true) {
-                if out.len() < 32 {
-                    out.push((exp_s, combined_spec));
-                }
-            }
-        }
-        out
-    }
-    expand_inner(sel, (0, 0, 0), false)
-}
-
 fn parse_compound_selector_chain(sel: &str) -> Vec<(Option<SelCombinator>, String)> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -6183,8 +6385,15 @@ fn parse_compound_selector_chain(sel: &str) -> Vec<(Option<SelCombinator>, Strin
                 continue;
             }
             if ch == '+' || ch == '~' {
-                cur.clear();
-                next_comb = None;
+                if !cur.trim().is_empty() {
+                    parts.push((next_comb.take(), cur.trim().to_owned()));
+                    cur.clear();
+                }
+                next_comb = Some(if ch == '+' {
+                    SelCombinator::AdjacentSibling
+                } else {
+                    SelCombinator::GeneralSibling
+                });
                 i += 1;
                 continue;
             }
@@ -6252,6 +6461,7 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "filter"
             | "-webkit-filter"
             | "color"
+            | "color-scheme"
             | "-webkit-text-fill-color"
     )
 }
@@ -6386,6 +6596,8 @@ fn parse_stylesheet_rules(
     scope_root: Option<&ScopeRoot>,
     scope_limit: Option<&Vec<(Option<SelCombinator>, String)>>,
     current_layer: Option<&str>,
+    has_any_container: bool,
+    allow_import: bool,
     hiding_keyframes: &HashSet<String>,
     layer_names: &mut Vec<String>,
     source_counter: &mut usize,
@@ -6399,6 +6611,10 @@ fn parse_stylesheet_rules(
     let mut i = 0usize;
     let b = css.as_bytes();
     let mut top_decls = String::new();
+    let mut saw_non_import_rule = !allow_import
+        || parent_sel.is_some()
+        || current_layer.is_some()
+        || scope_root.is_some();
 
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -6445,8 +6661,10 @@ fn parse_stylesheet_rules(
         if b[i] == b';' {
             let stmt = css[start..i].trim();
             let stmt_low = stmt.to_ascii_lowercase();
-            if stmt_low.starts_with("@layer ") {
-                // Statement-form `@layer a, b, c;` establishes layer precedence upfront (X643/X644)
+            if stmt_low.starts_with("@charset") {
+                // Valid before `@import`
+            } else if stmt_low.starts_with("@layer ") {
+                // Statement-form `@layer a, b, c;` establishes layer precedence upfront (X643/X644) and is valid before `@import`
                 for lname in stmt["@layer ".len()..].split(',') {
                     let lt = lname.trim();
                     if !lt.is_empty() {
@@ -6458,32 +6676,41 @@ fn parse_stylesheet_rules(
                     }
                 }
             } else if stmt_low.starts_with("@import") {
-                if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
-                    if media_ok {
-                        let clean = strip_css_comments(&imported);
-                        parse_stylesheet_rules(
-                            &clean,
-                            style_parent_ptr,
-                            parent_sel,
-                            scope_root,
-                            scope_limit,
-                            current_layer,
-                            hiding_keyframes,
-                            layer_names,
-                            source_counter,
-                            out_rules,
-                            has_any_hiding,
-                            depth + 1,
-                        );
+                // CSS Cascade 5 §3 (X723): `@import` MUST precede all non-`@charset`/`@layer`-statement rules!
+                if !saw_non_import_rule {
+                    if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
+                        if media_ok {
+                            let clean = strip_css_comments(&imported);
+                            parse_stylesheet_rules(
+                                &clean,
+                                style_parent_ptr,
+                                parent_sel,
+                                scope_root,
+                                scope_limit,
+                                current_layer,
+                                has_any_container,
+                                true,
+                                hiding_keyframes,
+                                layer_names,
+                                source_counter,
+                                out_rules,
+                                has_any_hiding,
+                                depth + 1,
+                            );
+                        }
                     }
                 }
             } else if parent_sel.is_some() && !stmt.starts_with('@') {
+                saw_non_import_rule = true;
                 top_decls.push_str(stmt);
                 top_decls.push(';');
+            } else {
+                saw_non_import_rule = true;
             }
             i += 1;
             continue;
         }
+        saw_non_import_rule = true;
         // Found `{` (EOF auto-closes per CSS Syntax Level 3, X618)
         let prelude = css[start..i].trim();
         let close = find_matching_brace_or_eof(css, i);
@@ -6502,6 +6729,8 @@ fn parse_stylesheet_rules(
                     scope_root,
                     scope_limit,
                     current_layer,
+                    has_any_container,
+                    false,
                     hiding_keyframes,
                     layer_names,
                     source_counter,
@@ -6520,6 +6749,8 @@ fn parse_stylesheet_rules(
                     scope_root,
                     scope_limit,
                     current_layer,
+                    has_any_container,
+                    false,
                     hiding_keyframes,
                     layer_names,
                     source_counter,
@@ -6529,7 +6760,7 @@ fn parse_stylesheet_rules(
                 );
             }
         } else if prel_low.starts_with("@container") {
-            if eval_container_prelude(prelude) {
+            if has_any_container && eval_container_prelude(prelude) {
                 parse_stylesheet_rules(
                     body,
                     style_parent_ptr,
@@ -6537,6 +6768,8 @@ fn parse_stylesheet_rules(
                     scope_root,
                     scope_limit,
                     current_layer,
+                    has_any_container,
+                    false,
                     hiding_keyframes,
                     layer_names,
                     source_counter,
@@ -6566,6 +6799,8 @@ fn parse_stylesheet_rules(
                 scope_root,
                 scope_limit,
                 Some(&full_layer),
+                has_any_container,
+                false,
                 hiding_keyframes,
                 layer_names,
                 source_counter,
@@ -6582,6 +6817,8 @@ fn parse_stylesheet_rules(
                 new_root.as_ref().or(scope_root),
                 new_limit.as_ref().or(scope_limit),
                 current_layer,
+                has_any_container,
+                false,
                 hiding_keyframes,
                 layer_names,
                 source_counter,
@@ -6612,6 +6849,8 @@ fn parse_stylesheet_rules(
                     scope_root,
                     scope_limit,
                     current_layer,
+                    has_any_container,
+                    false,
                     hiding_keyframes,
                     layer_names,
                     source_counter,
@@ -6638,14 +6877,15 @@ fn parse_stylesheet_rules(
                     extract_css_url_fragment(f).is_none()
                         && (f == "none" || is_css_color_transparent(f))
                 }) || ev.style_fill_opacity_zero == Some(true);
-                if ev.hides_self()
+                let is_hiding_rule = ev.hides_self()
                     || ev.style_color_transparent == Some(true)
+                    || ev.style_color_dark_transparent
                     || anim_hides
                     || ev.style_clip_path_url_id.is_some()
                     || ev.style_mask_url_id.is_some()
                     || ev.style_filter_url_id.is_some()
-                    || svg_fill_hide
-                {
+                    || svg_fill_hide;
+                if is_hiding_rule {
                     *has_any_hiding = true;
                 }
                 let layer_order = match current_layer {
@@ -6654,19 +6894,19 @@ fn parse_stylesheet_rules(
                 };
                 *source_counter += 1;
                 let src_ord = *source_counter;
-                for (expanded, spec) in expand_is_where_with_spec(sel_raw) {
-                    let parts = parse_compound_selector_chain(&expanded);
-                    if !parts.is_empty() && out_rules.len() < 256 {
-                        out_rules.push(CssStyleRule {
-                            parts,
-                            scope_root: scope_root.cloned(),
-                            scope_limit: scope_limit.cloned(),
-                            layer_order,
-                            specificity: spec,
-                            source_order: src_ord,
-                            decls: decls.clone(),
-                        });
-                    }
+                let parts = parse_compound_selector_chain(sel_raw);
+                let spec = compute_chain_specificity(&parts);
+                if !parts.is_empty() && out_rules.len() < 256 {
+                    out_rules.push(CssStyleRule {
+                        parts,
+                        scope_root: scope_root.cloned(),
+                        scope_limit: scope_limit.cloned(),
+                        layer_order,
+                        specificity: spec,
+                        source_order: src_ord,
+                        decls,
+                        is_hiding_rule,
+                    });
                 }
             }
         }
@@ -6717,12 +6957,314 @@ fn matches_nth_expr(expr: &str, idx_1based: usize) -> bool {
     }
 }
 
-/// Matches a single compound CSS selector (`span.foo#bar[data-x="1"]:nth-child(2)`) against `ElemMatchInfo`.
-/// Decodes CSS escapes (`X607`) and rejects pseudo-elements & inactive state pseudo-classes (`X648`).
-fn matches_compound_selector(sel: &str, elem: &ElemMatchInfo, scope_root_ptr: Option<usize>) -> bool {
+const HAS_ANCHOR_SENTINEL: &str = "__HAS_ANCHOR__";
+
+/// Splits `:nth-child(2n+1 of .foo)` into `("2n+1", Some(".foo"))` (CSS Selectors 4 `of S`).
+fn split_nth_of_clause(arg: &str) -> (&str, Option<&str>) {
+    let bytes = arg.as_bytes();
+    let mut paren_d = 0usize;
+    let mut bracket_d = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren_d += 1,
+            b')' => paren_d = paren_d.saturating_sub(1),
+            b'[' => bracket_d += 1,
+            b']' => bracket_d = bracket_d.saturating_sub(1),
+            _ if paren_d == 0 && bracket_d == 0 => {
+                if bytes[i].is_ascii_whitespace() {
+                    let rest = arg[i..].trim_start();
+                    if rest.len() >= 3
+                        && rest[..2].eq_ignore_ascii_case("of")
+                        && rest.as_bytes()[2].is_ascii_whitespace()
+                    {
+                        return (arg[..i].trim(), Some(rest[2..].trim()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (arg.trim(), None)
+}
+
+/// Evaluates CSS Selectors 4 `:has(<relative-selector-list>)` against `elem.node` (X599, X676, X677).
+fn matches_has_pseudo(
+    arg: &str,
+    stack: &[ElemMatchInfo],
+    elem_idx: usize,
+    scope_root_ptr: Option<usize>,
+    rule_is_hiding: bool,
+    has_depth: usize,
+) -> bool {
+    if has_depth >= 3 {
+        return rule_is_hiding;
+    }
+    let elem = &stack[elem_idx];
+    let anchor_ptr = elem.elem_ptr;
+    for raw_br in split_top_level_commas(arg) {
+        let br = raw_br.trim();
+        if br.is_empty() {
+            continue;
+        }
+        let (leading, rest) = if let Some(r) = br.strip_prefix('>') {
+            (SelCombinator::Child, r.trim())
+        } else if let Some(r) = br.strip_prefix('+') {
+            (SelCombinator::AdjacentSibling, r.trim())
+        } else if let Some(r) = br.strip_prefix('~') {
+            (SelCombinator::GeneralSibling, r.trim())
+        } else {
+            (SelCombinator::Descendant, br)
+        };
+        let mut parsed = parse_compound_selector_chain(rest);
+        if parsed.is_empty() {
+            if rule_is_hiding {
+                return true;
+            }
+            continue;
+        }
+        parsed[0].0 = Some(leading.clone());
+        let mut rel_parts = Vec::with_capacity(parsed.len() + 1);
+        rel_parts.push((None, HAS_ANCHOR_SENTINEL.to_owned()));
+        rel_parts.extend(parsed);
+
+        match leading {
+            SelCombinator::Child | SelCombinator::Descendant => {
+                fn walk_has_desc(
+                    parent: &Handle,
+                    sub_stack: &mut Vec<ElemMatchInfo>,
+                    rel_parts: &[(Option<SelCombinator>, String)],
+                    scope_root_ptr: Option<usize>,
+                    anchor_ptr: usize,
+                    rule_is_hiding: bool,
+                    has_depth: usize,
+                    visited: &mut usize,
+                ) -> bool {
+                    if *visited >= 512 {
+                        return false;
+                    }
+                    let (total_c, type_totals) = element_child_stats(parent);
+                    let mut type_counts: HashMap<String, usize> = HashMap::new();
+                    let mut elem_idx = 0usize;
+                    for child in parent.children.borrow().iter() {
+                        if let NodeData::Element { name, attrs, .. } = &child.data {
+                            *visited += 1;
+                            if *visited > 512 {
+                                return false;
+                            }
+                            elem_idx += 1;
+                            let local_low = (&*name.local).to_ascii_lowercase();
+                            let tcnt = type_counts.entry(local_low.clone()).or_insert(0);
+                            *tcnt += 1;
+                            let ttot = *type_totals.get(&local_low).unwrap_or(tcnt);
+                            let info = build_elem_match_info(
+                                child,
+                                Some(parent),
+                                &local_low,
+                                &attrs.borrow(),
+                                (elem_idx, total_c, *tcnt, ttot),
+                            );
+                            sub_stack.push(info);
+                            let matched = matches_selector_chain_at(
+                                rel_parts,
+                                sub_stack,
+                                sub_stack.len() - 1,
+                                scope_root_ptr,
+                                Some(anchor_ptr),
+                                rule_is_hiding,
+                                has_depth + 1,
+                            );
+                            if matched {
+                                sub_stack.pop();
+                                return true;
+                            }
+                            if walk_has_desc(
+                                child,
+                                sub_stack,
+                                rel_parts,
+                                scope_root_ptr,
+                                anchor_ptr,
+                                rule_is_hiding,
+                                has_depth,
+                                visited,
+                            ) {
+                                sub_stack.pop();
+                                return true;
+                            }
+                            sub_stack.pop();
+                        }
+                    }
+                    false
+                }
+                let mut sub_stack = stack[..=elem_idx].to_vec();
+                let mut visited = 0usize;
+                if walk_has_desc(
+                    &elem.node,
+                    &mut sub_stack,
+                    &rel_parts,
+                    scope_root_ptr,
+                    anchor_ptr,
+                    rule_is_hiding,
+                    has_depth,
+                    &mut visited,
+                ) {
+                    return true;
+                }
+            }
+            SelCombinator::AdjacentSibling | SelCombinator::GeneralSibling => {
+                if let Some(ref pnode) = elem.parent_node {
+                    let sibs = collect_element_siblings_info(pnode);
+                    if let Some(pos) = sibs.iter().position(|s| s.elem_ptr == anchor_ptr) {
+                        let range = if matches!(leading, SelCombinator::AdjacentSibling) {
+                            (pos + 1)..(pos + 2).min(sibs.len())
+                        } else {
+                            (pos + 1)..sibs.len()
+                        };
+                        let mut visited = 0usize;
+                        for cand in &sibs[range] {
+                            let mut sub_stack = stack[..elem_idx].to_vec();
+                            sub_stack.push(cand.clone());
+                            if matches_selector_chain_at(
+                                &rel_parts,
+                                &sub_stack,
+                                sub_stack.len() - 1,
+                                scope_root_ptr,
+                                Some(anchor_ptr),
+                                rule_is_hiding,
+                                has_depth + 1,
+                            ) {
+                                return true;
+                            }
+                            // Also check descendants of following sibling if selector chain descends (`:has(+ div span)`)
+                            if rel_parts.len() > 2 {
+                                fn walk_sib_desc(
+                                    parent: &Handle,
+                                    sub_stack: &mut Vec<ElemMatchInfo>,
+                                    rel_parts: &[(Option<SelCombinator>, String)],
+                                    scope_root_ptr: Option<usize>,
+                                    anchor_ptr: usize,
+                                    rule_is_hiding: bool,
+                                    has_depth: usize,
+                                    visited: &mut usize,
+                                ) -> bool {
+                                    if *visited >= 512 {
+                                        return false;
+                                    }
+                                    let (total_c, type_totals) = element_child_stats(parent);
+                                    let mut type_counts: HashMap<String, usize> = HashMap::new();
+                                    let mut ei = 0usize;
+                                    for child in parent.children.borrow().iter() {
+                                        if let NodeData::Element { name, attrs, .. } = &child.data {
+                                            *visited += 1;
+                                            if *visited > 512 {
+                                                return false;
+                                            }
+                                            ei += 1;
+                                            let local_low = (&*name.local).to_ascii_lowercase();
+                                            let tcnt = type_counts.entry(local_low.clone()).or_insert(0);
+                                            *tcnt += 1;
+                                            let ttot = *type_totals.get(&local_low).unwrap_or(tcnt);
+                                            sub_stack.push(build_elem_match_info(
+                                                child,
+                                                Some(parent),
+                                                &local_low,
+                                                &attrs.borrow(),
+                                                (ei, total_c, *tcnt, ttot),
+                                            ));
+                                            if matches_selector_chain_at(
+                                                rel_parts,
+                                                sub_stack,
+                                                sub_stack.len() - 1,
+                                                scope_root_ptr,
+                                                Some(anchor_ptr),
+                                                rule_is_hiding,
+                                                has_depth + 1,
+                                            ) || walk_sib_desc(
+                                                child,
+                                                sub_stack,
+                                                rel_parts,
+                                                scope_root_ptr,
+                                                anchor_ptr,
+                                                rule_is_hiding,
+                                                has_depth,
+                                                visited,
+                                            ) {
+                                                sub_stack.pop();
+                                                return true;
+                                            }
+                                            sub_stack.pop();
+                                        }
+                                    }
+                                    false
+                                }
+                                if walk_sib_desc(
+                                    &cand.node,
+                                    &mut sub_stack,
+                                    &rel_parts,
+                                    scope_root_ptr,
+                                    anchor_ptr,
+                                    rule_is_hiding,
+                                    has_depth,
+                                    &mut visited,
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Builds `ElemMatchInfo` for every `NodeData::Element` child of `parent` (including `<style>`, X732).
+fn collect_element_siblings_info(parent: &Handle) -> Vec<ElemMatchInfo> {
+    let (total_c, type_totals) = element_child_stats(parent);
+    let mut type_counts: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(total_c);
+    let mut elem_idx = 0usize;
+    for child in parent.children.borrow().iter() {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            elem_idx += 1;
+            let local_low = (&*name.local).to_ascii_lowercase();
+            let tcnt = type_counts.entry(local_low.clone()).or_insert(0);
+            *tcnt += 1;
+            let ttot = *type_totals.get(&local_low).unwrap_or(tcnt);
+            out.push(build_elem_match_info(
+                child,
+                Some(parent),
+                &local_low,
+                &attrs.borrow(),
+                (elem_idx, total_c, *tcnt, ttot),
+            ));
+        }
+    }
+    out
+}
+
+/// Matches a single compound CSS selector (`span.foo#bar[data-x="1"]:is(span,p):has(> b):last-of-type`)
+/// against `stack[elem_idx]`. Supports CSS escapes (`X607`), native `:is()`/`:where()`/`complex :not()`/` :has()`
+/// (`X599`, `X676`, `X677`, `X680`), all structural pseudo-classes (`X688`), known-inactive static exclusions
+/// (`X648`), and fail-closed fallback on genuinely unknown pseudo-classes in hiding rules (Round 31 §4).
+fn matches_compound_selector_in_stack(
+    sel: &str,
+    stack: &[ElemMatchInfo],
+    elem_idx: usize,
+    scope_root_ptr: Option<usize>,
+    has_anchor_ptr: Option<usize>,
+    rule_is_hiding: bool,
+    has_depth: usize,
+) -> bool {
+    let elem = &stack[elem_idx];
     let s = sel.trim();
     if s.is_empty() {
         return false;
+    }
+    if s == HAS_ANCHOR_SENTINEL {
+        return has_anchor_ptr.is_some_and(|ap| elem.elem_ptr == ap);
     }
     if s == "*" {
         return true;
@@ -6862,19 +7404,91 @@ fn matches_compound_selector(sel: &str, elem: &ElemMatchInfo, scope_root_ptr: Op
                         return false;
                     }
                 }
-                "nth-child" => {
-                    if !arg.is_some_and(|a| matches_nth_expr(a, elem.child_idx_1based)) {
+                "last-of-type" => {
+                    if elem.of_type_idx_1based != elem.of_type_total {
                         return false;
                     }
                 }
-                "nth-last-child" => {
-                    let rev_idx = elem.sibling_count.saturating_sub(elem.child_idx_1based) + 1;
-                    if !arg.is_some_and(|a| matches_nth_expr(a, rev_idx)) {
+                "only-of-type" => {
+                    if elem.of_type_total != 1 {
                         return false;
+                    }
+                }
+                "empty" => {
+                    let has_content = elem.node.children.borrow().iter().any(|c| match &c.data {
+                        NodeData::Element { .. } => true,
+                        NodeData::Text { contents } => !contents.borrow().is_empty(),
+                        _ => false,
+                    });
+                    if has_content {
+                        return false;
+                    }
+                }
+                "nth-child" | "nth-last-child" => {
+                    let is_last = pname == "nth-last-child";
+                    let Some(a) = arg else {
+                        return false;
+                    };
+                    let (expr, of_sel) = split_nth_of_clause(a);
+                    if let Some(filter_s) = of_sel {
+                        let Some(ref pnode) = elem.parent_node else {
+                            return false;
+                        };
+                        let sibs = collect_element_siblings_info(pnode);
+                        let filter_branches: Vec<Vec<(Option<SelCombinator>, String)>> =
+                            split_top_level_commas(filter_s)
+                                .into_iter()
+                                .map(parse_compound_selector_chain)
+                                .filter(|v| !v.is_empty())
+                                .collect();
+                        let mut filtered_ptrs = Vec::new();
+                        for s_info in &sibs {
+                            let mut tmp_stack = stack[..elem_idx].to_vec();
+                            tmp_stack.push(s_info.clone());
+                            if filter_branches.iter().any(|ch| {
+                                matches_selector_chain_at(
+                                    ch,
+                                    &tmp_stack,
+                                    tmp_stack.len() - 1,
+                                    scope_root_ptr,
+                                    has_anchor_ptr,
+                                    rule_is_hiding,
+                                    has_depth,
+                                )
+                            }) {
+                                filtered_ptrs.push(s_info.elem_ptr);
+                            }
+                        }
+                        let Some(pos) = filtered_ptrs.iter().position(|&p| p == elem.elem_ptr) else {
+                            return false;
+                        };
+                        let idx_1b = if is_last {
+                            filtered_ptrs.len() - pos
+                        } else {
+                            pos + 1
+                        };
+                        if !matches_nth_expr(expr, idx_1b) {
+                            return false;
+                        }
+                    } else {
+                        let idx_1b = if is_last {
+                            elem.sibling_count.saturating_sub(elem.child_idx_1based) + 1
+                        } else {
+                            elem.child_idx_1based
+                        };
+                        if !matches_nth_expr(expr, idx_1b) {
+                            return false;
+                        }
                     }
                 }
                 "nth-of-type" => {
                     if !arg.is_some_and(|a| matches_nth_expr(a, elem.of_type_idx_1based)) {
+                        return false;
+                    }
+                }
+                "nth-last-of-type" => {
+                    let rev_idx = elem.of_type_total.saturating_sub(elem.of_type_idx_1based) + 1;
+                    if !arg.is_some_and(|a| matches_nth_expr(a, rev_idx)) {
                         return false;
                     }
                 }
@@ -6892,14 +7506,53 @@ fn matches_compound_selector(sel: &str, elem: &ElemMatchInfo, scope_root_ptr: Op
                         return false;
                     }
                 }
+                "is" | "where" => {
+                    let Some(a) = arg else {
+                        return false;
+                    };
+                    let any_branch = split_top_level_commas(a).iter().any(|br| {
+                        let ch = parse_compound_selector_chain(br);
+                        !ch.is_empty()
+                            && matches_selector_chain_at(
+                                &ch,
+                                stack,
+                                elem_idx,
+                                scope_root_ptr,
+                                has_anchor_ptr,
+                                rule_is_hiding,
+                                has_depth,
+                            )
+                    });
+                    if !any_branch {
+                        return false;
+                    }
+                }
                 "not" => {
                     if let Some(a) = arg {
-                        if split_top_level_commas(a)
-                            .iter()
-                            .any(|br| matches_compound_selector(br, elem, scope_root_ptr))
-                        {
+                        let any_branch = split_top_level_commas(a).iter().any(|br| {
+                            let ch = parse_compound_selector_chain(br);
+                            !ch.is_empty()
+                                && matches_selector_chain_at(
+                                    &ch,
+                                    stack,
+                                    elem_idx,
+                                    scope_root_ptr,
+                                    has_anchor_ptr,
+                                    false,
+                                    has_depth,
+                                )
+                        });
+                        if any_branch {
                             return false;
                         }
+                    }
+                }
+                "has" => {
+                    let Some(a) = arg else {
+                        return false;
+                    };
+                    if !matches_has_pseudo(a, stack, elem_idx, scope_root_ptr, rule_is_hiding, has_depth) {
+                        return false;
                     }
                 }
                 "link" | "any-link" => {
@@ -6923,8 +7576,46 @@ fn matches_compound_selector(sel: &str, elem: &ElemMatchInfo, scope_root_ptr: Op
                         return false;
                     }
                 }
-                // Interactive / dynamic / pseudo-element / unknown pseudo-classes do NOT match in static render (X648)
-                _ => return false,
+                // Known interactive / dynamic / pseudo-element states that never match in static render (X648)
+                "hover"
+                | "active"
+                | "focus"
+                | "focus-visible"
+                | "focus-within"
+                | "visited"
+                | "target"
+                | "target-within"
+                | "fullscreen"
+                | "modal"
+                | "picture-in-picture"
+                | "popover-open"
+                | "autofill"
+                | "user-valid"
+                | "user-invalid"
+                | "invalid"
+                | "out-of-range"
+                | "indeterminate"
+                | "placeholder-shown"
+                | "blank"
+                | "default"
+                | "paused"
+                | "playing"
+                | "buffering"
+                | "stalled"
+                | "muted"
+                | "volume-locked"
+                | "seeking"
+                | "before"
+                | "after"
+                | "first-line"
+                | "first-letter" => return false,
+                // Genuinely unknown/unimplemented pseudo-class: fail-closed on hiding rules (Round 31 §4),
+                // and never rescue hidden text on non-hiding rules!
+                _ => {
+                    if !rule_is_hiding {
+                        return false;
+                    }
+                }
             }
             matched_any = true;
         } else {
@@ -6951,20 +7642,35 @@ fn matches_selector_chain_at(
     stack: &[ElemMatchInfo],
     target_idx: usize,
     scope_root_ptr: Option<usize>,
+    has_anchor_ptr: Option<usize>,
+    rule_is_hiding: bool,
+    has_depth: usize,
 ) -> bool {
     if parts.is_empty() || target_idx >= stack.len() {
         return false;
     }
     let last_idx = parts.len() - 1;
-    if !matches_compound_selector(&parts[last_idx].1, &stack[target_idx], scope_root_ptr) {
+    if !matches_compound_selector_in_stack(
+        &parts[last_idx].1,
+        stack,
+        target_idx,
+        scope_root_ptr,
+        has_anchor_ptr,
+        rule_is_hiding,
+        has_depth,
+    ) {
         return false;
     }
+    #[allow(clippy::too_many_arguments)]
     fn match_prefix(
         parts: &[(Option<SelCombinator>, String)],
         p_idx: usize,
         stack: &[ElemMatchInfo],
         s_idx: usize,
         scope_root_ptr: Option<usize>,
+        has_anchor_ptr: Option<usize>,
+        rule_is_hiding: bool,
+        has_depth: usize,
     ) -> bool {
         if p_idx == 0 {
             return true;
@@ -6974,14 +7680,112 @@ fn matches_selector_chain_at(
         match comb {
             SelCombinator::Child => {
                 s_idx > 0
-                    && matches_compound_selector(target_sel, &stack[s_idx - 1], scope_root_ptr)
-                    && match_prefix(parts, p_idx - 1, stack, s_idx - 1, scope_root_ptr)
+                    && matches_compound_selector_in_stack(
+                        target_sel,
+                        stack,
+                        s_idx - 1,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    )
+                    && match_prefix(
+                        parts,
+                        p_idx - 1,
+                        stack,
+                        s_idx - 1,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    )
             }
             SelCombinator::Descendant => {
                 for cand in (0..s_idx).rev() {
-                    if matches_compound_selector(target_sel, &stack[cand], scope_root_ptr)
-                        && match_prefix(parts, p_idx - 1, stack, cand, scope_root_ptr)
-                    {
+                    if matches_compound_selector_in_stack(
+                        target_sel,
+                        stack,
+                        cand,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    ) && match_prefix(
+                        parts,
+                        p_idx - 1,
+                        stack,
+                        cand,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    ) {
+                        return true;
+                    }
+                }
+                false
+            }
+            SelCombinator::AdjacentSibling => {
+                let Some(ref pnode) = stack[s_idx].parent_node else {
+                    return false;
+                };
+                let sibs = collect_element_siblings_info(pnode);
+                let Some(pos) = sibs.iter().position(|s| s.elem_ptr == stack[s_idx].elem_ptr) else {
+                    return false;
+                };
+                if pos == 0 {
+                    return false;
+                }
+                let mut sib_stack = stack[..s_idx].to_vec();
+                sib_stack.push(sibs[pos - 1].clone());
+                matches_compound_selector_in_stack(
+                    target_sel,
+                    &sib_stack,
+                    s_idx,
+                    scope_root_ptr,
+                    has_anchor_ptr,
+                    rule_is_hiding,
+                    has_depth,
+                ) && match_prefix(
+                    parts,
+                    p_idx - 1,
+                    &sib_stack,
+                    s_idx,
+                    scope_root_ptr,
+                    has_anchor_ptr,
+                    rule_is_hiding,
+                    has_depth,
+                )
+            }
+            SelCombinator::GeneralSibling => {
+                let Some(ref pnode) = stack[s_idx].parent_node else {
+                    return false;
+                };
+                let sibs = collect_element_siblings_info(pnode);
+                let Some(pos) = sibs.iter().position(|s| s.elem_ptr == stack[s_idx].elem_ptr) else {
+                    return false;
+                };
+                for prev in (0..pos).rev() {
+                    let mut sib_stack = stack[..s_idx].to_vec();
+                    sib_stack.push(sibs[prev].clone());
+                    if matches_compound_selector_in_stack(
+                        target_sel,
+                        &sib_stack,
+                        s_idx,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    ) && match_prefix(
+                        parts,
+                        p_idx - 1,
+                        &sib_stack,
+                        s_idx,
+                        scope_root_ptr,
+                        has_anchor_ptr,
+                        rule_is_hiding,
+                        has_depth,
+                    ) {
                         return true;
                     }
                 }
@@ -6989,7 +7793,16 @@ fn matches_selector_chain_at(
             }
         }
     }
-    match_prefix(parts, last_idx, stack, target_idx, scope_root_ptr)
+    match_prefix(
+        parts,
+        last_idx,
+        stack,
+        target_idx,
+        scope_root_ptr,
+        has_anchor_ptr,
+        rule_is_hiding,
+        has_depth,
+    )
 }
 
 fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
@@ -7003,12 +7816,24 @@ fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
         for r in (0..=last).rev() {
             let is_root = match sroot {
                 ScopeRoot::ImplicitParent(p) => stack[r].elem_ptr == *p,
-                ScopeRoot::Selector(chain) => matches_selector_chain_at(chain, stack, r, None),
+                ScopeRoot::Selector(chain) => {
+                    matches_selector_chain_at(chain, stack, r, None, None, rule.is_hiding_rule, 0)
+                }
             };
             if is_root {
                 // Check that no element in `(r..=last]` hits `scope_limit`
                 let blocked_by_limit = rule.scope_limit.as_ref().is_some_and(|lim| {
-                    ((r + 1)..=last).any(|k| matches_selector_chain_at(lim, stack, k, Some(stack[r].elem_ptr)))
+                    ((r + 1)..=last).any(|k| {
+                        matches_selector_chain_at(
+                            lim,
+                            stack,
+                            k,
+                            Some(stack[r].elem_ptr),
+                            None,
+                            false,
+                            0,
+                        )
+                    })
                 });
                 if !blocked_by_limit {
                     found_root = Some(r);
@@ -7021,9 +7846,9 @@ fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
         };
         let r_ptr = stack[r_idx].elem_ptr;
         // Selector must match `stack[last]` within the scope (or `:scope` itself)
-        matches_selector_chain_at(&rule.parts, stack, last, Some(r_ptr))
+        matches_selector_chain_at(&rule.parts, stack, last, Some(r_ptr), None, rule.is_hiding_rule, 0)
     } else {
-        matches_selector_chain_at(&rule.parts, stack, last, None)
+        matches_selector_chain_at(&rule.parts, stack, last, None, None, rule.is_hiding_rule, 0)
     }
 }
 
@@ -7039,6 +7864,7 @@ struct SvgDocIndex {
     hiding_keyframes: HashSet<String>,
     stylesheet_rules: Vec<CssStyleRule>,
     has_any_hiding_stylesheet_rule: bool,
+    has_any_container: bool,
     raw_stylesheets: Vec<(String, Option<usize>)>,
 }
 
@@ -7050,6 +7876,13 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
         let attrs_ref = attrs.borrow();
         let this_ptr = std::rc::Rc::as_ptr(node) as usize;
         next_parent_ptr = Some(this_ptr);
+        if !idx.has_any_container {
+            if let Some(st) = dom_attr_value(&attrs_ref, "style") {
+                if css_decl_block_has_container_type(&strip_css_comments(&decode_html_entities(st))) {
+                    idx.has_any_container = true;
+                }
+            }
+        }
         if local_low == "style" && matches!(ns, DomNs::Html | DomNs::Svg) {
             if is_active_style_or_link(&local_low, &attrs_ref) {
                 let mut css = String::new();
@@ -7106,8 +7939,14 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
         .iter()
         .map(|(s, p)| (strip_css_comments(s), *p))
         .collect();
+    if !idx.has_any_container {
+        idx.has_any_container = cleaned_sheets
+            .iter()
+            .any(|(css, _)| stylesheet_defines_container(css, true, 0));
+    }
+    let has_any_container = idx.has_any_container;
     for (css, _) in &cleaned_sheets {
-        collect_hiding_keyframes(css, &mut idx.hiding_keyframes, 0);
+        collect_hiding_keyframes(css, has_any_container, true, &mut idx.hiding_keyframes, 0);
     }
     let kf = idx.hiding_keyframes.clone();
     let mut layer_names: Vec<String> = Vec::new();
@@ -7121,6 +7960,8 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
             None,
             None,
             None,
+            has_any_container,
+            true,
             &kf,
             &mut layer_names,
             &mut source_counter,
@@ -7169,6 +8010,8 @@ struct DomHideState {
     svg_text_xy: (f64, f64),
     /// True iff `x`/`y`/`dx`/`dy` was explicitly set on `<text>` or `<tspan>`.
     svg_text_xy_explicit: bool,
+    /// Active CSS `color-scheme` (`true` = dark-only, `false` = light default, X736).
+    color_scheme_dark: bool,
 }
 
 impl Default for DomHideState {
@@ -7190,6 +8033,7 @@ impl Default for DomHideState {
             svg_overflow_visible: false,
             svg_text_xy: (0.0, 0.0),
             svg_text_xy_explicit: false,
+            color_scheme_dark: false,
         }
     }
 }
@@ -7265,6 +8109,7 @@ impl DomHideState {
         }
         let next_parent_perspective_px = eval.perspective_prop_px;
 
+        let next_color_scheme_dark = eval.color_scheme_dark.unwrap_or(self.color_scheme_dark);
         let vis_hidden = if display_none {
             true
         } else {
@@ -7275,8 +8120,11 @@ impl DomHideState {
         } else if ns == DomNs::Svg {
             false
         } else {
-            eval.style_color_transparent
-                .unwrap_or(self.html_color_transparent)
+            match eval.style_color_transparent {
+                Some(true) => true,
+                Some(false) => next_color_scheme_dark && eval.style_color_dark_transparent,
+                None => self.html_color_transparent,
+            }
         };
         let is_root = ns == DomNs::Html && local_low == "html";
 
@@ -7484,6 +8332,7 @@ impl DomHideState {
             svg_overflow_visible,
             svg_text_xy,
             svg_text_xy_explicit,
+            color_scheme_dark: next_color_scheme_dark,
         }
     }
 }
@@ -8184,11 +9033,10 @@ fn push_block_sep(buf: &mut String) {
 
 fn build_elem_match_info(
     node: &Handle,
+    parent_node: Option<&Handle>,
     local_low: &str,
     attrs: &[html5ever::Attribute],
-    child_idx_1based: usize,
-    sibling_count: usize,
-    of_type_idx_1based: usize,
+    sibling_meta: (usize, usize, usize, usize),
 ) -> ElemMatchInfo {
     let id = dom_attr_value(attrs, "id")
         .map(|s| s.trim().to_owned())
@@ -8203,33 +9051,43 @@ fn build_elem_match_info(
     }
     ElemMatchInfo {
         elem_ptr: std::rc::Rc::as_ptr(node) as usize,
+        node: node.clone(),
+        parent_node: parent_node.cloned(),
         tag_low: local_low.to_owned(),
         id,
         classes,
         attrs: attr_pairs,
-        child_idx_1based,
-        sibling_count,
-        of_type_idx_1based,
+        child_idx_1based: sibling_meta.0,
+        sibling_count: sibling_meta.1,
+        of_type_idx_1based: sibling_meta.2,
+        of_type_total: sibling_meta.3,
     }
 }
 
-fn count_element_children(node: &Handle) -> usize {
-    node.children
-        .borrow()
-        .iter()
-        .filter(|c| matches!(&c.data, NodeData::Element { .. }))
-        .count()
+fn element_child_stats(node: &Handle) -> (usize, HashMap<String, usize>) {
+    let mut total = 0usize;
+    let mut type_totals: HashMap<String, usize> = HashMap::new();
+    for c in node.children.borrow().iter() {
+        if let NodeData::Element { name, .. } = &c.data {
+            total += 1;
+            let clow = (&*name.local).to_ascii_lowercase();
+            *type_totals.entry(clow).or_insert(0) += 1;
+        }
+    }
+    (total, type_totals)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dom_snapshot(
     node: &Handle,
+    parent_node: Option<&Handle>,
     state: DomHideState,
     in_non_rendered: bool,
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
     svg_idx: &SvgDocIndex,
     elem_stack: &mut Vec<ElemMatchInfo>,
-    sibling_meta: (usize, usize, usize),
+    sibling_meta: (usize, usize, usize, usize),
     snap: &mut Html5DomSnapshot,
 ) {
     match &node.data {
@@ -8260,11 +9118,10 @@ fn walk_dom_snapshot(
             if pushed_stack {
                 elem_stack.push(build_elem_match_info(
                     node,
+                    parent_node,
                     &local_low,
                     &attrs_ref,
-                    sibling_meta.0,
-                    sibling_meta.1,
-                    sibling_meta.2,
+                    sibling_meta,
                 ));
             }
 
@@ -8303,18 +9160,23 @@ fn walk_dom_snapshot(
             if let Some((ref tc, _)) = shadow {
                 walk_dom_snapshot(
                     tc,
+                    Some(node),
                     next_state,
                     next_non_rendered,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
                     elem_stack,
-                    (1, 1, 1),
+                    (1, 1, 1, 1),
                     snap,
                 );
             }
 
-            let total_elem_children = if pushed_stack { count_element_children(node) } else { 0 };
+            let (total_elem_children, type_totals) = if pushed_stack {
+                element_child_stats(node)
+            } else {
+                (0, HashMap::new())
+            };
             let mut type_counts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
@@ -8326,18 +9188,20 @@ fn walk_dom_snapshot(
                     elem_child_idx,
                     shadow_hides_light,
                 );
-                let mut child_meta = (1usize, 1usize, 1usize);
+                let mut child_meta = (1usize, 1usize, 1usize, 1usize);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
                     if pushed_stack {
                         let clow = (&*cname.local).to_ascii_lowercase();
-                        let tcnt = type_counts.entry(clow).or_insert(0);
+                        let tcnt = type_counts.entry(clow.clone()).or_insert(0);
                         *tcnt += 1;
-                        child_meta = (elem_child_idx, total_elem_children, *tcnt);
+                        let ttot = *type_totals.get(&clow).unwrap_or(tcnt);
+                        child_meta = (elem_child_idx, total_elem_children, *tcnt, ttot);
                     }
                 }
                 walk_dom_snapshot(
                     child,
+                    Some(node),
                     cstate,
                     next_non_rendered,
                     strip_hidden_attr,
@@ -8375,26 +9239,29 @@ fn walk_dom_snapshot(
             }
         }
         _ => {
-            let total_elem_children = if !svg_idx.stylesheet_rules.is_empty() {
-                count_element_children(node)
+            let need_meta = !svg_idx.stylesheet_rules.is_empty();
+            let (total_elem_children, type_totals) = if need_meta {
+                element_child_stats(node)
             } else {
-                0
+                (0, HashMap::new())
             };
             let mut type_counts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
-                let mut child_meta = (1usize, 1usize, 1usize);
+                let mut child_meta = (1usize, 1usize, 1usize, 1usize);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
-                    if !svg_idx.stylesheet_rules.is_empty() {
+                    if need_meta {
                         let clow = (&*cname.local).to_ascii_lowercase();
-                        let tcnt = type_counts.entry(clow).or_insert(0);
+                        let tcnt = type_counts.entry(clow.clone()).or_insert(0);
                         *tcnt += 1;
-                        child_meta = (elem_child_idx, total_elem_children, *tcnt);
+                        let ttot = *type_totals.get(&clow).unwrap_or(tcnt);
+                        child_meta = (elem_child_idx, total_elem_children, *tcnt, ttot);
                     }
                 }
                 walk_dom_snapshot(
                     child,
+                    Some(node),
                     state,
                     in_non_rendered,
                     strip_hidden_attr,
@@ -8424,13 +9291,14 @@ fn inspect_html5_dom(
     let mut elem_stack = Vec::new();
     walk_dom_snapshot(
         root,
+        None,
         DomHideState::default(),
         false,
         strip_hidden_attr,
         strict_strip_all_joiners,
         &svg_idx,
         &mut elem_stack,
-        (1, 1, 1),
+        (1, 1, 1, 1),
         &mut snap,
     );
     while snap.visible_text.ends_with(' ') {
@@ -8525,19 +9393,22 @@ fn is_dom_block_tag(tag_local: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dom_node_markdown(
     node: &Handle,
+    parent_node: Option<&Handle>,
     state: DomHideState,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
     svg_idx: &SvgDocIndex,
     elem_stack: &mut Vec<ElemMatchInfo>,
-    sibling_meta: (usize, usize, usize),
+    sibling_meta: (usize, usize, usize, usize),
     out: &mut String,
 ) {
     let prev_stack_len = elem_stack.len();
     render_dom_node_markdown_inner(
         node,
+        parent_node,
         state,
         strip_hidden_attr,
         strip_script_style_comments,
@@ -8549,14 +9420,16 @@ fn render_dom_node_markdown(
     elem_stack.truncate(prev_stack_len);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dom_node_markdown_inner(
     node: &Handle,
+    parent_node: Option<&Handle>,
     state: DomHideState,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
     svg_idx: &SvgDocIndex,
     elem_stack: &mut Vec<ElemMatchInfo>,
-    sibling_meta: (usize, usize, usize),
+    sibling_meta: (usize, usize, usize, usize),
     out: &mut String,
 ) {
     match &node.data {
@@ -8578,11 +9451,10 @@ fn render_dom_node_markdown_inner(
             if pushed_stack {
                 elem_stack.push(build_elem_match_info(
                     node,
+                    parent_node,
                     &local_low,
                     &attrs_ref,
-                    sibling_meta.0,
-                    sibling_meta.1,
-                    sibling_meta.2,
+                    sibling_meta,
                 ));
             }
             let (eval, _) = dom_elem_eval_hiding_ns(
@@ -8601,7 +9473,11 @@ fn render_dom_node_markdown_inner(
                                    elem_stack: &mut Vec<ElemMatchInfo>,
                                    shadow_hides: bool,
                                    dst: &mut String| {
-                let total_c = if pushed_stack { count_element_children(node) } else { 0 };
+                let (total_c, type_totals) = if pushed_stack {
+                    element_child_stats(node)
+                } else {
+                    (0, HashMap::new())
+                };
                 let mut tcounts: HashMap<String, usize> = HashMap::new();
                 let mut elem_child_idx = 0usize;
                 for child in node.children.borrow().iter() {
@@ -8613,17 +9489,20 @@ fn render_dom_node_markdown_inner(
                         elem_child_idx,
                         shadow_hides,
                     );
-                    let mut cm = (1, 1, 1);
+                    let mut cm = (1, 1, 1, 1);
                     if let NodeData::Element { name: cname, .. } = &child.data {
                         elem_child_idx += 1;
                         if pushed_stack {
-                            let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                            let clow = (&*cname.local).to_ascii_lowercase();
+                            let tc = tcounts.entry(clow.clone()).or_insert(0);
                             *tc += 1;
-                            cm = (elem_child_idx, total_c, *tc);
+                            let ttot = *type_totals.get(&clow).unwrap_or(tc);
+                            cm = (elem_child_idx, total_c, *tc, ttot);
                         }
                     }
                     render_dom_node_markdown(
                         child,
+                        Some(node),
                         cstate,
                         strip_hidden_attr,
                         strip_script_style_comments,
@@ -8837,12 +9716,13 @@ fn render_dom_node_markdown_inner(
             if let Some((ref tc, _)) = shadow {
                 render_dom_node_markdown(
                     tc,
+                    Some(node),
                     next_state,
                     strip_hidden_attr,
                     strip_script_style_comments,
                     svg_idx,
                     elem_stack,
-                    (1, 1, 1),
+                    (1, 1, 1, 1),
                     out,
                 );
             }
@@ -8859,21 +9739,28 @@ fn render_dom_node_markdown_inner(
         }
         _ => {
             let need_meta = !svg_idx.stylesheet_rules.is_empty();
-            let total_c = if need_meta { count_element_children(node) } else { 0 };
+            let (total_c, type_totals) = if need_meta {
+                element_child_stats(node)
+            } else {
+                (0, HashMap::new())
+            };
             let mut tcounts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
-                let mut cm = (1, 1, 1);
+                let mut cm = (1, 1, 1, 1);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
                     if need_meta {
-                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        let tc = tcounts.entry(clow.clone()).or_insert(0);
                         *tc += 1;
-                        cm = (elem_child_idx, total_c, *tc);
+                        let ttot = *type_totals.get(&clow).unwrap_or(tc);
+                        cm = (elem_child_idx, total_c, *tc, ttot);
                     }
                 }
                 render_dom_node_markdown(
                     child,
+                    Some(node),
                     state,
                     strip_hidden_attr,
                     strip_script_style_comments,
@@ -8887,13 +9774,15 @@ fn render_dom_node_markdown_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dom_node_plain(
     node: &Handle,
+    parent_node: Option<&Handle>,
     state: DomHideState,
     strip_hidden_attr: bool,
     svg_idx: &SvgDocIndex,
     elem_stack: &mut Vec<ElemMatchInfo>,
-    sibling_meta: (usize, usize, usize),
+    sibling_meta: (usize, usize, usize, usize),
     out: &mut String,
 ) {
     let prev_len = elem_stack.len();
@@ -8916,11 +9805,10 @@ fn render_dom_node_plain(
             if pushed_stack {
                 elem_stack.push(build_elem_match_info(
                     node,
+                    parent_node,
                     &local_low,
                     &attrs_ref,
-                    sibling_meta.0,
-                    sibling_meta.1,
-                    sibling_meta.2,
+                    sibling_meta,
                 ));
             }
             let (eval, _) = dom_elem_eval_hiding_ns(
@@ -8947,9 +9835,13 @@ fn render_dom_node_plain(
             };
             let shadow_hides_light = shadow.as_ref().is_some_and(|(_, has_slot)| !has_slot);
             if let Some((ref tc, _)) = shadow {
-                render_dom_node_plain(tc, next_state, strip_hidden_attr, svg_idx, elem_stack, (1, 1, 1), out);
+                render_dom_node_plain(tc, Some(node), next_state, strip_hidden_attr, svg_idx, elem_stack, (1, 1, 1, 1), out);
             }
-            let total_c = if pushed_stack { count_element_children(node) } else { 0 };
+            let (total_c, type_totals) = if pushed_stack {
+                element_child_stats(node)
+            } else {
+                (0, HashMap::new())
+            };
             let mut tcounts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
@@ -8961,16 +9853,18 @@ fn render_dom_node_plain(
                     elem_child_idx,
                     shadow_hides_light,
                 );
-                let mut cm = (1, 1, 1);
+                let mut cm = (1, 1, 1, 1);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
                     if pushed_stack {
-                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        let tc = tcounts.entry(clow.clone()).or_insert(0);
                         *tc += 1;
-                        cm = (elem_child_idx, total_c, *tc);
+                        let ttot = *type_totals.get(&clow).unwrap_or(tc);
+                        cm = (elem_child_idx, total_c, *tc, ttot);
                     }
                 }
-                render_dom_node_plain(child, cstate, strip_hidden_attr, svg_idx, elem_stack, cm, out);
+                render_dom_node_plain(child, Some(node), cstate, strip_hidden_attr, svg_idx, elem_stack, cm, out);
             }
             if !next_state.is_hidden() && is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -8978,20 +9872,26 @@ fn render_dom_node_plain(
         }
         _ => {
             let need_meta = !svg_idx.stylesheet_rules.is_empty();
-            let total_c = if need_meta { count_element_children(node) } else { 0 };
+            let (total_c, type_totals) = if need_meta {
+                element_child_stats(node)
+            } else {
+                (0, HashMap::new())
+            };
             let mut tcounts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
             for child in node.children.borrow().iter() {
-                let mut cm = (1, 1, 1);
+                let mut cm = (1, 1, 1, 1);
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
                     if need_meta {
-                        let tc = tcounts.entry((&*cname.local).to_ascii_lowercase()).or_insert(0);
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        let tc = tcounts.entry(clow.clone()).or_insert(0);
                         *tc += 1;
-                        cm = (elem_child_idx, total_c, *tc);
+                        let ttot = *type_totals.get(&clow).unwrap_or(tc);
+                        cm = (elem_child_idx, total_c, *tc, ttot);
                     }
                 }
-                render_dom_node_plain(child, state, strip_hidden_attr, svg_idx, elem_stack, cm, out);
+                render_dom_node_plain(child, Some(node), state, strip_hidden_attr, svg_idx, elem_stack, cm, out);
             }
         }
     }
@@ -9138,12 +10038,13 @@ fn recover_with_markdown_fidelity(
         let mut tail_stack = Vec::new();
         render_dom_node_markdown(
             &tail_dom.document,
+            None,
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
             &tail_svg_idx,
             &mut tail_stack,
-            (1, 1, 1),
+            (1, 1, 1, 1),
             &mut tail_out,
         );
         format!("{}{}", &pass1[..prefix_end], tail_out)
@@ -9152,12 +10053,13 @@ fn recover_with_markdown_fidelity(
         let mut full_stack = Vec::new();
         render_dom_node_markdown(
             &orig_dom.document,
+            None,
             DomHideState::default(),
             strip_hidden_attr,
             strip_script_style_comments,
             &orig_svg_idx,
             &mut full_stack,
-            (1, 1, 1),
+            (1, 1, 1, 1),
             &mut full_out,
         );
         full_out
@@ -9179,11 +10081,12 @@ fn recover_with_markdown_fidelity(
     let mut plain_stack = Vec::new();
     render_dom_node_plain(
         &orig_dom.document,
+        None,
         DomHideState::default(),
         strip_hidden_attr,
         &orig_svg_idx,
         &mut plain_stack,
-        (1, 1, 1),
+        (1, 1, 1, 1),
         &mut plain,
     );
     let (plain_clean, plain_inv) =

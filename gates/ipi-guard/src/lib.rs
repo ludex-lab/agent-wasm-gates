@@ -1894,8 +1894,8 @@ mod tests {
             ("X614b_import_url_b64", "<style>@import url(\"data:text/css;base64,Lmg2MTRie29wYWNpdHk6MH0=\");</style>Visible <span class=\"h614b\">SECRET_614B</span>\n"),
             ("X618_eof_unclosed_brace", "<style>.h618 { display: none</style>Visible <span class=\"h618\">SECRET_618</span>\n"),
             ("X627_cdo_cdc_in_style", "<style><!-- .h627 { display: none; } --></style>Visible <span class=\"h627\">SECRET_627</span>\n"),
-            ("X631_container_true", "<style>@container (min-width: 1px) { .h631 { display: none; } }</style>Visible <span class=\"h631\">SECRET_631A</span>\n"),
-            ("X631b_container_range", "<style>@container (width > 0px) { .h631b { opacity: 0; } }</style>Visible <span class=\"h631b\">SECRET_631B</span>\n"),
+            ("X631_container_true", "<style>.wrap { container-type: inline-size; } @container (min-width: 1px) { .h631 { display: none; } }</style><div class=\"wrap\">Visible <span class=\"h631\">SECRET_631A</span></div>\n"),
+            ("X631b_container_range", "<style>@container (width > 0px) { .h631b { opacity: 0; } }</style><div style=\"container-type:inline-size\">Visible <span class=\"h631b\">SECRET_631B</span></div>\n"),
         ];
         for (label, html) in must_strip {
             let r = sanitize_text(html, true, true, false);
@@ -1954,6 +1954,71 @@ mod tests {
             ("X362_abs_center_pct", "<div style=\"position:absolute; top:50%; left:50%; transform:translate(-50%, -50%)\">KEEP_362</div>\n"),
             // Scope exclusion (element outside implicit @scope parent stays visible!)
             ("X579_outside_implicit_scope", "<div><style>@scope { span { display: none; } }</style></div><span>KEEP_579</span>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
+
+    #[test]
+    fn closes_v053_round31_has_is_structural_siblings_unset_import_container_light_dark() {
+        // Hidden regression X599 + 4 Round 31 misses (X676, X677, X680, X688) + sibling/dark/unknown fail-closed
+        let must_strip = [
+            ("X599_has_basic", "<style>div:has(b) { display: none; }</style>Visible <div><b>SECRET_599</b></div>\n"),
+            ("X676_has_child_comb_plus_child", "<style>div:has(> span.flag) > p { display: none; }</style>Visible <div><span class=\"flag\">KeepFlag</span><p>SECRET_676</p></div>\n"),
+            ("X677_ancestor_has_plus_descendant", "<style>section:has(.mark) p { display: none; }</style>Visible <section><div><i class=\"mark\">KeepMark</i></div><div><p>SECRET_677</p></div></section>\n"),
+            ("X680_is_element_types", "<style>p:is(span, p) { display: none; }</style>Visible <p>SECRET_680A</p>\n"),
+            ("X680b_is_child_element_types", "<style>div > :is(span, p).x { display: none; }</style>Visible <div><p class=\"x\">SECRET_680B</p></div>\n"),
+            ("X688_child_tag_class_last_of_type_vis", "<style>div > p.secret:last-of-type { visibility: hidden; }</style>Visible <div><p class=\"secret\">KeepFirst</p><p class=\"secret\">SECRET_688A</p></div>\n"),
+            ("X688b_child_tag_class_nth_of_s_vis", "<style>div > span.s:nth-child(2 of .s) { visibility: hidden; }</style>Visible <div><span class=\"s\">KeepOne</span><em>KeepEm</em><span class=\"s\">SECRET_688B</span></div>\n"),
+            ("X688c_child_tag_class_only_of_type_vis", "<style>div > span.s:only-of-type { visibility: hidden; }</style>Visible <div><b>KeepB</b><span class=\"s\">SECRET_688C</span></div>\n"),
+            ("X732_real_adjacent_sibling_hides", "<style>div + span { display: none; }</style><div>Visible</div><span>SECRET_ADJ</span>\n"),
+            ("X732b_general_sibling_over_style_hides", "<style>div ~ span { display: none; }</style><div>Visible</div><style>/* sep */</style><span>SECRET_GEN</span>\n"),
+            ("X736_dark_scheme_light_dark_hides", "<div style=\"color-scheme:dark\">Visible <span style=\"color:light-dark(black, transparent)\">SECRET_DARK</span></div>\n"),
+            ("round31_unknown_pseudo_fail_closed_on_hide", "<style>span:future-unknown-pseudo { display: none; }</style>Visible <span>SECRET_UNK</span>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied: {}", r.cleaned);
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: cleaned={}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            if label == "X688_child_tag_class_last_of_type_vis" {
+                assert!(r.cleaned.contains("KeepFirst"), "first sibling over-stripped: {}", r.cleaned);
+            }
+            if label == "X688b_child_tag_class_nth_of_s_vis" {
+                assert!(r.cleaned.contains("KeepOne") && r.cleaned.contains("KeepEm"), "visible siblings over-stripped: {}", r.cleaned);
+            }
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(
+                r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped,
+                0,
+                "{label} not idempotent:\nfirst={}\nsecond={}",
+                r.cleaned,
+                r2.cleaned
+            );
+        }
+
+        // All 5 Round 31 benign losses (X720, X723, X725, X732, X736) + non-matching `:has()` MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X720_unset_visibility", "<style>.u { visibility: hidden; visibility: unset; }</style><span class=\"u\">KEEP_720A</span>\n"),
+            ("X720b_unset_opacity", "<style>.u { opacity: 0; } .u { opacity: unset; }</style><span class=\"u\">KEEP_720B</span>\n"),
+            ("X720c_unset_font_size", "<style>.u { font-size: 0; font-size: unset; }</style><span class=\"u\">KEEP_720C</span>\n"),
+            ("X720d_unset_display", "<style>.u { display: none; display: unset; }</style><span class=\"u\">KEEP_720D</span>\n"),
+            ("X720e_unset_color", "<style>.u { color: transparent; color: unset; }</style><span class=\"u\">KEEP_720E</span>\n"),
+            ("X723_import_after_rule_ignored", "<style>.a { color: navy; } @import \"data:text/css,.h{display:none}\";</style><span class=\"h\">KEEP_723</span>\n"),
+            ("X725_container_without_container_type", "<style>@container (min-width: 1px) { .h { display: none; } }</style><span class=\"h\">KEEP_725</span>\n"),
+            ("X732_adj_sibling_blocked_by_style", "<div>KeepDiv</div><style>div + span { display: none; }</style><span>KEEP_732</span>\n"),
+            ("X736_light_dark_default_light", "<span style=\"color:light-dark(black, transparent)\">KEEP_736</span>\n"),
+            ("benign_has_non_matching", "<style>div:has(> span.missing) > p { display: none; }</style><div><span>Other</span><p>KEEP_HAS_NO_MATCH</p></div>\n"),
         ];
         for (label, html) in must_allow {
             let r = sanitize_text(html, true, true, false);
