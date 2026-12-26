@@ -2196,4 +2196,48 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
     }
+
+    #[test]
+    fn round35_cycle_fallback_property_syntax_calc_revert_layer_float_and_pseudos_chrome159() {
+        // All 10 Round 35 hidden misses (X991, X997, X999, X1011, X1028, X1029, X1031, X1038, X1040, X1057): MUST strip hidden & keep Visible!
+        let must_strip = [
+            ("X991_cyclic_var_uses_fallback", "<style>:root { --a: var(--b); --b: var(--a); --c: var(--a, on); } @container style(--c: on) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_991</span>\n", "SECRET_991"),
+            ("X997_registered_number_computed_eq", "<style>@property --n { syntax: \"<number>\"; inherits: true; initial-value: 0; } :root { --n: 1.0; } @container style(--n: 1) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_997</span>\n", "SECRET_997"),
+            ("X999_invalid_property_no_initial_inherits", "<style>@property --len { syntax: \"<length>\"; inherits: false; } :root { --len: 10px; } @container style(--len: 10px) { .h { display: none; } }</style><div>Visible <span class=\"h\">SECRET_999</span></div>\n", "SECRET_999"),
+            ("X1011_container_size_query_calc", "<style>.w { container-type: inline-size; } @container (min-width: calc(10px + 5px)) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">SECRET_1011</span></div>\n", "SECRET_1011"),
+            ("X1028_hidden_display_revert_layer_stays_hidden", "<div hidden style=\"display: revert-layer\">SECRET_1028</div>Visible\n", "SECRET_1028"),
+            ("X1029_two_layers_revert_layer_rolls_back", "<style>@layer low, high; @layer low { .h { display: none; } } @layer high { .h { display: revert-layer; } }</style>Visible <span class=\"h\">SECRET_1029</span>\n", "SECRET_1029"),
+            ("X1031_unlayered_revert_layer_rolls_back_to_layer", "<style>@layer base { .h { display: none; } } .h { display: revert-layer; }</style>Visible <span class=\"h\">SECRET_1031</span>\n", "SECRET_1031"),
+            ("X1038_floated_inline_is_blockified_container", "<style>.w { float: left; container-type: inline-size; } @container (min-width: 1px) { .h { display: none; } }</style><span class=\"w\">Visible <span class=\"h\">SECRET_1038</span></span>\n", "SECRET_1038"),
+            ("X1040_hidden_until_found_trailing_space_is_hidden", "<span hidden=\"until-found \">SECRET_1040</span>Visible\n", "SECRET_1040"),
+            ("X1057_after_marker_chained_valid", "<style>.h, li::after::marker { display: none; }</style>Visible <span class=\"h\">SECRET_1057</span>\n", "SECRET_1057"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // All 7 Round 35 benign losses (X1003, X1016, X1023, X1054, X1062, X1064, X1067): MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X1003_registered_length_invalid_value", "<style>@property --d { syntax: \"<length>\"; inherits: true; initial-value: 0px; } :root { --d: bogus; } @container style(--d: bogus) { .h { display: none; } }</style><span class=\"h\">KEEP_1003</span>\n"),
+            ("X1016_zero_height_size_container_bool_height_false", "<style>.w { container-type: size; height: 0; } @container (height) { .h { display: none; } }</style><div class=\"w\"><span class=\"h\">KEEP_1016</span></div>\n"),
+            ("X1023_supports_font_format_quoted_string_false", "<style>@supports font-format(\"woff2\") { .h { display: none; } }</style><span class=\"h\">KEEP_1023</span>\n"),
+            ("X1054_supports_selector_comma_list_false", "<style>@supports selector(div, span) { .h { display: none; } }</style><span class=\"h\">KEEP_1054</span>\n"),
+            ("X1062_highlight_two_names_drops_list", "<style>.h, ::highlight(a b) { display: none; }</style><span class=\"h\">KEEP_1062</span>\n"),
+            ("X1064_slotted_complex_selector_drops_list", "<style>.h, ::slotted(div span) { display: none; }</style><span class=\"h\">KEEP_1064</span>\n"),
+            ("X1067_pseudo_class_after_before_drops_list", "<style>.h, p::before:hover { display: none; }</style><span class=\"h\">KEEP_1067</span>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
 }
