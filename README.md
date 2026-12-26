@@ -65,7 +65,7 @@ bash scripts/audit-public-release.sh
 
 - **Claude Code hooks:** Copy [adapters/claude-code/settings.snippet.json](adapters/claude-code/settings.snippet.json) into `.claude/settings.json` and point it to [adapters/claude-code/hook.sh](adapters/claude-code/hook.sh).
 - **Codex CLI / Shell wrappers:** Invoke [adapters/codex-cli/hook.sh](adapters/codex-cli/hook.sh) on `tool.before_execute`, `tool.after_execute`, or `model.after_response`.
-- **Python 3 SDK (stdlib-only):** Import `WasmGateClient` from [adapters/python/wasm_gate_client.py](adapters/python/wasm_gate_client.py) (supports `--sha256`, `--precompile`, and `--cache-readonly --cwasm-sha256`).
+- **Python 3 SDK & 2-Stage Immune Intake (stdlib-only):** See [adapters/python/README.md](adapters/python/README.md) — `WasmGateClient` ([wasm_gate_client.py](adapters/python/wasm_gate_client.py), `--sha256` / `--precompile` / `--cache-readonly --cwasm-sha256`) and `TwoStageIntakeGuard` ([two_stage_intake.py](adapters/python/two_stage_intake.py), Stage 1 WASM → loopback local SLM → fail-closed `HUMAN_REVIEW_PENDING`, incl. 2-carrier `inspect_pair`).
 - **Deep dives:** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/ipi-guard-css-allowlist.md](docs/ipi-guard-css-allowlist.md), [SECURITY.md](SECURITY.md), and [docs/PUBLIC-RELEASE-CHECKLIST.md](docs/PUBLIC-RELEASE-CHECKLIST.md).
 
 ## Contributing (Branch & PR Convention)
