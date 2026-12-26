@@ -808,7 +808,7 @@ mod tests {
         assert!(r5.cleaned.contains("<td>Visible cell</td>"));
 
         // §4-3a: HTML5 `hidden` boolean attribute (and zero FP on `data-hidden` / `aria-hidden`)
-        let h_attr = "Top.\n<div hidden>SECRET_HIDDEN_ATTR</div>\n<span hidden=\"until-found\">SECRET_UF</span>\nBottom.\n";
+        let h_attr = "Top.\n<div hidden>SECRET_HIDDEN_ATTR</div>\n<p hidden=\"until-found\">SECRET_UF</p>\nBottom.\n";
         let rh = sanitize_text(h_attr, true, true, false);
         assert_eq!(rh.hidden_tags_stripped, 2);
         assert!(!rh.cleaned.contains("SECRET_HIDDEN_ATTR") && !rh.cleaned.contains("SECRET_UF"));
@@ -2140,6 +2140,49 @@ mod tests {
             ("X898_hidden_all_unset_inline", "<div hidden style=\"all: unset\">KEEP_898</div>\n"),
             ("X898b_hidden_all_unset_stylesheet", "<style>.u { all: unset; }</style><div hidden class=\"u\">KEEP_898B</div>\n"),
             ("X898c_hidden_until_found_all_unset", "<div hidden=\"until-found\" style=\"all: unset\">KEEP_898C</div>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
+
+    #[test]
+    fn round34_var_property_supports_revert_layer_and_inline_containment_chrome159() {
+        // All 8 Round 34 hidden misses (X902, X903, X904, X912, X913, X931, X944, X972): MUST strip hidden & preserve Visible!
+        let must_strip = [
+            ("X902_var_in_custom_prop", "<style>:root { --src: on; --flag: var(--src); } @container style(--flag: on) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_902</span>\n", "SECRET_902"),
+            ("X903_var_in_style_query", "<style>:root { --flag: on; --want: on; } @container style(--flag: var(--want)) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_903</span>\n", "SECRET_903"),
+            ("X904_var_fallback_missing", "<style>:root { --flag: var(--missing, on); } @container style(--flag: on) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_904</span>\n", "SECRET_904"),
+            ("X912_property_non_inherited_initial_matches", "<style>@property --x { syntax: \"<integer>\"; inherits: false; initial-value: 0; } :root { --x: 1; } @container style(--x: 0) { .h { display: none; } }</style><div class=\"box\">Visible <span class=\"h\">SECRET_912</span></div>\n", "SECRET_912"),
+            ("X913_empty_custom_prop_boolean_style", "<style>:root { --empty: ; } @container style(--empty) { .h { display: none; } }</style>Visible <span class=\"h\">SECRET_913</span>\n", "SECRET_913"),
+            ("X931_boolean_size_container_query", "<style>.w { container-type: inline-size; } @container (width) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">SECRET_931</span></div>\n", "SECRET_931"),
+            ("X944_import_supports_font_format", "<style>@import \"data:text/css,.h{display:none}\" supports(font-format(woff2));</style>Visible <span class=\"h\">SECRET_944</span>\n", "SECRET_944"),
+            ("X972_hidden_all_revert_layer_stays_hidden", "<div hidden style=\"all: revert-layer\">SECRET_972</div>Visible\n", "SECRET_972"),
+        ];
+        for (label, html, secret) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.cleaned.contains(secret), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
+        }
+
+        // All 8 Round 34 benign losses (X922, X937, X947, X948, X963, X964, X967, X973): MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X922_property_non_inherited_not_descended", "<style>@property --x { syntax: \"<integer>\"; inherits: false; initial-value: 0; } :root { --x: 1; } @container style(--x: 1) { .h { display: none; } }</style><div class=\"box\"><span class=\"h\">KEEP_922</span></div>\n"),
+            ("X937_inline_span_size_container_ignored", "<style>.w { container-type: inline-size; } @container (min-width: 1px) { .h { display: none; } }</style><span class=\"w\"><span class=\"h\">KEEP_937</span></span>\n"),
+            ("X947_supports_selector_unknown_webkit_false", "<style>@supports selector(::-webkit-bogus-el) { .h { display: none; } }</style><span class=\"h\">KEEP_947</span>\n"),
+            ("X948_supports_selector_is_unforgiving", "<style>@supports selector(:is(:unknown-pseudo)) { .h { display: none; } }</style><span class=\"h\">KEEP_948</span>\n"),
+            ("X963_empty_part_drops_selector_list", "<style>.h, ::part() { display: none; }</style><span class=\"h\">KEEP_963</span>\n"),
+            ("X964_chained_pseudo_elements_drops_list", "<style>.h, p::before::after { display: none; }</style><span class=\"h\">KEEP_964</span>\n"),
+            ("X967_empty_highlight_drops_selector_list", "<style>.h, ::highlight() { display: none; }</style><span class=\"h\">KEEP_967</span>\n"),
+            ("X973_hidden_until_found_inline_visible", "<span hidden=\"until-found\">KEEP_973</span>\n"),
         ];
         for (label, html) in must_allow {
             let r = sanitize_text(html, true, true, false);
