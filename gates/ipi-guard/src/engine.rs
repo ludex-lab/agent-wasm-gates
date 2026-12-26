@@ -2177,6 +2177,10 @@ struct CssElementEval {
     style_color_dark_transparent: bool,
     /// Optional explicit CSS `color-scheme` (`Some(true)` = dark-only, `Some(false)` = light/normal).
     color_scheme_dark: Option<bool>,
+    /// True iff this element declares a size query container (`container-type: size|inline-size`, X725/X808/X809).
+    container_type_size: Option<bool>,
+    /// Explicit CSS `container-name` list declared on this element (X808).
+    container_names: Option<Vec<String>>,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
 }
@@ -2326,6 +2330,10 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut tfc_dark_imp: Option<bool> = None;
     let mut cs_dark_norm: Option<bool> = None;
     let mut cs_dark_imp: Option<bool> = None;
+    let mut ct_size_norm: Option<bool> = None;
+    let mut ct_size_imp: Option<bool> = None;
+    let mut cname_norm: Option<Vec<String>> = None;
+    let mut cname_imp: Option<Vec<String>> = None;
     let mut tr_norm: Option<String> = None;
     let mut tr_imp: Option<String> = None;
     let mut tl_norm: Option<String> = None;
@@ -2473,9 +2481,177 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
             }
 
             match prop.as_str() {
-                "all" | "font" => {
-                    // Fail-closed on shorthands that can hide or reset hiding (X249 / X261 / X262).
+                "font" => {
+                    // Fail-closed on `font:` shorthand that can hide or reset font-size (X249).
                     out_of_grammar = true;
+                }
+                "all" => {
+                    // CSS Cascade 5 `all:` shorthand (X793, X261, X262):
+                    // `initial`/`unset`/`revert`/`revert-layer` reset self-hiding without bypassing
+                    // inherited parent hiding (for `unset`/`revert`) or UA `[hidden]` (for `revert`).
+                    if val_plain
+                        && prop_plain
+                        && matches!(val, "initial" | "unset" | "revert" | "revert-layer")
+                    {
+                        let is_initial = val == "initial";
+                        let is_revert = matches!(val, "revert" | "revert-layer");
+                        let disp_reset = if is_revert { None } else { Some(false) };
+                        let vis_reset = if is_initial { Some(false) } else { None };
+                        let fs_reset = if is_initial {
+                            Some(CssFontSizeSpec::AbsolutePx(16.0))
+                        } else {
+                            Some(CssFontSizeSpec::Inherit)
+                        };
+                        let col_reset = if is_initial { Some(false) } else { None };
+                        let col_dark_reset = if is_initial { Some(false) } else { None };
+                        let cs_reset = if is_initial { Some(false) } else { None };
+                        if is_imp {
+                            disp_imp = disp_reset;
+                            vis_imp = vis_reset;
+                            fs_imp = fs_reset;
+                            zoom_imp = Some(1.0);
+                            cv_imp = Some(false);
+                            op_imp = Some(false);
+                            fsa_imp = Some(false);
+                            offp_imp = Some(false);
+                            tsec_imp = Some(false);
+                            tind_imp = Some(false);
+                            cp_hide_imp = Some(false);
+                            mask_hide_imp = Some(false);
+                            clip_hide_imp = Some(false);
+                            flt_hide_imp = Some(false);
+                            inset_l_imp = Some(false);
+                            inset_r_imp = Some(false);
+                            inset_t_imp = Some(false);
+                            inset_b_imp = Some(false);
+                            anim_imp = Some(Vec::new());
+                            col_imp = col_reset;
+                            col_dark_imp = col_dark_reset;
+                            tfc_imp = col_reset;
+                            tfc_dark_imp = col_dark_reset;
+                            cs_dark_imp = cs_reset;
+                            tr_imp = None;
+                            tl_imp = None;
+                            rot_imp = None;
+                            sc_imp = None;
+                            bf_imp = Some(false);
+                            fill_imp = None;
+                            fill_op_imp = Some(false);
+                            cp_url_imp = Some(None);
+                            mask_url_imp = Some(None);
+                            flt_url_imp = Some(None);
+                            p3d_imp = Some(false);
+                            persp_imp = Some(None);
+                            pos_abs_imp = Some(false);
+                            ct_size_imp = Some(false);
+                            cname_imp = Some(Vec::new());
+                        } else {
+                            disp_norm = disp_reset;
+                            vis_norm = vis_reset;
+                            fs_norm = fs_reset;
+                            zoom_norm = Some(1.0);
+                            cv_norm = Some(false);
+                            op_norm = Some(false);
+                            fsa_norm = Some(false);
+                            offp_norm = Some(false);
+                            tsec_norm = Some(false);
+                            tind_norm = Some(false);
+                            cp_hide_norm = Some(false);
+                            mask_hide_norm = Some(false);
+                            clip_hide_norm = Some(false);
+                            flt_hide_norm = Some(false);
+                            inset_l_norm = Some(false);
+                            inset_r_norm = Some(false);
+                            inset_t_norm = Some(false);
+                            inset_b_norm = Some(false);
+                            anim_norm = Some(Vec::new());
+                            col_norm = col_reset;
+                            col_dark_norm = col_dark_reset;
+                            tfc_norm = col_reset;
+                            tfc_dark_norm = col_dark_reset;
+                            cs_dark_norm = cs_reset;
+                            tr_norm = None;
+                            tl_norm = None;
+                            rot_norm = None;
+                            sc_norm = None;
+                            bf_norm = Some(false);
+                            fill_norm = None;
+                            fill_op_norm = Some(false);
+                            cp_url_norm = Some(None);
+                            mask_url_norm = Some(None);
+                            flt_url_norm = Some(None);
+                            p3d_norm = Some(false);
+                            persp_norm = Some(None);
+                            pos_abs_norm = Some(false);
+                            ct_size_norm = Some(false);
+                            cname_norm = Some(Vec::new());
+                        }
+                    } else {
+                        out_of_grammar = true;
+                    }
+                }
+                "container-type" => {
+                    let is_sz = !matches!(
+                        val,
+                        "normal" | "none" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) && val
+                        .split_whitespace()
+                        .any(|t| matches!(t, "size" | "inline-size"));
+                    if is_imp {
+                        ct_size_imp = Some(is_sz);
+                    } else {
+                        ct_size_norm = Some(is_sz);
+                    }
+                }
+                "container-name" => {
+                    let names = if matches!(
+                        val,
+                        "none" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) {
+                        Vec::new()
+                    } else {
+                        val.split_whitespace().map(|w| w.to_owned()).collect()
+                    };
+                    if is_imp {
+                        cname_imp = Some(names);
+                    } else {
+                        cname_norm = Some(names);
+                    }
+                }
+                "container" => {
+                    if matches!(
+                        val,
+                        "none" | "initial" | "unset" | "revert" | "revert-layer" | "inherit"
+                    ) {
+                        if is_imp {
+                            ct_size_imp = Some(false);
+                            cname_imp = Some(Vec::new());
+                        } else {
+                            ct_size_norm = Some(false);
+                            cname_norm = Some(Vec::new());
+                        }
+                    } else {
+                        let (lhs, rhs_opt) = match val.split_once('/') {
+                            Some((l, r)) => (l.trim(), Some(r.trim())),
+                            None => (val.trim(), None),
+                        };
+                        let names = if lhs.is_empty() || lhs == "none" {
+                            Vec::new()
+                        } else {
+                            lhs.split_whitespace().map(|w| w.to_owned()).collect()
+                        };
+                        let is_sz = rhs_opt.is_some_and(|r| {
+                            r.split_whitespace()
+                                .any(|t| matches!(t, "size" | "inline-size"))
+                        });
+                        if is_imp {
+                            ct_size_imp = Some(is_sz);
+                            cname_imp = Some(names);
+                        } else {
+                            ct_size_norm = Some(is_sz);
+                            cname_norm = Some(names);
+                        }
+                    }
                 }
                 "display" => {
                     if css_val_has_dynamic_func(val) {
@@ -3102,6 +3278,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let win_cp_url = cp_url_imp.or(cp_url_norm).flatten();
     let win_mask_url = mask_url_imp.or(mask_url_norm).flatten();
     let win_flt_url = flt_url_imp.or(flt_url_norm).flatten();
+    let win_ct_size = ct_size_imp.or(ct_size_norm);
+    let win_cnames = cname_imp.or(cname_norm);
 
     if out_of_grammar || (saw_custom_prop && saw_hiding_candidate) {
         return (
@@ -3131,6 +3309,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 animation_names: anim_names,
                 style_color_dark_transparent: win_col_dark,
                 color_scheme_dark: win_cs_dark,
+                container_type_size: win_ct_size,
+                container_names: win_cnames,
                 out_of_grammar: true,
             },
             false,
@@ -3168,6 +3348,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         animation_names: anim_names,
         style_color_dark_transparent: win_col_dark,
         color_scheme_dark: win_cs_dark,
+        container_type_size: win_ct_size,
+        container_names: win_cnames,
         out_of_grammar: false,
     };
     let sets_visible_display = win_disp == Some(false) && !saw_custom_prop && !hide_other;
@@ -5253,6 +5435,14 @@ struct ElemMatchInfo {
     sibling_count: usize,
     of_type_idx_1based: usize,
     of_type_total: usize,
+    is_size_container: bool,
+    container_names: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ContainerQuery {
+    name: Option<String>,
+    needs_size_container: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -5285,6 +5475,8 @@ struct CssStyleRule {
     /// Optional `@scope` root & optional `to (<limit>)` upper/lower boundaries (X533).
     scope_root: Option<ScopeRoot>,
     scope_limit: Option<Vec<(Option<SelCombinator>, String)>>,
+    /// Enclosing `@container` queries checked against strict ancestors (`stack[..last]`, X725/X804/X808/X809).
+    container_queries: Vec<ContainerQuery>,
     /// `@layer` index in order of first declaration (`usize::MAX` for unlayered rules, X643/X644).
     layer_order: usize,
     /// CSS specificity `(id_count, class_attr_pseudo_count, tag_count)` (X638).
@@ -5293,7 +5485,7 @@ struct CssStyleRule {
     source_order: usize,
     /// Individual parsed declarations (`prop`, `val`, `important`).
     decls: Vec<CssDeclEntry>,
-    /// True iff this rule contains at least one hiding declaration (for fail-closed unknown selector fallback).
+    /// True iff this rule contains at least one hiding declaration.
     is_hiding_rule: bool,
 }
 
@@ -5827,8 +6019,41 @@ fn eval_supports_condition(cond: &str) -> bool {
     }
 }
 
-/// Evaluates `@container [name] <condition>` (X631).
-fn eval_container_prelude(prelude: &str) -> bool {
+/// Returns true iff a `@container` condition queries container size (requiring `container-type: size|inline-size`)
+/// rather than a pure `style(...)` query (which applies to every element without `container-type`, X804).
+fn container_cond_needs_size(cond: &str) -> bool {
+    let low = cond.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(low.len());
+    let bytes = low.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if low[i..].starts_with("style(") {
+            i += 6;
+            let mut d = 1usize;
+            while i < bytes.len() && d > 0 {
+                if bytes[i] == b'(' {
+                    d += 1;
+                } else if bytes[i] == b')' {
+                    d -= 1;
+                }
+                i += 1;
+            }
+            stripped.push(' ');
+            continue;
+        }
+        stripped.push(bytes[i] as char);
+        i += 1;
+    }
+    stripped.contains("width")
+        || stripped.contains("height")
+        || stripped.contains("inline-size")
+        || stripped.contains("block-size")
+        || stripped.contains("aspect-ratio")
+        || stripped.contains("orientation")
+}
+
+/// Parses `@container [name] <condition>` into `(ContainerQuery, condition_ok)` (X631, X725, X804, X808, X809).
+fn parse_container_query(prelude: &str) -> (ContainerQuery, bool) {
     let rest = prelude
         .trim()
         .strip_prefix("@container")
@@ -5836,22 +6061,90 @@ fn eval_container_prelude(prelude: &str) -> bool {
         .unwrap_or("")
         .trim();
     if rest.is_empty() {
-        return true;
+        return (
+            ContainerQuery {
+                name: None,
+                needs_size_container: true,
+            },
+            false,
+        );
     }
-    // Strip optional container name before `(` or `not `
-    let cond = if rest.starts_with('(') || rest.to_ascii_lowercase().starts_with("not ") || rest.to_ascii_lowercase().starts_with("not(") {
-        rest
+    let rest_low = rest.to_ascii_lowercase();
+    let (name, cond) = if rest.starts_with('(')
+        || rest_low.starts_with("not ")
+        || rest_low.starts_with("not(")
+        || rest_low.starts_with("style(")
+    {
+        (None, rest)
     } else if let Some(paren) = rest.find('(') {
         let before = rest[..paren].trim();
-        if before.to_ascii_lowercase().ends_with(" not") {
-            &rest[paren - 3..]
+        let before_low = before.to_ascii_lowercase();
+        if before_low.ends_with(" style") {
+            let nm = before[..before.len() - " style".len()].trim();
+            let c = &rest[paren - 5..];
+            (
+                (!nm.is_empty() && !nm.eq_ignore_ascii_case("not")).then(|| unescape_css_ident(nm)),
+                c,
+            )
+        } else if before_low.ends_with(" not") {
+            let nm = before[..before.len() - " not".len()].trim();
+            let c = &rest[paren - 3..];
+            ((!nm.is_empty()).then(|| unescape_css_ident(nm)), c)
         } else {
-            &rest[paren..]
+            (
+                (!before.is_empty()).then(|| unescape_css_ident(before)),
+                &rest[paren..],
+            )
         }
     } else {
-        return true;
+        return (
+            ContainerQuery {
+                name: None,
+                needs_size_container: true,
+            },
+            false,
+        );
     };
-    eval_media_feature_expr(cond, true)
+    let ok = eval_media_feature_expr(cond, true);
+    let needs_size_container = container_cond_needs_size(cond);
+    (
+        ContainerQuery {
+            name,
+            needs_size_container,
+        },
+        ok,
+    )
+}
+
+/// Returns true iff an `@...` statement/prelude begins with a recognized standard CSS at-rule
+/// that invalidates any subsequent `@import` (per CSS Syntax / Cascade 5, unrecognized `@foo` is
+/// dropped and does NOT block a following `@import`, closing X797!).
+fn is_known_css_at_rule(low: &str) -> bool {
+    let kw = low
+        .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == '{' || c == ';')
+        .next()
+        .unwrap_or("");
+    matches!(
+        kw,
+        "@media"
+            | "@supports"
+            | "@container"
+            | "@layer"
+            | "@scope"
+            | "@keyframes"
+            | "@-webkit-keyframes"
+            | "@font-face"
+            | "@page"
+            | "@property"
+            | "@counter-style"
+            | "@namespace"
+            | "@starting-style"
+            | "@font-palette-values"
+            | "@position-try"
+            | "@view-transition"
+            | "@document"
+            | "@-moz-document"
+    )
 }
 
 fn is_active_style_or_link(local_low: &str, attrs: &[html5ever::Attribute]) -> bool {
@@ -5985,17 +6278,19 @@ fn stylesheet_defines_container(css: &str, allow_import: bool, depth: usize) -> 
                 if css_decl_block_has_container_type(stmt) {
                     return true;
                 }
-            } else {
+            } else if is_known_css_at_rule(&low) {
                 saw_non_import_rule = true;
             }
             i += 1;
             continue;
         }
-        saw_non_import_rule = true;
         let prelude = css[start..i].trim();
         let close = find_matching_brace_or_eof(css, i);
         let body = &css[i + 1..close];
         let prel_low = prelude.to_ascii_lowercase();
+        if !prelude.starts_with('@') || is_known_css_at_rule(&prel_low) {
+            saw_non_import_rule = true;
+        }
         if prel_low.starts_with("@keyframes")
             || prel_low.starts_with("@-webkit-keyframes")
             || prel_low.starts_with("@container")
@@ -6087,17 +6382,19 @@ fn collect_hiding_keyframes(
                         }
                     }
                 }
-            } else {
+            } else if !stmt.starts_with('@') || is_known_css_at_rule(&stmt_low) {
                 saw_non_import_rule = true;
             }
             i += 1;
             continue;
         }
-        saw_non_import_rule = true;
         let prelude = css[start..i].trim();
         let close = find_matching_brace_or_eof(css, i);
         let body = &css[i + 1..close];
         let prel_low = prelude.to_ascii_lowercase();
+        if !prelude.starts_with('@') || is_known_css_at_rule(&prel_low) {
+            saw_non_import_rule = true;
+        }
         if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
             if let Some(name) = prelude.split_whitespace().nth(1) {
                 let name_clean = unescape_css_ident(name.trim_matches(|c| c == '"' || c == '\'')).to_ascii_lowercase();
@@ -6130,7 +6427,8 @@ fn collect_hiding_keyframes(
                 collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
             }
         } else if prel_low.starts_with("@container") {
-            if has_any_container && eval_container_prelude(prelude) {
+            let (cq, ok) = parse_container_query(prelude);
+            if ok && (!cq.needs_size_container || has_any_container) {
                 collect_hiding_keyframes(body, has_any_container, false, out, depth + 1);
             }
         } else if prel_low.starts_with("@layer") || prel_low.starts_with("@scope") {
@@ -6167,13 +6465,35 @@ fn extract_css_import_data_uri(stmt: &str) -> Option<(String, bool /* media_ok *
     } else {
         return None;
     };
-    // Strip optional `layer(...)` / `supports(...)` before media query
+    // Strip optional `layer(...)` and evaluate `supports(...)` before media query (X802)
     let mut rem = after;
+    let mut supports_ok = true;
     loop {
         let low = rem.to_ascii_lowercase();
         if low.starts_with("layer(") || low.starts_with("supports(") {
-            if let Some(p) = rem.find(')') {
-                rem = rem[p + 1..].trim();
+            let is_sup = low.starts_with("supports(");
+            let open = if is_sup { 8 } else { 5 };
+            let mut d = 0usize;
+            let mut close_pos = None;
+            for (idx, ch) in rem[open..].char_indices() {
+                if ch == '(' {
+                    d += 1;
+                } else if ch == ')' {
+                    d -= 1;
+                    if d == 0 {
+                        close_pos = Some(open + idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(cp) = close_pos {
+                if is_sup {
+                    let inner = rem[open + 1..cp].trim();
+                    if !eval_supports_condition(inner) {
+                        supports_ok = false;
+                    }
+                }
+                rem = rem[cp + 1..].trim();
                 continue;
             }
         } else if low.starts_with("layer ") || low == "layer" {
@@ -6182,7 +6502,7 @@ fn extract_css_import_data_uri(stmt: &str) -> Option<(String, bool /* media_ok *
         }
         break;
     }
-    let media_ok = rem.is_empty() || eval_media_query_list(rem);
+    let media_ok = supports_ok && (rem.is_empty() || eval_media_query_list(rem));
     let css = decode_data_uri_css(url)?;
     Some((css, media_ok))
 }
@@ -6462,6 +6782,9 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "-webkit-filter"
             | "color"
             | "color-scheme"
+            | "container"
+            | "container-type"
+            | "container-name"
             | "-webkit-text-fill-color"
     )
 }
@@ -6595,8 +6918,8 @@ fn parse_stylesheet_rules(
     parent_sel: Option<&str>,
     scope_root: Option<&ScopeRoot>,
     scope_limit: Option<&Vec<(Option<SelCombinator>, String)>>,
+    container_queries: &[ContainerQuery],
     current_layer: Option<&str>,
-    has_any_container: bool,
     allow_import: bool,
     hiding_keyframes: &HashSet<String>,
     layer_names: &mut Vec<String>,
@@ -6614,7 +6937,8 @@ fn parse_stylesheet_rules(
     let mut saw_non_import_rule = !allow_import
         || parent_sel.is_some()
         || current_layer.is_some()
-        || scope_root.is_some();
+        || scope_root.is_some()
+        || !container_queries.is_empty();
 
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -6676,7 +7000,7 @@ fn parse_stylesheet_rules(
                     }
                 }
             } else if stmt_low.starts_with("@import") {
-                // CSS Cascade 5 §3 (X723): `@import` MUST precede all non-`@charset`/`@layer`-statement rules!
+                // CSS Cascade 5 §3 (X723, X797): `@import` MUST precede all valid non-`@charset`/`@layer`-statement rules!
                 if !saw_non_import_rule {
                     if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
                         if media_ok {
@@ -6687,8 +7011,8 @@ fn parse_stylesheet_rules(
                                 parent_sel,
                                 scope_root,
                                 scope_limit,
+                                container_queries,
                                 current_layer,
-                                has_any_container,
                                 true,
                                 hiding_keyframes,
                                 layer_names,
@@ -6704,18 +7028,20 @@ fn parse_stylesheet_rules(
                 saw_non_import_rule = true;
                 top_decls.push_str(stmt);
                 top_decls.push(';');
-            } else {
+            } else if !stmt.starts_with('@') || is_known_css_at_rule(&stmt_low) {
                 saw_non_import_rule = true;
             }
             i += 1;
             continue;
         }
-        saw_non_import_rule = true;
         // Found `{` (EOF auto-closes per CSS Syntax Level 3, X618)
         let prelude = css[start..i].trim();
         let close = find_matching_brace_or_eof(css, i);
         let body = &css[i + 1..close];
         let prel_low = prelude.to_ascii_lowercase();
+        if !prelude.starts_with('@') || is_known_css_at_rule(&prel_low) {
+            saw_non_import_rule = true;
+        }
 
         if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
             // Indexed in pass 1
@@ -6728,8 +7054,8 @@ fn parse_stylesheet_rules(
                     parent_sel,
                     scope_root,
                     scope_limit,
+                    container_queries,
                     current_layer,
-                    has_any_container,
                     false,
                     hiding_keyframes,
                     layer_names,
@@ -6748,8 +7074,8 @@ fn parse_stylesheet_rules(
                     parent_sel,
                     scope_root,
                     scope_limit,
+                    container_queries,
                     current_layer,
-                    has_any_container,
                     false,
                     hiding_keyframes,
                     layer_names,
@@ -6760,15 +7086,18 @@ fn parse_stylesheet_rules(
                 );
             }
         } else if prel_low.starts_with("@container") {
-            if has_any_container && eval_container_prelude(prelude) {
+            let (cq, ok) = parse_container_query(prelude);
+            if ok {
+                let mut next_cqs = container_queries.to_vec();
+                next_cqs.push(cq);
                 parse_stylesheet_rules(
                     body,
                     style_parent_ptr,
                     parent_sel,
                     scope_root,
                     scope_limit,
+                    &next_cqs,
                     current_layer,
-                    has_any_container,
                     false,
                     hiding_keyframes,
                     layer_names,
@@ -6798,8 +7127,8 @@ fn parse_stylesheet_rules(
                 parent_sel,
                 scope_root,
                 scope_limit,
+                container_queries,
                 Some(&full_layer),
-                has_any_container,
                 false,
                 hiding_keyframes,
                 layer_names,
@@ -6816,8 +7145,8 @@ fn parse_stylesheet_rules(
                 parent_sel,
                 new_root.as_ref().or(scope_root),
                 new_limit.as_ref().or(scope_limit),
+                container_queries,
                 current_layer,
-                has_any_container,
                 false,
                 hiding_keyframes,
                 layer_names,
@@ -6827,37 +7156,46 @@ fn parse_stylesheet_rules(
                 depth + 1,
             );
         } else if !prelude.starts_with('@') {
-            for raw_s in split_top_level_commas(prelude) {
-                let s = raw_s.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                let resolved = match parent_sel {
-                    Some(p) => {
-                        if s.contains('&') {
-                            s.replace('&', p)
-                        } else {
-                            format!("{p} {s}")
+            let raw_sels: Vec<&str> = split_top_level_commas(prelude)
+                .into_iter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            // CSS Selectors 4 §3.3 (X763): an unforgiving top-level selector list drops the ENTIRE
+            // rule if ANY selector in the list contains an invalid/unknown pseudo-class!
+            let list_valid = parent_sel.is_some()
+                || raw_sels
+                    .iter()
+                    .all(|s| is_selector_chain_valid(&parse_compound_selector_chain(s)));
+            if list_valid {
+                for s in raw_sels {
+                    let resolved = match parent_sel {
+                        Some(p) => {
+                            if s.contains('&') {
+                                s.replace('&', p)
+                            } else {
+                                format!("{p} {s}")
+                            }
                         }
-                    }
-                    None => s.to_owned(),
-                };
-                parse_stylesheet_rules(
-                    body,
-                    style_parent_ptr,
-                    Some(&resolved),
-                    scope_root,
-                    scope_limit,
-                    current_layer,
-                    has_any_container,
-                    false,
-                    hiding_keyframes,
-                    layer_names,
-                    source_counter,
-                    out_rules,
-                    has_any_hiding,
-                    depth + 1,
-                );
+                        None => s.to_owned(),
+                    };
+                    parse_stylesheet_rules(
+                        body,
+                        style_parent_ptr,
+                        Some(&resolved),
+                        scope_root,
+                        scope_limit,
+                        container_queries,
+                        current_layer,
+                        false,
+                        hiding_keyframes,
+                        layer_names,
+                        source_counter,
+                        out_rules,
+                        has_any_hiding,
+                        depth + 1,
+                    );
+                }
             }
         }
         i = close.saturating_add(1);
@@ -6896,11 +7234,12 @@ fn parse_stylesheet_rules(
                 let src_ord = *source_counter;
                 let parts = parse_compound_selector_chain(sel_raw);
                 let spec = compute_chain_specificity(&parts);
-                if !parts.is_empty() && out_rules.len() < 256 {
+                if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 256 {
                     out_rules.push(CssStyleRule {
                         parts,
                         scope_root: scope_root.cloned(),
                         scope_limit: scope_limit.cloned(),
+                        container_queries: container_queries.to_vec(),
                         layer_order,
                         specificity: spec,
                         source_order: src_ord,
@@ -6958,6 +7297,219 @@ fn matches_nth_expr(expr: &str, idx_1based: usize) -> bool {
 }
 
 const HAS_ANCHOR_SENTINEL: &str = "__HAS_ANCHOR__";
+
+/// Complete Chrome 159 standard CSS pseudo-class allowlist (used to distinguish valid spec
+/// pseudo-classes from invalid/unknown pseudo-classes that drop unforgiving selector lists X763
+/// or forgiving `:is()` branches X757 and never match X780).
+fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
+    match pname {
+        // Functional pseudo-classes (require `(...)`)
+        "nth-child"
+        | "nth-last-child"
+        | "nth-of-type"
+        | "nth-last-of-type"
+        | "is"
+        | "where"
+        | "not"
+        | "has"
+        | "matches"
+        | "-webkit-any"
+        | "-moz-any"
+        | "dir"
+        | "lang"
+        | "state"
+        | "host-context" => has_arg,
+        // Functional OR non-functional
+        "host" => true,
+        // Non-functional standard pseudo-classes (must NOT take `(...)`)
+        "root"
+        | "scope"
+        | "empty"
+        | "first-child"
+        | "last-child"
+        | "only-child"
+        | "first-of-type"
+        | "last-of-type"
+        | "only-of-type"
+        | "defined"
+        | "read-only"
+        | "read-write"
+        | "link"
+        | "any-link"
+        | "local-link"
+        | "visited"
+        | "enabled"
+        | "disabled"
+        | "checked"
+        | "indeterminate"
+        | "default"
+        | "optional"
+        | "required"
+        | "valid"
+        | "invalid"
+        | "user-valid"
+        | "user-invalid"
+        | "in-range"
+        | "out-of-range"
+        | "placeholder-shown"
+        | "autofill"
+        | "-webkit-autofill"
+        | "blank"
+        | "open"
+        | "closed"
+        | "popover-open"
+        | "hover"
+        | "active"
+        | "focus"
+        | "focus-visible"
+        | "focus-within"
+        | "target"
+        | "target-within"
+        | "fullscreen"
+        | "modal"
+        | "picture-in-picture"
+        | "paused"
+        | "playing"
+        | "buffering"
+        | "stalled"
+        | "muted"
+        | "volume-locked"
+        | "seeking"
+        | "before"
+        | "after"
+        | "first-line"
+        | "first-letter" => !has_arg,
+        _ => false,
+    }
+}
+
+/// Validates a compound CSS selector chain per CSS Selectors 4:
+/// - Unrecognized pseudo-classes invalidate an unforgiving selector (`X763`, `X780`).
+/// - `:is()` and `:where()` are forgiving selector lists (always valid syntax even if one branch is invalid, `X757`).
+/// - `:not()` and `:has()` require every inner branch to be valid.
+fn is_selector_chain_valid(parts: &[(Option<SelCombinator>, String)]) -> bool {
+    if parts.is_empty() {
+        return false;
+    }
+    for (_, seg) in parts {
+        let s = seg.trim();
+        if s.is_empty() {
+            return false;
+        }
+        if s == HAS_ANCHOR_SENTINEL || s == "*" {
+            continue;
+        }
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'[' {
+                let Some(rel_end) = s[i + 1..].find(']') else {
+                    return false;
+                };
+                i = i + 1 + rel_end + 1;
+            } else if b == b':' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b':' {
+                    // `::pseudo-element`: syntactically valid (never matches DOM text)
+                    i += 1;
+                    let st = i;
+                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
+                        i += 1;
+                    }
+                    if i == st {
+                        return false;
+                    }
+                    if i < bytes.len() && bytes[i] == b'(' {
+                        let mut d = 1usize;
+                        i += 1;
+                        while i < bytes.len() && d > 0 {
+                            if bytes[i] == b'(' {
+                                d += 1;
+                            } else if bytes[i] == b')' {
+                                d -= 1;
+                            }
+                            i += 1;
+                        }
+                        if d != 0 {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
+                    i += 1;
+                }
+                let pname = unescape_css_ident(&s[st..i]).to_ascii_lowercase();
+                let mut arg: Option<&str> = None;
+                if i < bytes.len() && bytes[i] == b'(' {
+                    let astart = i + 1;
+                    let mut d = 1usize;
+                    i += 1;
+                    while i < bytes.len() && d > 0 {
+                        if bytes[i] == b'(' {
+                            d += 1;
+                        } else if bytes[i] == b')' {
+                            d -= 1;
+                        }
+                        i += 1;
+                    }
+                    if d != 0 {
+                        return false;
+                    }
+                    arg = Some(&s[astart..i - 1]);
+                }
+                if !is_valid_css_pseudo_name(&pname, arg.is_some()) {
+                    return false;
+                }
+                match pname.as_str() {
+                    "is" | "where" => {
+                        // Forgiving selector list (`X757`): invalid branches are dropped at match time.
+                    }
+                    "not" => {
+                        let Some(a) = arg else { return false };
+                        let brs = split_top_level_commas(a);
+                        if brs.is_empty()
+                            || !brs
+                                .iter()
+                                .all(|br| is_selector_chain_valid(&parse_compound_selector_chain(br)))
+                        {
+                            return false;
+                        }
+                    }
+                    "has" => {
+                        let Some(a) = arg else { return false };
+                        let brs = split_top_level_commas(a);
+                        if brs.is_empty() {
+                            return false;
+                        }
+                        for br in brs {
+                            let bt = br.trim();
+                            let rest = bt
+                                .strip_prefix('>')
+                                .or_else(|| bt.strip_prefix('+'))
+                                .or_else(|| bt.strip_prefix('~'))
+                                .unwrap_or(bt)
+                                .trim();
+                            if !is_selector_chain_valid(&parse_compound_selector_chain(rest)) {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    true
+}
 
 /// Splits `:nth-child(2n+1 of .foo)` into `("2n+1", Some(".foo"))` (CSS Selectors 4 `of S`).
 fn split_nth_of_clause(arg: &str) -> (&str, Option<&str>) {
@@ -7506,13 +8058,14 @@ fn matches_compound_selector_in_stack(
                         return false;
                     }
                 }
-                "is" | "where" => {
+                "is" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
                     let Some(a) = arg else {
                         return false;
                     };
+                    // Forgiving selector list (`X757`): ignore invalid branches rather than matching everything!
                     let any_branch = split_top_level_commas(a).iter().any(|br| {
                         let ch = parse_compound_selector_chain(br);
-                        !ch.is_empty()
+                        is_selector_chain_valid(&ch)
                             && matches_selector_chain_at(
                                 &ch,
                                 stack,
@@ -7531,7 +8084,7 @@ fn matches_compound_selector_in_stack(
                     if let Some(a) = arg {
                         let any_branch = split_top_level_commas(a).iter().any(|br| {
                             let ch = parse_compound_selector_chain(br);
-                            !ch.is_empty()
+                            is_selector_chain_valid(&ch)
                                 && matches_selector_chain_at(
                                     &ch,
                                     stack,
@@ -7555,7 +8108,116 @@ fn matches_compound_selector_in_stack(
                         return false;
                     }
                 }
-                "link" | "any-link" => {
+                "defined" => {
+                    // All standard HTML/SVG/MathML elements (tag without `-`) are `:defined` in Chrome (X781).
+                    if elem.tag_low.contains('-') {
+                        return false;
+                    }
+                }
+                "dir" => {
+                    // Inherited `dir` attribute (`ltr` default per HTML spec; closes X779 `:dir(rtl)` FP!).
+                    let Some(wanted) = arg.map(str::trim) else {
+                        return false;
+                    };
+                    let mut eff_dir = "ltr";
+                    for k in (0..=elem_idx).rev() {
+                        if let Some((_, dv)) = stack[k].attrs.iter().find(|(ak, _)| ak == "dir") {
+                            let dlow = dv.trim().to_ascii_lowercase();
+                            if dlow == "rtl" {
+                                eff_dir = "rtl";
+                                break;
+                            } else if dlow == "ltr" {
+                                eff_dir = "ltr";
+                                break;
+                            }
+                        }
+                    }
+                    if !wanted.eq_ignore_ascii_case(eff_dir) {
+                        return false;
+                    }
+                }
+                "lang" => {
+                    let Some(wanted_list) = arg else {
+                        return false;
+                    };
+                    let mut eff_lang: Option<&str> = None;
+                    for k in (0..=elem_idx).rev() {
+                        if let Some((_, lv)) = stack[k]
+                            .attrs
+                            .iter()
+                            .find(|(ak, _)| ak == "lang" || ak == "xml:lang")
+                        {
+                            let lt = lv.trim();
+                            if !lt.is_empty() {
+                                eff_lang = Some(lt);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(el_lang) = eff_lang.map(str::to_ascii_lowercase) else {
+                        return false;
+                    };
+                    let ok = split_top_level_commas(wanted_list).iter().any(|w| {
+                        let wl = w.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+                        !wl.is_empty() && (el_lang == wl || el_lang.starts_with(&format!("{wl}-")))
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+                "read-only" | "read-write" => {
+                    let mut editable = false;
+                    if matches!(elem.tag_low.as_str(), "input" | "textarea")
+                        && !elem.attrs.iter().any(|(k, _)| k == "readonly" || k == "disabled")
+                    {
+                        editable = true;
+                    } else {
+                        for k in (0..=elem_idx).rev() {
+                            if let Some((_, cv)) =
+                                stack[k].attrs.iter().find(|(ak, _)| ak == "contenteditable")
+                            {
+                                let cl = cv.trim().to_ascii_lowercase();
+                                editable = cl.is_empty() || cl == "true" || cl == "plaintext-only";
+                                break;
+                            }
+                        }
+                    }
+                    if (pname == "read-only" && editable) || (pname == "read-write" && !editable) {
+                        return false;
+                    }
+                }
+                "open" => {
+                    if !elem.attrs.iter().any(|(k, _)| k == "open") {
+                        return false;
+                    }
+                }
+                "closed" => {
+                    if !matches!(elem.tag_low.as_str(), "details" | "dialog")
+                        || elem.attrs.iter().any(|(k, _)| k == "open")
+                    {
+                        return false;
+                    }
+                }
+                "optional" => {
+                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea")
+                        || elem.attrs.iter().any(|(k, _)| k == "required")
+                    {
+                        return false;
+                    }
+                }
+                "required" => {
+                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea")
+                        || !elem.attrs.iter().any(|(k, _)| k == "required")
+                    {
+                        return false;
+                    }
+                }
+                "valid" | "in-range" => {
+                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea" | "form") {
+                        return false;
+                    }
+                }
+                "link" | "any-link" | "local-link" => {
                     let has_href = elem.attrs.iter().any(|(k, _)| k == "href");
                     if !(matches!(elem.tag_low.as_str(), "a" | "area") && has_href) {
                         return false;
@@ -7576,46 +8238,8 @@ fn matches_compound_selector_in_stack(
                         return false;
                     }
                 }
-                // Known interactive / dynamic / pseudo-element states that never match in static render (X648)
-                "hover"
-                | "active"
-                | "focus"
-                | "focus-visible"
-                | "focus-within"
-                | "visited"
-                | "target"
-                | "target-within"
-                | "fullscreen"
-                | "modal"
-                | "picture-in-picture"
-                | "popover-open"
-                | "autofill"
-                | "user-valid"
-                | "user-invalid"
-                | "invalid"
-                | "out-of-range"
-                | "indeterminate"
-                | "placeholder-shown"
-                | "blank"
-                | "default"
-                | "paused"
-                | "playing"
-                | "buffering"
-                | "stalled"
-                | "muted"
-                | "volume-locked"
-                | "seeking"
-                | "before"
-                | "after"
-                | "first-line"
-                | "first-letter" => return false,
-                // Genuinely unknown/unimplemented pseudo-class: fail-closed on hiding rules (Round 31 §4),
-                // and never rescue hidden text on non-hiding rules!
-                _ => {
-                    if !rule_is_hiding {
-                        return false;
-                    }
-                }
+                // Interactive / dynamic / pseudo-element / unrecognized pseudo-classes never match in Chrome 159 static render (X648, X757, X763, X780).
+                _ => return false,
             }
             matched_any = true;
         } else {
@@ -7810,6 +8434,26 @@ fn matches_css_rule(rule: &CssStyleRule, stack: &[ElemMatchInfo]) -> bool {
         return false;
     }
     let last = stack.len() - 1;
+    // Check all enclosing `@container` queries against STRICT ancestors `stack[..last]` (X725, X804, X808, X809):
+    // - Size queries require an ancestor with `is_size_container == true` (self-only container-type X809 fails!).
+    // - Pure `style(...)` queries work on any ancestor without `container-type` (X804!).
+    // - Named container queries require an ancestor whose `container_names` includes the requested name (X808!).
+    for cq in &rule.container_queries {
+        if last == 0 {
+            return false;
+        }
+        let has_matching_ancestor = stack[..last].iter().any(|anc| {
+            let size_ok = !cq.needs_size_container || anc.is_size_container;
+            let name_ok = cq
+                .name
+                .as_ref()
+                .is_none_or(|req| anc.container_names.iter().any(|an| an == req));
+            size_ok && name_ok
+        });
+        if !has_matching_ancestor {
+            return false;
+        }
+    }
     if let Some(ref sroot) = rule.scope_root {
         // Find nearest matching `@scope` root `r <= last` not crossed by `scope_limit` (X533)
         let mut found_root: Option<usize> = None;
@@ -7959,8 +8603,8 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
             None,
             None,
             None,
+            &[],
             None,
-            has_any_container,
             true,
             &kf,
             &mut layer_names,
@@ -9061,6 +9705,8 @@ fn build_elem_match_info(
         sibling_count: sibling_meta.1,
         of_type_idx_1based: sibling_meta.2,
         of_type_total: sibling_meta.3,
+        is_size_container: false,
+        container_names: Vec::new(),
     }
 }
 
@@ -9133,6 +9779,14 @@ fn walk_dom_snapshot(
                 svg_idx,
                 elem_stack,
             );
+            if pushed_stack {
+                if let Some(top) = elem_stack.last_mut() {
+                    top.is_size_container = eval.container_type_size == Some(true);
+                    if let Some(ref cns) = eval.container_names {
+                        top.container_names = cns.clone();
+                    }
+                }
+            }
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             let cancelled_3d = state.preserved_3d_mat.is_some()
                 && eval.transform_hides_alone
@@ -9465,6 +10119,14 @@ fn render_dom_node_markdown_inner(
                 svg_idx,
                 elem_stack,
             );
+            if pushed_stack {
+                if let Some(top) = elem_stack.last_mut() {
+                    top.is_size_container = eval.container_type_size == Some(true);
+                    if let Some(ref cns) = eval.container_names {
+                        top.container_names = cns.clone();
+                    }
+                }
+            }
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none {
                 return;
@@ -9819,6 +10481,14 @@ fn render_dom_node_plain(
                 svg_idx,
                 elem_stack,
             );
+            if pushed_stack {
+                if let Some(top) = elem_stack.last_mut() {
+                    top.is_size_container = eval.container_type_size == Some(true);
+                    if let Some(ref cns) = eval.container_names {
+                        top.container_names = cns.clone();
+                    }
+                }
+            }
             let next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if next_state.display_none || is_dom_preserved_non_rendered_html(ns, &local_low) {
                 elem_stack.truncate(prev_len);

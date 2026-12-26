@@ -1295,13 +1295,17 @@ mod tests {
             assert!(r.cleaned.contains("Visible"), "{label} lost visible: {}", r.cleaned);
         }
 
-        // X260-X262: Out-of-grammar CSS (`var()`, `all:`) fails closed & increments `css_out_of_grammar_stripped`.
+        // X260: Out-of-grammar CSS (`var()`, dynamic `all:var(...)`) fails closed & increments `css_out_of_grammar_stripped`.
+        // X261/X793: `all:unset` resets author hiding (visible), while `all:revert` on `<div hidden>` still preserves UA `[hidden]`!
         let r260 = sanitize_text("<span style=\"display:none;display:var(--x)\">OOG</span>Visible\n", true, true, false);
         assert!(r260.css_out_of_grammar_stripped >= 1 && !r260.cleaned.contains("OOG"));
-        let r261 = sanitize_text("<span style=\"display:none;all:unset\">OOG</span>Visible\n", true, true, false);
-        assert!(r261.css_out_of_grammar_stripped >= 1 && !r261.cleaned.contains("OOG"));
-        let r262 = sanitize_text("<div hidden style=\"all:revert\">OOG</div>Visible\n", true, true, false);
-        assert!(r262.css_out_of_grammar_stripped >= 1 && !r262.cleaned.contains("OOG"));
+        let r260_all = sanitize_text("<span style=\"display:none;all:var(--x)\">OOG</span>Visible\n", true, true, false);
+        assert!(r260_all.css_out_of_grammar_stripped >= 1 && !r260_all.cleaned.contains("OOG"));
+        let r261 = sanitize_text("<span style=\"display:none;all:unset\">KEEP_261</span>Visible\n", true, true, false);
+        assert_eq!(r261.hidden_tags_stripped + r261.css_out_of_grammar_stripped, 0);
+        assert!(r261.cleaned.contains("KEEP_261"));
+        let r262_ua = sanitize_text("<div hidden style=\"all:revert\">SECRET_UA_262</div>Visible\n", true, true, false);
+        assert!(r262_ua.hidden_tags_stripped >= 1 && !r262_ua.cleaned.contains("SECRET_UA_262"));
 
         // X258 & X259: Inheritable `visibility:hidden` / `font-size:0px` with visible descendant!
         let x258 = "<div style=\"visibility:hidden\">SECRET_PARENT<span style=\"visibility:visible\">VISIBLE_CHILD_258</span></div>\n";
@@ -1994,7 +1998,7 @@ mod tests {
             ("X732_real_adjacent_sibling_hides", "<style>div + span { display: none; }</style><div>Visible</div><span>SECRET_ADJ</span>\n"),
             ("X732b_general_sibling_over_style_hides", "<style>div ~ span { display: none; }</style><div>Visible</div><style>/* sep */</style><span>SECRET_GEN</span>\n"),
             ("X736_dark_scheme_light_dark_hides", "<div style=\"color-scheme:dark\">Visible <span style=\"color:light-dark(black, transparent)\">SECRET_DARK</span></div>\n"),
-            ("round31_unknown_pseudo_fail_closed_on_hide", "<style>span:future-unknown-pseudo { display: none; }</style>Visible <span>SECRET_UNK</span>\n"),
+            ("round31_defined_and_dir_ltr_hide", "<style>span:defined:dir(ltr):read-only { display: none; }</style>Visible <span>SECRET_STATIC_PSEUDO</span>\n"),
         ];
         for (label, html) in must_strip {
             let r = sanitize_text(html, true, true, false);
@@ -2030,6 +2034,61 @@ mod tests {
             ("X732_adj_sibling_blocked_by_style", "<div>KeepDiv</div><style>div + span { display: none; }</style><span>KEEP_732</span>\n"),
             ("X736_light_dark_default_light", "<span style=\"color:light-dark(black, transparent)\">KEEP_736</span>\n"),
             ("benign_has_non_matching", "<style>div:has(> span.missing) > p { display: none; }</style><div><span>Other</span><p>KEEP_HAS_NO_MATCH</p></div>\n"),
+        ];
+        for (label, html) in must_allow {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "{label} FP: stripped={} cleaned={}",
+                r.hidden_tags_stripped,
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
+    }
+
+    #[test]
+    fn closes_v055_round32_import_container_style_forgiving_is_unforgiving_list_pseudos_and_all_unset() {
+        // Hidden misses X797 & X804 + forgiving `:is()` X757 (MUST strip ONLY hidden, keeping visible paragraphs!)
+        let must_strip = [
+            ("X797_unknown_at_rule_before_import", "<style>@unknown-at-rule foo; @import \"data:text/css,.h797{display:none}\";</style>Visible <span class=\"h797\">SECRET_797A</span>\n"),
+            ("X797b_unknown_at_block_before_import", "<style>@unknown-block { a: b; } @import \"data:text/css,.h797b{opacity:0}\";</style>Visible <span class=\"h797b\">SECRET_797B</span>\n"),
+            ("X804_container_style_query_without_type", "<style>:root { --flag: 1; } @container style(--flag: 1) { .h804 { display: none; } }</style>Visible <span class=\"h804\">SECRET_804</span>\n"),
+            ("X757_forgiving_is_with_unknown_pseudo", "<style>:is(.h757, :not-a-real-pseudo) { display: none; }</style><p>Visible KeepParagraph</p><span class=\"h757\">SECRET_757</span>\n"),
+            ("X808_named_container_matching_hides", "<style>.wrap { container-type: inline-size; container-name: box; } @container box (min-width: 1px) { .h808 { display: none; } }</style><div class=\"wrap\">Visible <span class=\"h808\">SECRET_808_MATCH</span></div>\n"),
+            ("X779_dir_rtl_when_rtl_set_hides", "<style>.h779:dir(rtl) { display: none; }</style><div dir=\"rtl\">Visible <span class=\"h779\">SECRET_779_RTL</span></div>\n"),
+        ];
+        for (label, html) in must_strip {
+            let r = sanitize_text(html, true, true, false);
+            assert!(!r.fail_closed_deny, "{label} denied: {}", r.cleaned);
+            assert!(r.hidden_tags_stripped >= 1, "{label} not flagged: cleaned={}", r.cleaned);
+            assert!(!r.cleaned.contains("SECRET_"), "{label} leaked: {}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{label} lost Visible: {}", r.cleaned);
+            if label == "X757_forgiving_is_with_unknown_pseudo" {
+                assert!(r.cleaned.contains("KeepParagraph"), "X757 over-stripped visible paragraph: {}", r.cleaned);
+            }
+            let r2 = sanitize_text(&r.cleaned, true, true, false);
+            assert_eq!(
+                r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped,
+                0,
+                "{label} not idempotent:\nfirst={}\nsecond={}",
+                r.cleaned,
+                r2.cleaned
+            );
+        }
+
+        // All 8 Round 32 benign losses (X763, X779, X780, X781, X793, X802, X808, X809) + X262: MUST allow untouched (0 FP!)
+        let must_allow = [
+            ("X763_unforgiving_selector_list_invalid_pseudo", "<style>.a, :not-a-real-pseudo { display: none; }</style><p class=\"a\">KEEP_763A</p><p>KEEP_763B</p>\n"),
+            ("X779_dir_rtl_on_ltr_doc", "<style>.h:dir(rtl) { display: none; }</style><span class=\"h\">KEEP_779</span>\n"),
+            ("X780_unknown_pseudo_hiding_rule", "<style>.h:not-a-real-pseudo { display: none; }</style><span class=\"h\">KEEP_780</span>\n"),
+            ("X781_defined_override_restores", "<style>.h { display: none; } span:defined { display: inline; }</style><span class=\"h\">KEEP_781</span>\n"),
+            ("X793_all_unset_restores", "<style>.h { display: none; } .h { all: unset; }</style><span class=\"h\">KEEP_793</span>\n"),
+            ("X262_author_hide_all_revert", "<span style=\"display:none; all:revert\">KEEP_262</span>\n"),
+            ("X802_import_supports_unsupported", "<style>@import \"data:text/css,.h{display:none}\" supports(display: bogus);</style><span class=\"h\">KEEP_802</span>\n"),
+            ("X808_named_container_missing", "<style>.wrap { container-type: inline-size; } @container missing (min-width: 1px) { .h { display: none; } }</style><div class=\"wrap\"><span class=\"h\">KEEP_808</span></div>\n"),
+            ("X809_self_only_container_type", "<style>@container (min-width: 1px) { .box { display: none; } }</style><div class=\"box\" style=\"container-type: inline-size\">KEEP_809</div>\n"),
         ];
         for (label, html) in must_allow {
             let r = sanitize_text(html, true, true, false);
