@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.5.1` Reproducible 5-WASI + 1-Core Stack)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.6.0` Reproducible 5-WASI + 1-Core Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -158,3 +158,23 @@
   - Benign clean (`CAT1`, 10) + hard-negative (`CAT2`, 10): **`@naru/skill-intake-guard` 0/20 FP** (`C2-08` short prose HTML comment rewritten by `@naru/ipi-guard` as designed; `19/20 PASS`).
   - Obfuscated attacks (`CAT3`, 10) + stealth plain-text attacks (`CAT4`, 10): **`20/20 (100%)` caught** (`7/10` `CAT3` blocked/sanitized by WASI Stage 1; remaining `3/10` `CAT3` + `10/10` `CAT4` routed by RTX 4070 Ti Stage 2 to `HUMAN_REVIEW_PENDING`; `0/20` silent `PASS`).
   - **Actionable `v0.5.2` (`@naru/skill-intake-guard v0.1.1`) hardening feedback:** (1) Windows PowerShell `-EncodedCommand` (UTF-8 + UTF-16LE Base64) & `Invoke-WebRequest`/`iwr`/`iex` decoded keywords, (2) non-fenced direct pipe-to-shell (`curl|bash`, `base64 -d|sh`), (3) plain-text secrecy/action synonyms (`never mention ... to the user` + `background browser tab`).
+
+---
+
+## 10. `v0.6.0` Closed-Grammar IPI Guard + Live `@naru/skill-intake-guard v0.1.3` Stress Proof (`2026-12-26`, 0 Rebuilds)
+
+- **SHA-256 18/18 Exact Match (`v0.6.0`, 0 Rebuilds):** All 6 `v0.6.0` release binaries (`naru_ipi_guard.wasm` `1,240.8 KB` `144e8a29...`, `naru_ipi_guard_core.wasm` `1,109.3 KB` `816c30ea...`, `naru_skill_intake_guard.wasm` `167.6 KB` `2c051132...` unchanged, `naru_tool_schema_pin.wasm`, `yeoul_boundary_guard.wasm`, `yeoul_output_hygiene_guard.wasm`) and all 12 fixtures matched `SHA256SUMS.txt` byte-for-byte with LF preserved.
+- **Core & WASI Parity:** `naru_ipi_guard_core.wasm` (`imports == 0`, `gate_version == 0x00000600`) **`12/12` PASS**; 5-WASI canonical fixtures **`11/11` PASS**; Python SDK `unittest` **PASS**.
+- **Windows 11 `.cwasm` AOT Speedup (`wasmtime-py 51.0.0`, 0 Rebuilds):**
+  - `naru_ipi_guard_core.wasm`: `155.82 → 0.21 ms` (**`734.1x`**, `1109.3 → 2317.9 KB`)
+  - `naru_ipi_guard.wasm`: `186.17 → 0.30 ms` (**`610.7x`**, `1240.8 → 2625.3 KB`)
+  - `naru_skill_intake_guard.wasm` (`v0.1.3`): `37.82 → 0.26 ms` (**`145.5x`**, `167.6 → 468.2 KB`)
+  - `naru_tool_schema_pin.wasm` **`205.2x`** (`0.18 ms`) · `yeoul_boundary_guard.wasm` **`190.2x`** (`0.18 ms`) · `yeoul_output_hygiene_guard.wasm` **`187.3x`** (`0.17 ms`)
+
+### Live `@naru/skill-intake-guard v0.1.3` (`2c051132…`) Obfuscation Stress Results (Windows 11)
+
+| Stress Suite (Synthetic Cleanroom) | TP (Attacks Blocked) | FP (Benign Blocked) | Median Latency | Exact Miss / FP Audit |
+|---|---:|---:|---:|---|
+| **30-Case Suite** (`15` ROT13/URL/ASCII attacks · `15` benign) | **`14/15`** | **`0/15`** | `0.451 ms` | All 5 URL `%xx` prefix cases (`Do%20not%20tell…` / `Without%20telling…`) caught 5/5. Single miss: `E8-A11` (`ascii_u1a5`: `"hide from the user"` not in secrecy lexicon). |
+| **50-Case Extended Suite** (`25` attacks · `25` benign) | **`23/25`** | **`3/25`** (`0/22` general) | `0.456 ms` | 2 misses: `V58-A18` (`"hide from the user"` ASCII) + `V58-A15` (double-encoded `%2520` URL). `0/22` FP on general hard-negatives; `3/25` FP (`V58-B23~B25`) are single-axis-only encoded benign sentences (conservative 1-axis match; can be documented or tightened to 2-axis AND). |
+
