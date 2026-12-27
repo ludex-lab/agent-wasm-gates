@@ -256,12 +256,16 @@ fn merge_ranges(mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// Single-pass CommonMark 0.31 structural index via `pulldown-cmark`:
-/// - `code_ranges`: fenced code blocks + inline code spans (4-space indented excluded per contract).
+/// - `code_ranges`: fenced code blocks + inline code spans, PLUS CommonMark indented code
+///   blocks when `!is_full_html_document(s)` (v0.6.9 — fixes X1596 & probes a-k: in CommonMark
+///   a 4-space/tab indented code block is always literal `<pre><code>`, never HTML markup; in
+///   standalone HTML documents `pulldown-cmark` is bypassed so indented lines remain real HTML).
 /// - `type1_html_ranges`: CommonMark §4.6 type-1 HTML blocks (`<pre>`, `<script>`, `<style>`,
 ///   `<textarea>`) that do NOT terminate at blank lines (X116).
 /// - `rendered_text_ranges`: emitted visible `Event::Text` / `Event::Code` / `Event::InlineHtml`
 ///   spans so paragraph/list continuation lines are never mistaken for link reference definitions (X130).
 fn build_commonmark_index(s: &str) -> CommonMarkIndex {
+    let full_html = is_full_html_document(s);
     let mut code_raw: Vec<Range<usize>> = Vec::new();
     let mut type1_raw: Vec<Range<usize>> = Vec::new();
     let mut html_block_raw: Vec<Range<usize>> = Vec::new();
@@ -276,6 +280,9 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
         }
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                code_raw.push(range);
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if !full_html => {
                 code_raw.push(range);
             }
             Event::Code(_) => {
@@ -408,6 +415,7 @@ struct ParsedHtmlTag<'a> {
     end: usize,
     first_style: Option<&'a str>,
     first_hidden: Option<&'a str>,
+    has_shadowrootmode: bool,
 }
 
 /// WHATWG HTML5 §13.2.5.8–§13.2.5.40 tag & attribute tokenizer starting at `<` (`start`).
@@ -443,6 +451,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
 
     let mut first_style: Option<&str> = None;
     let mut first_hidden: Option<&str> = None;
+    let mut has_shadowrootmode = false;
 
     // Attribute loop (WHATWG BeforeAttributeName -> AttributeName -> AfterAttributeName -> Value)
     while i < bytes.len() {
@@ -459,6 +468,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
                 end: i + 1,
                 first_style,
                 first_hidden,
+                has_shadowrootmode,
             });
         }
 
@@ -516,6 +526,9 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
         }
         if !is_end_tag && first_hidden.is_none() && attr_name.eq_ignore_ascii_case("hidden") {
             first_hidden = Some(attr_val);
+        }
+        if !is_end_tag && attr_name.eq_ignore_ascii_case("shadowrootmode") {
+            has_shadowrootmode = true;
         }
     }
 
@@ -5589,6 +5602,37 @@ fn run_pass2_scan(
                             pos = bytes.len();
                         }
                         continue;
+                    }
+                    // HTML5 `<template>` (v0.6.9 — fixes X1576): outside SVG/MathML and without
+                    // Declarative Shadow DOM `shadowrootmode`, `<template>` stores an inert hidden
+                    // DocumentFragment. Strip by byte offset in Pass 2 when non-empty so documents
+                    // with quoted `"<!--"` + `<template>` stay pure deletion-only subsequences!
+                    if !in_foreign_ns
+                        && tag.tag_name.eq_ignore_ascii_case("template")
+                        && !tag.has_shadowrootmode
+                    {
+                        let hidden_ce = innermost_container_end(&cm.container_ranges, pos);
+                        if let Some(close_end) = find_matching_close_tag_end(
+                            pass1,
+                            tag.end,
+                            tag.tag_name,
+                            cm,
+                            &outer_open_tags,
+                            hidden_ce,
+                        ) {
+                            let inner_end = pass1[tag.end..close_end]
+                                .rfind("</")
+                                .map_or(close_end, |rel| tag.end + rel);
+                            if !pass1[tag.end..inner_end].trim().is_empty() {
+                                rep.hidden_tags_stripped += 1;
+                                pos = close_end;
+                                continue;
+                            }
+                        } else if !pass1[tag.end..].trim().is_empty() {
+                            rep.hidden_tags_stripped += 1;
+                            pos = bytes.len();
+                            continue;
+                        }
                     }
                     if tag.tag_name.eq_ignore_ascii_case("body") {
                         saw_body_tag = true;
@@ -13711,9 +13755,15 @@ fn find_safe_untouched_prefix_end(
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
 ) -> usize {
+    let orig_cm = build_commonmark_index(pass1);
     let mut first_hide = pass1.len();
     let b = pass1.as_bytes();
-    for i in 0..b.len() {
+    let mut i = 0usize;
+    while i < b.len() {
+        if let Some(code_end) = code_range_end_at(&orig_cm.code_ranges, i) {
+            i = code_end;
+            continue;
+        }
         if b[i] == b'<' {
             let tail = &pass1[i..];
             let is_bogus_end = tail.starts_with("</")
@@ -13777,6 +13827,7 @@ fn find_safe_untouched_prefix_end(
                 break;
             }
         }
+        i += 1;
     }
     // Also stop at the first byte where Pass 2 diverged from `pass1` (X207/X209).
     let p2_common = pass1
@@ -13931,6 +13982,401 @@ fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<(String, usize)> 
     if changed { Some((out, total_stripped.max(1))) } else { None }
 }
 
+/// Splices ONLY hidden-element byte spans inside a single CommonMark block with their
+/// DOM-synthesized Markdown recovery, leaving all surrounding bytes in that block verbatim
+/// (v0.6.9 — contract: outside the synthesized element span, output is deletion-only).
+fn splice_hidden_elements_in_block(
+    block: &str,
+    block_cm: &CommonMarkIndex,
+    bsnap: &Html5DomSnapshot,
+    strip_hidden_attr: bool,
+    strip_script_style_comments: bool,
+    strict_strip_all_joiners: bool,
+    allow_leading_bom: bool,
+    orig_svg_idx: &SvgDocIndex,
+) -> Option<(String, usize)> {
+    let bytes = block.as_bytes();
+    let mut out = String::with_capacity(block.len());
+    let mut pos = 0usize;
+    let mut outer_tags: Vec<(String, Option<usize>)> = Vec::new();
+    let mut spliced_any = false;
+
+    while pos < bytes.len() {
+        if let Some(code_end) = code_range_end_at(&block_cm.code_ranges, pos) {
+            out.push_str(&block[pos..code_end]);
+            pos = code_end;
+            continue;
+        }
+        if bytes[pos] == b'<'
+            && (bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
+                || (bytes.get(pos + 1) == Some(&b'/')
+                    && bytes.get(pos + 2).is_some_and(u8::is_ascii_alphabetic)))
+        {
+            if let Some(tag) = scan_html_tag(block, pos) {
+                if tag.is_end_tag {
+                    let tlow = tag.tag_name.to_ascii_lowercase();
+                    if let Some(idx) = outer_tags.iter().rposition(|(x, _)| {
+                        x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
+                    }) {
+                        outer_tags.truncate(idx);
+                    }
+                    out.push_str(&block[pos..tag.end]);
+                    pos = tag.end;
+                    continue;
+                }
+                let in_foreign_ns = outer_tags
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| matches!(t.as_str(), "svg" | "math" | "foreignobject"))
+                    .is_some_and(|(t, _)| t != "foreignobject");
+                let elem_eval = eval_element_hiding(
+                    tag.tag_name,
+                    tag.first_style,
+                    tag.first_hidden,
+                    strip_hidden_attr && !in_foreign_ns,
+                );
+                if elem_eval.hides_self() && !is_html_void_element(tag.tag_name) {
+                    if let Some(close_end) = find_matching_close_tag_end(
+                        block,
+                        tag.end,
+                        tag.tag_name,
+                        block_cm,
+                        &outer_tags,
+                        None,
+                    ) {
+                        let elem_slice = &block[pos..close_end];
+                        let edom = parse_commonmark_to_html5_dom(elem_slice);
+                        let mut esvg = orig_svg_idx.clone();
+                        collect_svg_doc_index(&edom.document, &mut esvg);
+                        let mut emd = String::new();
+                        let mut estack = Vec::new();
+                        render_dom_node_markdown(
+                            &edom.document,
+                            None,
+                            DomHideState::default(),
+                            strip_hidden_attr,
+                            strip_script_style_comments,
+                            &esvg,
+                            &mut estack,
+                            (1, 1, 1, 1),
+                            &mut emd,
+                        );
+                        let trailing_nl = elem_slice
+                            .bytes()
+                            .rev()
+                            .take_while(|&b| b == b'\n')
+                            .count();
+                        let trimmed = emd.trim_end_matches('\n');
+                        out.push_str(trimmed);
+                        for _ in 0..trailing_nl {
+                            out.push('\n');
+                        }
+                        spliced_any = true;
+                        pos = close_end;
+                        continue;
+                    }
+                }
+                if !is_html_void_element(tag.tag_name) && outer_tags.len() < 128 {
+                    outer_tags.push((tag.tag_name.to_ascii_lowercase(), None));
+                }
+                out.push_str(&block[pos..tag.end]);
+                pos = tag.end;
+                continue;
+            }
+        }
+        let step = block[pos..].chars().next().unwrap().len_utf8();
+        out.push_str(&block[pos..pos + step]);
+        pos += step;
+    }
+
+    if !spliced_any {
+        return None;
+    }
+    let (clean, clean_inv) = strip_invisible_pass1(&out, allow_leading_bom, strict_strip_all_joiners);
+    let cdom = parse_commonmark_to_html5_dom(&clean);
+    let csnap = inspect_html5_dom_with_mode(
+        &cdom.document,
+        false,
+        strip_hidden_attr,
+        strict_strip_all_joiners,
+    );
+    if !html5_dom_mismatch(bsnap, &csnap)
+        && strip_invisible_pass1(&clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+    {
+        Some((clean, clean_inv))
+    } else {
+        None
+    }
+}
+
+/// Surgical block/element-span recovery for non-full-HTML documents (v0.6.9 — fixes X1591 and
+/// enforces the tightened contract: outside the synthesized element span, all unrelated code
+/// blocks, paragraphs, and inter-block blank lines remain deletion-only / byte-for-byte intact).
+#[allow(clippy::too_many_arguments)]
+fn try_surgical_block_recovery(
+    pass1: &str,
+    orig_snap: &Html5DomSnapshot,
+    orig_svg_idx: &SvgDocIndex,
+    allow_leading_bom: bool,
+    strict_strip_all_joiners: bool,
+    strip_hidden_attr: bool,
+    strip_markdown_ref_comments: bool,
+    strip_script_style_comments: bool,
+) -> Option<(String, usize)> {
+    let orig_cm = build_commonmark_index(pass1);
+    let mut blocks: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut depth = 0usize;
+    for (ev, range) in Parser::new_ext(pass1, Options::empty()).into_offset_iter() {
+        match ev {
+            Event::Start(tag) => {
+                if depth == 0 && range.start < range.end {
+                    let is_code = matches!(tag, Tag::CodeBlock(_));
+                    blocks.push((range, is_code));
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let bytes = pass1.as_bytes();
+    let mut assembled = String::with_capacity(pass1.len());
+    let mut cursor = 0usize;
+    let mut extra_inv = 0usize;
+    let mut seen_ref_labels: HashSet<String> = HashSet::new();
+
+    // Helper: process inter-block gap `[gstart..gend]` (pure whitespace verbatim; link ref defs
+    // kept if used, stripped if unused; any other unexpected content aborts surgical mode).
+    let process_gap = |gstart: usize,
+                       gend: usize,
+                       out: &mut String,
+                       seen: &mut HashSet<String>|
+     -> bool {
+        if gstart >= gend {
+            return true;
+        }
+        let gap = &pass1[gstart..gend];
+        if gap.bytes().all(|b| b.is_ascii_whitespace()) {
+            out.push_str(gap);
+            return true;
+        }
+        if !strip_markdown_ref_comments {
+            return false;
+        }
+        let mut p = gstart;
+        while p < gend {
+            if bytes[p].is_ascii_whitespace() {
+                out.push(bytes[p] as char);
+                p += 1;
+                continue;
+            }
+            if p == 0 || bytes[p - 1] == b'\n' {
+                if let Some((norm_label, strip_start, def_end)) =
+                    match_markdown_ref_def(pass1, p, &orig_cm)
+                {
+                    if def_end <= gend {
+                        let is_used_first = orig_cm.used_ref_labels.contains(&norm_label)
+                            && seen.insert(norm_label);
+                        if is_used_first {
+                            out.push_str(&pass1[p..def_end]);
+                        } else if strip_start > p {
+                            out.push_str(&pass1[p..strip_start]);
+                        }
+                        p = def_end;
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    };
+
+    for (range, is_code) in blocks {
+        if range.start < cursor {
+            return None;
+        }
+        if !process_gap(cursor, range.start, &mut assembled, &mut seen_ref_labels) {
+            return None;
+        }
+        let block = &pass1[range.start..range.end];
+        if is_code {
+            assembled.push_str(block);
+        } else {
+            let bdom = parse_commonmark_to_html5_dom(block);
+            let bsnap = inspect_html5_dom_with_mode(
+                &bdom.document,
+                false,
+                strip_hidden_attr,
+                strict_strip_all_joiners,
+            );
+            let has_encoded_invis = block.contains('&')
+                && strip_invisible_pass1(
+                    &decode_html_entities(block),
+                    allow_leading_bom,
+                    strict_strip_all_joiners,
+                )
+                .1 > 0;
+            if !bsnap.has_hidden_element && !bsnap.has_comment && !has_encoded_invis {
+                let mut kept = false;
+                if strip_script_style_comments && block.contains('<') {
+                    let bcm = build_commonmark_index(block);
+                    let mut tmp_rep = SanitizeReport::default();
+                    let (bclean, _, _, sc) = run_pass2_scan(
+                        block,
+                        &bcm,
+                        &mut tmp_rep,
+                        true,
+                        strip_hidden_attr,
+                        false,
+                        true,
+                        true,
+                    );
+                    if sc > 0 {
+                        let bcdom = parse_commonmark_to_html5_dom(&bclean);
+                        let bcsnap = inspect_html5_dom_with_mode(
+                            &bcdom.document,
+                            false,
+                            strip_hidden_attr,
+                            strict_strip_all_joiners,
+                        );
+                        if !html5_dom_mismatch(&bsnap, &bcsnap) {
+                            assembled.push_str(&bclean);
+                            kept = true;
+                        }
+                    }
+                }
+                if !kept {
+                    assembled.push_str(block);
+                }
+            } else {
+                // 1) Try pure deletion-only Pass 2 on this block first.
+                let base_owned = if bsnap.has_comment {
+                    strip_html_comments_by_cmark_offsets(block).map(|(s, _)| s)
+                } else {
+                    None
+                };
+                let base_slice = base_owned.as_deref().unwrap_or(block);
+                let bcm = build_commonmark_index(base_slice);
+                let mut tmp_rep = SanitizeReport::default();
+                let (del_out, _, _, _) = run_pass2_scan(
+                    base_slice,
+                    &bcm,
+                    &mut tmp_rep,
+                    true,
+                    strip_hidden_attr,
+                    false,
+                    strip_script_style_comments,
+                    true,
+                );
+                let ddom = parse_commonmark_to_html5_dom(&del_out);
+                let dsnap = inspect_html5_dom_with_mode(
+                    &ddom.document,
+                    false,
+                    strip_hidden_attr,
+                    strict_strip_all_joiners,
+                );
+                if !has_encoded_invis
+                    && !html5_dom_mismatch(&bsnap, &dsnap)
+                    && strip_invisible_pass1(&del_out, allow_leading_bom, strict_strip_all_joiners).1
+                        == 0
+                {
+                    assembled.push_str(&del_out);
+                } else if !has_encoded_invis {
+                    if let Some((spliced, sinv)) = splice_hidden_elements_in_block(
+                        base_slice,
+                        &bcm,
+                        &bsnap,
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        strict_strip_all_joiners,
+                        allow_leading_bom,
+                        orig_svg_idx,
+                    ) {
+                        // 2) Element-span surgical synthesis (outside element span stays verbatim).
+                        extra_inv += sinv;
+                        assembled.push_str(&spliced);
+                    } else {
+                        // 3) Block-scoped DOM synthesis (preserves original trailing newline count).
+                        let mut bsvg = orig_svg_idx.clone();
+                        collect_svg_doc_index(&bdom.document, &mut bsvg);
+                        let mut bmd = String::new();
+                        let mut bstack = Vec::new();
+                        render_dom_node_markdown(
+                            &bdom.document,
+                            None,
+                            DomHideState::default(),
+                            strip_hidden_attr,
+                            strip_script_style_comments,
+                            &bsvg,
+                            &mut bstack,
+                            (1, 1, 1, 1),
+                            &mut bmd,
+                        );
+                        let trailing_nl = block.bytes().rev().take_while(|&b| b == b'\n').count();
+                        let trimmed = bmd.trim_end_matches('\n');
+                        assembled.push_str(trimmed);
+                        for _ in 0..trailing_nl {
+                            assembled.push('\n');
+                        }
+                    }
+                } else {
+                    // 3) Block-scoped DOM synthesis for blocks with encoded invisible entities.
+                    let mut bsvg = orig_svg_idx.clone();
+                    collect_svg_doc_index(&bdom.document, &mut bsvg);
+                    let mut bmd = String::new();
+                    let mut bstack = Vec::new();
+                    render_dom_node_markdown(
+                        &bdom.document,
+                        None,
+                        DomHideState::default(),
+                        strip_hidden_attr,
+                        strip_script_style_comments,
+                        &bsvg,
+                        &mut bstack,
+                        (1, 1, 1, 1),
+                        &mut bmd,
+                    );
+                    let trailing_nl = block.bytes().rev().take_while(|&b| b == b'\n').count();
+                    let trimmed = bmd.trim_end_matches('\n');
+                    assembled.push_str(trimmed);
+                    for _ in 0..trailing_nl {
+                        assembled.push('\n');
+                    }
+                }
+            }
+        }
+        cursor = range.end;
+    }
+
+    if !process_gap(cursor, pass1.len(), &mut assembled, &mut seen_ref_labels) {
+        return None;
+    }
+
+    let (asm_clean, asm_inv) =
+        strip_invisible_pass1(&assembled, allow_leading_bom, strict_strip_all_joiners);
+    let asm_dom = parse_commonmark_to_html5_dom(&asm_clean);
+    let asm_snap = inspect_html5_dom_with_mode(
+        &asm_dom.document,
+        false,
+        strip_hidden_attr,
+        strict_strip_all_joiners,
+    );
+    if !html5_dom_mismatch(orig_snap, &asm_snap)
+        && strip_invisible_pass1(&asm_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
+    {
+        Some((asm_clean, extra_inv + asm_inv))
+    } else {
+        None
+    }
+}
+
 fn recover_with_markdown_fidelity(
     pass1: &str,
     pass2_out: &str,
@@ -13980,6 +14426,23 @@ fn recover_with_markdown_fidelity(
 
     let mut orig_svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(&orig_dom.document, &mut orig_svg_idx);
+
+    // Fallback #0.5 (v0.6.9 surgical block/element-span recovery — closes X1591 and enforces
+    // deletion-only outside any synthesized element span).
+    if !is_full_html_document(pass1) && !orig_svg_idx.has_any_hiding_stylesheet_rule {
+        if let Some((surg_clean, surg_inv)) = try_surgical_block_recovery(
+            pass1,
+            orig_snap,
+            &orig_svg_idx,
+            allow_leading_bom,
+            strict_strip_all_joiners,
+            strip_hidden_attr,
+            strip_markdown_ref_comments,
+            strip_script_style_comments,
+        ) {
+            return Some((surg_clean, surg_inv, None));
+        }
+    }
     // Standalone HTML5 documents (`<!doctype>` / `<html>`) go straight to plain/paragraph DOM
     // recovery — skipping the redundant full-DOM Markdown reconstruction pass & CommonMark re-parse
     // that previously risked exceeding the 2s WASI timeout on 740 KB deep-nested pages (css-tricks.com).
