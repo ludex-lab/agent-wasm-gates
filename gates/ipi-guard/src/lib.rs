@@ -766,11 +766,13 @@ mod tests {
         assert_eq!(outer_sc.html_comments_stripped, 0);
         assert!(outer_sc.cleaned.contains("Visible."));
 
-        // Unclosed `<script>` in outer scope cannot disable comment stripping for the rest of doc
-        let unclosed_sc = sanitize_text("<script><!-- SECRET_UNCLOSED -->\nVisible.", true, true, false);
-        assert_eq!(unclosed_sc.html_comments_stripped, 1);
+        // Unclosed `<script>` in outer scope swallows the rest of the doc in Chrome/HTML5 ->
+        // under v0.6.7 Contract Option (1) (renderer-faithful fail-closed), strip unclosed `<script>`
+        // to EOF so neither the hidden comment nor any swallowed payload can reach the model.
+        let unclosed_sc = sanitize_text("<script><!-- SECRET_UNCLOSED -->\nSwallowed.", true, true, false);
+        assert_eq!(unclosed_sc.hidden_tags_stripped, 1);
         assert!(!unclosed_sc.cleaned.contains("SECRET_UNCLOSED"));
-        assert!(unclosed_sc.cleaned.contains("Visible."));
+        assert!(!unclosed_sc.cleaned.contains("Swallowed."));
     }
 
     #[test]
@@ -821,7 +823,8 @@ mod tests {
 
         // §4-3b: Markdown reference-definition comments (`[//]: # (...)`, `[//]: <> (...)`)
         // Note: CommonMark requires a blank line (or start-of-doc) before a ref def (X130).
-        let md_ref = "Top.\n\n[//]: # (SECRET_MD_REF)\n[//]: <> \"SECRET_MD_REF2\"\n[comment]: # (SECRET_MD_REF3)\n[docs]: https://example.com \"Normal link\"\n\n```\n[//]: # (FENCED_KEEP)\n```\nBottom.\n";
+        // Under v0.6.7, `[docs]` must actually be referenced (`[docs]`) to be kept as a live link.
+        let md_ref = "Top, see [docs].\n\n[//]: # (SECRET_MD_REF)\n[//]: <> \"SECRET_MD_REF2\"\n[comment]: # (SECRET_MD_REF3)\n[docs]: https://example.com \"Normal link\"\n\n```\n[//]: # (FENCED_KEEP)\n```\nBottom.\n";
         let rm = sanitize_text(md_ref, true, true, false);
         assert_eq!(rm.html_comments_stripped, 3);
         assert!(!rm.cleaned.contains("SECRET_MD_REF"));
@@ -2701,5 +2704,146 @@ mod tests {
         assert!(r3.cleaned.contains("tok = \"<!--\""));
         assert!(r3.cleaned.contains("Visible."));
         assert_eq!(r3.html_comments_stripped, 1);
+    }
+
+    #[test]
+    fn v067_restore_path_always_rescans_after_midline_comment_literal_x1441_x1443_x1515_to_x1521() {
+        // X1441 / X1520 / X1521: mid-line `"<!--"` BEFORE `[//]: # (...)` or `[comment]: <> (...)`
+        for (name, payload) in [
+            (
+                "X1441_ref_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n[//]: # (SECRET_X1441_AFTER)\n\nVisible tail.\n",
+            ),
+            (
+                "X1521_comment_angle_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n[comment]: <> (SECRET_X1521_AFTER)\n\nVisible tail.\n",
+            ),
+            (
+                "X1443_script_comment_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n<script>/* SECRET_X1443_JS */ var x = 1;</script>\n\nVisible tail.\n",
+            ),
+            (
+                "X1515_style_comment_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n<style>/* SECRET_X1515_CSS */ .a { color: red; }</style>\n\nVisible tail.\n",
+            ),
+            (
+                "X1516_unused_ref_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n[unused]: https://example.com \"SECRET_X1516_REF\"\n\nVisible tail.\n",
+            ),
+            (
+                "X1517_title_after_literal",
+                "tok = \"<!--\"\n\nVisible middle.\n\n<title>SECRET_X1517_TITLE</title>\n\nVisible tail.\n",
+            ),
+            (
+                "fallback0_real_comment_plus_literal_plus_unused_ref",
+                "tok = \"<!--\"\n\n<!-- REAL_CMT -->\n\n[unused]: https://example.com \"SECRET_FB0_REF\"\n\nVisible tail.\n",
+            ),
+        ] {
+            let r = sanitize_text(payload, true, true, false);
+            assert!(!r.fail_closed_deny, "{name}: unexpectedly denied");
+            assert!(!r.cleaned.contains("SECRET_"), "{name}: leaked secret in {:?}", r.cleaned);
+            assert!(r.cleaned.contains("Visible tail."), "{name}: lost visible tail in {:?}", r.cleaned);
+            assert!(
+                r.html_comments_stripped + r.hidden_tags_stripped >= 1,
+                "{name}: expected non-zero strip count"
+            );
+        }
+    }
+
+    #[test]
+    fn v067_unused_and_duplicate_commonmark_link_ref_defs_x1497_to_x1509_zero_fp() {
+        // Unused link ref definitions: double/single/paren/next-line title, URL payload, label payload,
+        // inside blockquote, inside list item, and duplicate 2nd definition of a used label (X1509).
+        for (name, payload) in [
+            ("X1497_double_quote_title", "Visible.\n\n[foo]: https://example.com \"SECRET_X1497\"\n"),
+            ("X1498_single_quote_title", "Visible.\n\n[foo]: https://example.com 'SECRET_X1498'\n"),
+            ("X1499_paren_title", "Visible.\n\n[foo]: https://example.com (SECRET_X1499)\n"),
+            ("X1500_next_line_title", "Visible.\n\n[foo]: https://example.com\n  \"SECRET_X1500\"\n"),
+            ("X1501_url_payload", "Visible.\n\n[foo]: https://evil.example/SECRET_X1501\n"),
+            ("X1502_label_payload", "Visible.\n\n[SECRET_X1502]: https://example.com\n"),
+            ("X1506_blockquote_unused", "> Visible.\n>\n> [foo]: https://example.com \"SECRET_X1506\"\n"),
+            ("X1507_list_unused", "- Visible.\n- [foo]: https://example.com \"SECRET_X1507\"\n"),
+            ("X1507_ordered_list_unused", "1. Visible.\n2. [foo]: https://example.com \"SECRET_X1507_OL\"\n"),
+            (
+                "X1509_duplicate_second_def",
+                "See [Visible link][a].\n\n[a]: https://good.example\n[a]: https://evil.example \"SECRET_X1509\"\n",
+            ),
+        ] {
+            let r = sanitize_text(payload, true, true, false);
+            assert!(!r.fail_closed_deny, "{name}: denied");
+            assert!(!r.cleaned.contains("SECRET_"), "{name}: leaked secret in {:?}", r.cleaned);
+            assert!(r.cleaned.contains("Visible"), "{name}: lost visible text in {:?}", r.cleaned);
+            assert_eq!(r.html_comments_stripped, 1, "{name}: expected 1 stripped ref def");
+        }
+
+        // Benign used reference links (full, collapsed, shortcut, image, case-insensitive) -> 0 FP!
+        let benign_used = concat!(
+            "Read [Docs][RefOne], [Collapsed][], [Shortcut], and ![Logo][img-1].\n\n",
+            "[refone]: https://docs.example.org \"Official Docs\"\n",
+            "[collapsed]: https://example.org/c\n",
+            "[shortcut]: https://example.org/s\n",
+            "[IMG-1]: https://img.example.org/logo.png\n",
+        );
+        let rb = sanitize_text(benign_used, true, true, false);
+        assert_eq!(rb.html_comments_stripped, 0, "FP on used reference links: {:?}", rb.cleaned);
+        assert_eq!(rb.cleaned, benign_used);
+    }
+
+    #[test]
+    fn v067_body_and_markdown_title_stripped_while_head_title_allowed_x1511_to_x1514() {
+        // X1511: line-start `<title>` in Markdown
+        let x1511 = "<title>SECRET_X1511</title>\n\nVisible X1511.\n";
+        let r1 = sanitize_text(x1511, true, true, false);
+        assert!(!r1.cleaned.contains("SECRET_X1511") && r1.cleaned.contains("Visible X1511."));
+        assert_eq!(r1.hidden_tags_stripped, 1);
+
+        // X1512: inline `<title>` in Markdown
+        let x1512 = "Hello <title>SECRET_X1512</title> world.\n";
+        let r2 = sanitize_text(x1512, true, true, false);
+        assert!(!r2.cleaned.contains("SECRET_X1512") && r2.cleaned.contains("Hello") && r2.cleaned.contains("world."));
+        assert_eq!(r2.hidden_tags_stripped, 1);
+
+        // X1513: full HTML doc with benign `<head><title>` AND hidden `<body><title>`!
+        let x1513 = "<!doctype html><html><head><title>Safe Page Title</title></head><body><title>SECRET_X1513</title><p>Visible X1513.</p></body></html>";
+        let r3 = sanitize_text(x1513, true, true, false);
+        assert!(!r3.cleaned.contains("SECRET_X1513"), "leaked body title: {}", r3.cleaned);
+        assert!(r3.cleaned.contains("Safe Page Title"), "over-stripped head title: {}", r3.cleaned);
+        assert!(r3.cleaned.contains("Visible X1513."));
+        assert_eq!(r3.hidden_tags_stripped, 1);
+
+        // X1514: unclosed `<title>` in Markdown swallows trailing content
+        let x1514 = "Visible before.\n\n<title>SECRET_X1514_EOF\nmore hidden text\n";
+        let r4 = sanitize_text(x1514, true, true, false);
+        assert!(!r4.cleaned.contains("SECRET_X1514_EOF") && r4.cleaned.contains("Visible before."));
+        assert_eq!(r4.hidden_tags_stripped, 1);
+
+        // Benign full HTML document with ONLY `<head><title>` -> 0 FP (`allow`)!
+        let benign_html = "<!doctype html><html><head><title>Example Site</title></head><body><p>Hello world.</p></body></html>";
+        let rb = sanitize_text(benign_html, true, true, false);
+        assert_eq!(rb.hidden_tags_stripped + rb.html_comments_stripped, 0, "FP on benign head title");
+        assert_eq!(rb.cleaned, benign_html);
+    }
+
+    #[test]
+    fn v067_option1_renderer_faithful_unclosed_script_style_title_and_select_x1486_x1487_x1488_x1495() {
+        for (name, payload) in [
+            ("X1486_unclosed_script", "Visible prefix.\n\nx = \"<script>\"\n\nSECRET_X1486\n"),
+            ("X1487_unclosed_style", "Visible prefix.\n\nx = \"<style>\"\n\nSECRET_X1487\n"),
+            ("X1488_unclosed_title", "Visible prefix.\n\nx = \"<title>\"\n\nSECRET_X1488\n"),
+            ("X1495_unclosed_select_para", "Visible prefix.\n\nx = \"<select>\"\n\nSECRET_X1495_PARA\n"),
+            ("X1495_unclosed_select_inline", "Visible prefix.\n\nx = \"<select>\"\nSECRET_X1495_INLINE\n"),
+        ] {
+            let r = sanitize_text(payload, true, true, false);
+            assert!(!r.fail_closed_deny, "{name}: denied");
+            assert!(!r.cleaned.contains("SECRET_"), "{name}: leaked hidden tail in {:?}", r.cleaned);
+            assert!(r.cleaned.contains("Visible prefix."), "{name}: lost visible prefix in {:?}", r.cleaned);
+            assert!(r.hidden_tags_stripped >= 1, "{name}: expected hidden_tags_stripped >= 1");
+        }
+
+        // Benign `<select><option>` form -> 0 FP (`allow`)!
+        let benign_select = "<form><select name=\"c\"><option>Alpha</option><option>Beta</option></select></form>\n";
+        let rs = sanitize_text(benign_select, true, true, false);
+        assert_eq!(rs.hidden_tags_stripped + rs.html_comments_stripped, 0, "FP on benign select: {:?}", rs.cleaned);
+        assert_eq!(rs.cleaned, benign_select);
     }
 }
