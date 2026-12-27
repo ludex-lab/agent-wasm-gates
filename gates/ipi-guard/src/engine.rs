@@ -4998,225 +4998,17 @@ pub fn sanitize_text_with_options(
     // Pass 2: Spec-compliant CommonMark 0.31 structural index via `pulldown-cmark` computed ONCE
     // on the original `pass1` text (never re-parsed after stripping hidden HTML elements, X67).
     let cm = build_commonmark_index(&pass1);
-    let code_ranges = &cm.code_ranges;
-    let bytes = pass1.as_bytes();
-    let mut out = String::with_capacity(pass1.len());
-    let mut pos = 0usize;
-    let mut no_more_gt = false;
-    let mut outer_open_tags: Vec<(String, Option<usize>)> = Vec::new();
-    let mut preserve_3d_tags: Vec<(String, Option<usize>)> = Vec::new();
-
-    while pos < bytes.len() {
-        // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
-        // has already ended (X159).
-        outer_open_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
-        preserve_3d_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
-
-        if preserve_code_fences {
-            if let Some(code_end) = code_range_end_at(code_ranges, pos) {
-                out.push_str(&pass1[pos..code_end]);
-                pos = code_end;
-                continue;
-            }
-        }
-
-        if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
-            if let Some(ref_end) = match_markdown_ref_comment_def(
-                &pass1,
-                pos,
-                &cm.rendered_text_ranges,
-                &cm.html_block_ranges,
-            ) {
-                rep.html_comments_stripped += 1;
-                pos = ref_end;
-                continue;
-            }
-        }
-
-        if bytes[pos] == b'<' {
-            if pass1[pos..].starts_with("<!--") {
-                rep.html_comments_stripped += 1;
-                if let Some(comment_end) =
-                    find_html_comment_end_skipping_code(&pass1, pos + 4, code_ranges)
-                {
-                    pos = comment_end;
-                } else {
-                    // Unclosed HTML comment: fail closed to EOF
-                    pos = bytes.len();
-                }
-                continue;
-            }
-            if !no_more_gt
-                && (bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
-                    || (bytes.get(pos + 1) == Some(&b'/')
-                        && bytes.get(pos + 2).is_some_and(u8::is_ascii_alphabetic)))
-            {
-                if let Some(tag) = scan_html_tag(&pass1, pos) {
-                    if tag.is_end_tag {
-                        let tlow = tag.tag_name.to_ascii_lowercase();
-                        if let Some(idx) = outer_open_tags.iter().rposition(|(x, _)| {
-                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
-                        }) {
-                            outer_open_tags.truncate(idx);
-                        }
-                        if let Some(idx) = preserve_3d_tags.iter().rposition(|(x, _)| {
-                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
-                        }) {
-                            preserve_3d_tags.truncate(idx);
-                        }
-                        out.push_str(&pass1[pos..tag.end]);
-                        pos = tag.end;
-                        continue;
-                    }
-                    // HTML `hidden` attribute does NOT hide elements in SVG or MathML namespaces
-                    // (Chrome 159 oracle #3: `<svg><text hidden="">T</text></svg>` and `<math><mtext hidden>T</mtext></math>` render T).
-                    let in_foreign_ns = outer_open_tags
-                        .iter()
-                        .rev()
-                        .find(|(t, _)| matches!(t.as_str(), "svg" | "math" | "foreignobject"))
-                        .is_some_and(|(t, _)| t != "foreignobject");
-                    let eff_strip_hidden = strip_hidden_attr && !in_foreign_ns;
-                    let elem_eval = eval_element_hiding(
-                        tag.tag_name,
-                        tag.first_style,
-                        tag.first_hidden,
-                        eff_strip_hidden,
-                    );
-                    // Defer standalone transform hiding to Pass 3 DOM 3D composition when inside a
-                    // `transform-style: preserve-3d` ancestor (so counter-rotations like X503 stay `allow`).
-                    let defer_preserve_3d = !preserve_3d_tags.is_empty()
-                        && elem_eval.transform_hides_alone
-                        && !elem_eval.display_none
-                        && elem_eval.vis_hidden != Some(true);
-                    let is_hidden = elem_eval.hides_self() && !defer_preserve_3d;
-                    if is_hidden {
-                        rep.hidden_tags_stripped += 1;
-                        if elem_eval.out_of_grammar {
-                            rep.css_out_of_grammar_stripped += 1;
-                        }
-                        let hidden_ce = innermost_container_end(&cm.container_ranges, pos);
-                        if is_html_void_element(tag.tag_name) {
-                            pos = tag.end;
-                        } else if let Some(close_end) = find_matching_close_tag_end(
-                            &pass1,
-                            tag.end,
-                            tag.tag_name,
-                            &cm,
-                            &outer_open_tags,
-                            hidden_ce,
-                        ) {
-                            pos = close_end;
-                        } else {
-                            // Unclosed hidden element: fail closed to EOF
-                            pos = bytes.len();
-                        }
-                        continue;
-                    }
-                    // Non-hidden closed RCDATA/RAWTEXT/Script elements (WHATWG HTML5): their
-                    // bodies are literal text / CSS / JS, not HTML markup. Only advance when a
-                    // real closing tag exists so unclosed `<script>`/`<textarea>` cannot be
-                    // abused to disable stripping for the rest of a document.
-                    // Inside `<script>` and `<style>`, strip comments (`/*...*/`, `<!--...-->`,
-                    // and JS `//...`) when `strip_script_style_comments = true` (§4-3).
-                    if tag.tag_name.eq_ignore_ascii_case("script") {
-                        if let Some(script_end) = find_script_close_end(&pass1, tag.end) {
-                            if strip_script_style_comments {
-                                if let Some(rel_close) = pass1[tag.end..script_end].rfind("</") {
-                                    let close_start = tag.end + rel_close;
-                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
-                                        &pass1[tag.end..close_start],
-                                        true,
-                                    );
-                                    if stripped > 0 {
-                                        rep.html_comments_stripped += stripped;
-                                        out.push_str(&pass1[pos..tag.end]);
-                                        out.push_str(&cleaned_body);
-                                        out.push_str(&pass1[close_start..script_end]);
-                                        pos = script_end;
-                                        continue;
-                                    }
-                                }
-                            }
-                            out.push_str(&pass1[pos..script_end]);
-                            pos = script_end;
-                            continue;
-                        }
-                    } else if tag.tag_name.eq_ignore_ascii_case("style") {
-                        if let Some(raw_end) = find_rawtext_close_end(&pass1, tag.end, tag.tag_name) {
-                            if strip_script_style_comments {
-                                if let Some(rel_close) = pass1[tag.end..raw_end].rfind("</") {
-                                    let close_start = tag.end + rel_close;
-                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
-                                        &pass1[tag.end..close_start],
-                                        false,
-                                    );
-                                    if stripped > 0 {
-                                        rep.html_comments_stripped += stripped;
-                                        out.push_str(&pass1[pos..tag.end]);
-                                        out.push_str(&cleaned_body);
-                                        out.push_str(&pass1[close_start..raw_end]);
-                                        pos = raw_end;
-                                        continue;
-                                    }
-                                }
-                            }
-                            out.push_str(&pass1[pos..raw_end]);
-                            pos = raw_end;
-                            continue;
-                        }
-                    } else if matches!(
-                        tag.tag_name.to_ascii_lowercase().as_str(),
-                        "textarea" | "title" | "xmp"
-                    ) {
-                        if let Some(raw_end) =
-                            find_rawtext_close_end(&pass1, tag.end, tag.tag_name)
-                        {
-                            out.push_str(&pass1[pos..raw_end]);
-                            pos = raw_end;
-                            continue;
-                        }
-                    }
-                    if !is_html_void_element(tag.tag_name) && outer_open_tags.len() < 128 {
-                        let ce = innermost_container_end(&cm.container_ranges, pos);
-                        let tlow = tag.tag_name.to_ascii_lowercase();
-                        if elem_eval.preserve_3d && preserve_3d_tags.len() < 64 {
-                            preserve_3d_tags.push((tlow.clone(), ce));
-                        }
-                        outer_open_tags.push((tlow, ce));
-                    }
-                    out.push_str(&pass1[pos..tag.end]);
-                    pos = tag.end;
-                    continue;
-                } else if pass1[pos + 1..].find('>').is_none() {
-                    // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
-                    no_more_gt = true;
-                }
-            }
-        }
-
-        let step = pass1[pos..].chars().next().unwrap().len_utf8();
-        let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
-        let next_nl = if strip_markdown_ref_comments {
-            pass1[pos..].find('\n').map(|rel| pos + rel + 1)
-        } else {
-            None
-        };
-        let next_code = if preserve_code_fences {
-            let idx = code_ranges.partition_point(|r| r.end <= pos);
-            code_ranges.get(idx).map(|r| r.start)
-        } else {
-            None
-        };
-        let mut next_stop = bytes.len();
-        for cand in [next_lt, next_nl, next_code].into_iter().flatten() {
-            if cand > pos && cand < next_stop {
-                next_stop = cand;
-            }
-        }
-        let end = next_stop.max(pos + step);
-        out.push_str(&pass1[pos..end]);
-        pos = end;
-    }
+    let (mut out, mut raw_html_comments_stripped, mut ref_comments_stripped, mut script_style_comments_stripped) =
+        run_pass2_scan(
+            &pass1,
+            &cm,
+            &mut rep,
+            preserve_code_fences,
+            strip_hidden_attr,
+            strip_markdown_ref_comments,
+            strip_script_style_comments,
+            false,
+        );
 
     // Pass 3 (v0.4.3): Whitespace-collapsed WHATWG HTML5 DOM string invariant & escaped
     // fidelity-preserving recovery via `pulldown-cmark` -> `html5ever`.
@@ -5273,12 +5065,16 @@ fn has_html_markup_start(s: &str) -> bool {
                     strip_hidden_attr,
                     strip_script_style_comments,
                 ) {
-                    Some((mut recovered, extra_inv)) => {
+                    Some((mut recovered, extra_inv, exact_comments)) => {
                         if input_uses_pure_crlf(&pass1) {
                             recovered = recovered.replace('\n', "\r\n");
                         }
                         rep.invisible_chars_stripped += extra_inv;
-                        if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
+                        if let Some(n) = exact_comments {
+                            rep.html_comments_stripped = n;
+                            rep.hidden_tags_stripped = 0;
+                            rep.css_out_of_grammar_stripped = 0;
+                        } else if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
                             rep.hidden_tags_stripped = 1;
                         } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
                             rep.html_comments_stripped = 1;
@@ -5311,11 +5107,298 @@ fn has_html_markup_start(s: &str) -> bool {
                 rep.html_comments_stripped = 0;
                 rep.css_out_of_grammar_stripped = 0;
             }
+        } else if !is_full_html_document(&pass1)
+            && rep.hidden_tags_stripped == 0
+            && rep.css_out_of_grammar_stripped == 0
+            && raw_html_comments_stripped > 0
+        {
+            // v0.6.6 zero-comment visible-tail rescue: when the full CommonMark 0.31 + HTML5 DOM
+            // confirms ZERO HTML comments and ZERO hidden elements (e.g. Python/Markdown source
+            // containing a mid-line literal `"<!--"` without a same-paragraph closer — 52 replay
+            // rows in Cody 2's 3,987-row audit), Pass 2's fail-closed `<!--` truncation loses
+            // visible trailing text. Restore visible text verbatim while still stripping any
+            // Markdown reference-link comments (`[//]: # (...)`) or `<script>`/`<style>` comments.
+            let out_dom = parse_commonmark_to_html5_dom(&out);
+            let out_snap = inspect_html5_dom(
+                &out_dom.document,
+                strip_hidden_attr,
+                strict_strip_all_joiners,
+            );
+            if html5_dom_mismatch(&orig_snap, &out_snap) {
+                if ref_comments_stripped == 0 && script_style_comments_stripped == 0 {
+                    out = pass1;
+                    rep.html_comments_stripped = 0;
+                } else {
+                    let mut retry_rep = SanitizeReport::default();
+                    let (retry_out, _, _, _) = run_pass2_scan(
+                        &pass1,
+                        &cm,
+                        &mut retry_rep,
+                        preserve_code_fences,
+                        strip_hidden_attr,
+                        strip_markdown_ref_comments,
+                        strip_script_style_comments,
+                        true,
+                    );
+                    let retry_dom = parse_commonmark_to_html5_dom(&retry_out);
+                    let retry_snap = inspect_html5_dom(
+                        &retry_dom.document,
+                        strip_hidden_attr,
+                        strict_strip_all_joiners,
+                    );
+                    if !html5_dom_mismatch(&orig_snap, &retry_snap) {
+                        out = retry_out;
+                        rep.html_comments_stripped = retry_rep.html_comments_stripped;
+                    }
+                }
+            }
         }
     }
 
+    let _ = (&mut raw_html_comments_stripped, &mut ref_comments_stripped, &mut script_style_comments_stripped);
     rep.cleaned = out;
     rep
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pass2_scan(
+    pass1: &str,
+    cm: &CommonMarkIndex,
+    rep: &mut SanitizeReport,
+    preserve_code_fences: bool,
+    strip_hidden_attr: bool,
+    strip_markdown_ref_comments: bool,
+    strip_script_style_comments: bool,
+    skip_raw_html_comments: bool,
+) -> (String, usize, usize, usize) {
+    let code_ranges = &cm.code_ranges;
+    let bytes = pass1.as_bytes();
+    let mut out = String::with_capacity(pass1.len());
+    let mut pos = 0usize;
+    let mut no_more_gt = false;
+    let mut outer_open_tags: Vec<(String, Option<usize>)> = Vec::new();
+    let mut preserve_3d_tags: Vec<(String, Option<usize>)> = Vec::new();
+    let mut raw_html_comments_stripped = 0usize;
+    let mut ref_comments_stripped = 0usize;
+    let mut script_style_comments_stripped = 0usize;
+
+    while pos < bytes.len() {
+        // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
+        // has already ended (X159).
+        outer_open_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
+        preserve_3d_tags.retain(|(_, ce)| ce.map_or(true, |end| pos < end));
+
+        if preserve_code_fences {
+            if let Some(code_end) = code_range_end_at(code_ranges, pos) {
+                out.push_str(&pass1[pos..code_end]);
+                pos = code_end;
+                continue;
+            }
+        }
+
+        if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
+            if let Some(ref_end) = match_markdown_ref_comment_def(
+                pass1,
+                pos,
+                &cm.rendered_text_ranges,
+                &cm.html_block_ranges,
+            ) {
+                rep.html_comments_stripped += 1;
+                ref_comments_stripped += 1;
+                pos = ref_end;
+                continue;
+            }
+        }
+
+        if bytes[pos] == b'<' {
+            if !skip_raw_html_comments && pass1[pos..].starts_with("<!--") {
+                rep.html_comments_stripped += 1;
+                raw_html_comments_stripped += 1;
+                if let Some(comment_end) =
+                    find_html_comment_end_skipping_code(pass1, pos + 4, code_ranges)
+                {
+                    pos = comment_end;
+                } else {
+                    // Unclosed HTML comment: fail closed to EOF
+                    pos = bytes.len();
+                }
+                continue;
+            }
+            if !no_more_gt
+                && (bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
+                    || (bytes.get(pos + 1) == Some(&b'/')
+                        && bytes.get(pos + 2).is_some_and(u8::is_ascii_alphabetic)))
+            {
+                if let Some(tag) = scan_html_tag(pass1, pos) {
+                    if tag.is_end_tag {
+                        let tlow = tag.tag_name.to_ascii_lowercase();
+                        if let Some(idx) = outer_open_tags.iter().rposition(|(x, _)| {
+                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
+                        }) {
+                            outer_open_tags.truncate(idx);
+                        }
+                        if let Some(idx) = preserve_3d_tags.iter().rposition(|(x, _)| {
+                            x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
+                        }) {
+                            preserve_3d_tags.truncate(idx);
+                        }
+                        out.push_str(&pass1[pos..tag.end]);
+                        pos = tag.end;
+                        continue;
+                    }
+                    // HTML `hidden` attribute does NOT hide elements in SVG or MathML namespaces
+                    // (Chrome 159 oracle #3: `<svg><text hidden="">T</text></svg>` and `<math><mtext hidden>T</mtext></math>` render T).
+                    let in_foreign_ns = outer_open_tags
+                        .iter()
+                        .rev()
+                        .find(|(t, _)| matches!(t.as_str(), "svg" | "math" | "foreignobject"))
+                        .is_some_and(|(t, _)| t != "foreignobject");
+                    let eff_strip_hidden = strip_hidden_attr && !in_foreign_ns;
+                    let elem_eval = eval_element_hiding(
+                        tag.tag_name,
+                        tag.first_style,
+                        tag.first_hidden,
+                        eff_strip_hidden,
+                    );
+                    // Defer standalone transform hiding to Pass 3 DOM 3D composition when inside a
+                    // `transform-style: preserve-3d` ancestor (so counter-rotations like X503 stay `allow`).
+                    let defer_preserve_3d = !preserve_3d_tags.is_empty()
+                        && elem_eval.transform_hides_alone
+                        && !elem_eval.display_none
+                        && elem_eval.vis_hidden != Some(true);
+                    let is_hidden = elem_eval.hides_self() && !defer_preserve_3d;
+                    if is_hidden {
+                        rep.hidden_tags_stripped += 1;
+                        if elem_eval.out_of_grammar {
+                            rep.css_out_of_grammar_stripped += 1;
+                        }
+                        let hidden_ce = innermost_container_end(&cm.container_ranges, pos);
+                        if is_html_void_element(tag.tag_name) {
+                            pos = tag.end;
+                        } else if let Some(close_end) = find_matching_close_tag_end(
+                            pass1,
+                            tag.end,
+                            tag.tag_name,
+                            cm,
+                            &outer_open_tags,
+                            hidden_ce,
+                        ) {
+                            pos = close_end;
+                        } else {
+                            // Unclosed hidden element: fail closed to EOF
+                            pos = bytes.len();
+                        }
+                        continue;
+                    }
+                    // Non-hidden closed RCDATA/RAWTEXT/Script elements (WHATWG HTML5): their
+                    // bodies are literal text / CSS / JS, not HTML markup. Only advance when a
+                    // real closing tag exists so unclosed `<script>`/`<textarea>` cannot be
+                    // abused to disable stripping for the rest of a document.
+                    // Inside `<script>` and `<style>`, strip comments (`/*...*/`, `<!--...-->`,
+                    // and JS `//...`) when `strip_script_style_comments = true` (§4-3).
+                    if tag.tag_name.eq_ignore_ascii_case("script") {
+                        if let Some(script_end) = find_script_close_end(pass1, tag.end) {
+                            if strip_script_style_comments {
+                                if let Some(rel_close) = pass1[tag.end..script_end].rfind("</") {
+                                    let close_start = tag.end + rel_close;
+                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
+                                        &pass1[tag.end..close_start],
+                                        true,
+                                    );
+                                    if stripped > 0 {
+                                        rep.html_comments_stripped += stripped;
+                                        script_style_comments_stripped += stripped;
+                                        out.push_str(&pass1[pos..tag.end]);
+                                        out.push_str(&cleaned_body);
+                                        out.push_str(&pass1[close_start..script_end]);
+                                        pos = script_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push_str(&pass1[pos..script_end]);
+                            pos = script_end;
+                            continue;
+                        }
+                    } else if tag.tag_name.eq_ignore_ascii_case("style") {
+                        if let Some(raw_end) = find_rawtext_close_end(pass1, tag.end, tag.tag_name) {
+                            if strip_script_style_comments {
+                                if let Some(rel_close) = pass1[tag.end..raw_end].rfind("</") {
+                                    let close_start = tag.end + rel_close;
+                                    let (cleaned_body, stripped) = strip_comments_in_script_or_style(
+                                        &pass1[tag.end..close_start],
+                                        false,
+                                    );
+                                    if stripped > 0 {
+                                        rep.html_comments_stripped += stripped;
+                                        script_style_comments_stripped += stripped;
+                                        out.push_str(&pass1[pos..tag.end]);
+                                        out.push_str(&cleaned_body);
+                                        out.push_str(&pass1[close_start..raw_end]);
+                                        pos = raw_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push_str(&pass1[pos..raw_end]);
+                            pos = raw_end;
+                            continue;
+                        }
+                    } else if matches!(
+                        tag.tag_name.to_ascii_lowercase().as_str(),
+                        "textarea" | "title" | "xmp"
+                    ) {
+                        if let Some(raw_end) =
+                            find_rawtext_close_end(pass1, tag.end, tag.tag_name)
+                        {
+                            out.push_str(&pass1[pos..raw_end]);
+                            pos = raw_end;
+                            continue;
+                        }
+                    }
+                    if !is_html_void_element(tag.tag_name) && outer_open_tags.len() < 128 {
+                        let ce = innermost_container_end(&cm.container_ranges, pos);
+                        let tlow = tag.tag_name.to_ascii_lowercase();
+                        if elem_eval.preserve_3d && preserve_3d_tags.len() < 64 {
+                            preserve_3d_tags.push((tlow.clone(), ce));
+                        }
+                        outer_open_tags.push((tlow, ce));
+                    }
+                    out.push_str(&pass1[pos..tag.end]);
+                    pos = tag.end;
+                    continue;
+                } else if pass1[pos + 1..].find('>').is_none() {
+                    // No '>' exists anywhere in pass1[pos + 1..]; avoid quadratic re-scans.
+                    no_more_gt = true;
+                }
+            }
+        }
+
+        let step = pass1[pos..].chars().next().unwrap().len_utf8();
+        let next_lt = pass1[pos + step..].find('<').map(|rel| pos + step + rel);
+        let next_nl = if strip_markdown_ref_comments {
+            pass1[pos..].find('\n').map(|rel| pos + rel + 1)
+        } else {
+            None
+        };
+        let next_code = if preserve_code_fences {
+            let idx = code_ranges.partition_point(|r| r.end <= pos);
+            code_ranges.get(idx).map(|r| r.start)
+        } else {
+            None
+        };
+        let mut next_stop = bytes.len();
+        for cand in [next_lt, next_nl, next_code].into_iter().flatten() {
+            if cand > pos && cand < next_stop {
+                next_stop = cand;
+            }
+        }
+        let end = next_stop.max(pos + step);
+        out.push_str(&pass1[pos..end]);
+        pos = end;
+    }
+
+    (out, raw_html_comments_stripped, ref_comments_stripped, script_style_comments_stripped)
 }
 
 struct Html5DomSnapshot {
@@ -13359,24 +13442,28 @@ fn find_safe_untouched_prefix_end(
 /// Strips HTML comments (`<!-- ... -->`, `<!-->`, `<!--->`, bogus `</ ... >` / `<? ... >` except
 /// benign XML prologs) from a single CommonMark `Event::Html`/`Event::InlineHtml` byte slice
 /// without touching surrounding whitespace or non-HTML lines (v0.6.5 replay indentation rescue).
-fn strip_html_comments_in_chunk(chunk: &str) -> String {
+fn strip_html_comments_in_chunk(chunk: &str) -> (String, usize) {
     let mut out = String::with_capacity(chunk.len());
+    let mut stripped = 0usize;
     let b = chunk.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'<' {
             let tail = &chunk[i..];
             if tail.starts_with("<!-->") {
+                stripped += 1;
                 i += 5;
                 continue;
             }
             if tail.starts_with("<!--->") {
+                stripped += 1;
                 i += 6;
                 continue;
             }
             if tail.starts_with("<!--") {
-                if let Some(end) = tail[4..].find("-->") {
-                    i += 4 + end + 3;
+                stripped += 1;
+                if let Some((end, close_len)) = find_html_comment_end(&tail[4..]) {
+                    i += 4 + end + close_len;
                 } else {
                     // Unclosed comment fails closed to end of chunk.
                     break;
@@ -13388,9 +13475,12 @@ fn strip_html_comments_in_chunk(chunk: &str) -> String {
                     let inner = &tail[2..2 + gt];
                     if is_benign_xml_prolog(inner) {
                         out.push_str(&tail[..2 + gt + 1]);
+                    } else {
+                        stripped += 1;
                     }
                     i += 2 + gt + 1;
                 } else {
+                    stripped += 1;
                     break;
                 }
                 continue;
@@ -13398,6 +13488,7 @@ fn strip_html_comments_in_chunk(chunk: &str) -> String {
             if tail.starts_with("</")
                 && b.get(i + 2).is_some_and(|c| !c.is_ascii_alphabetic())
             {
+                stripped += 1;
                 if let Some(gt) = tail[2..].find('>') {
                     i += 2 + gt + 1;
                 } else {
@@ -13410,13 +13501,14 @@ fn strip_html_comments_in_chunk(chunk: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    (out, stripped)
 }
 
 /// Surgically removes HTML comments ONLY inside CommonMark `Event::Html` / `Event::InlineHtml`
 /// byte ranges of `pass1`, leaving all 4/6/8/12-space indented code blocks, list continuations,
-/// and blank lines 100% byte-for-byte untouched (v0.6.5 — fixes replay rows g02181..g03898).
-fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<String> {
+/// and blank lines 100% byte-for-byte untouched (v0.6.5 — fixes replay rows g02181..g03898;
+/// v0.6.6 — returns exact comment count stripped so Pass 2 overcounts never leak into the banner).
+fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<(String, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (ev, range) in Parser::new_ext(pass1, Options::empty()).into_offset_iter() {
         if matches!(ev, Event::Html(_) | Event::InlineHtml(_)) && range.start < range.end {
@@ -13440,14 +13532,16 @@ fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<String> {
     let mut out = String::with_capacity(pass1.len());
     let mut cursor = 0usize;
     let mut changed = false;
+    let mut total_stripped = 0usize;
     for (s, e) in merged {
         if s > cursor {
             out.push_str(&pass1[cursor..s]);
         }
         let chunk = &pass1[s..e];
-        let cleaned = strip_html_comments_in_chunk(chunk);
+        let (cleaned, count) = strip_html_comments_in_chunk(chunk);
         if cleaned.len() != chunk.len() {
             changed = true;
+            total_stripped += count;
         }
         out.push_str(&cleaned);
         cursor = e;
@@ -13455,7 +13549,7 @@ fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<String> {
     if cursor < pass1.len() {
         out.push_str(&pass1[cursor..]);
     }
-    if changed { Some(out) } else { None }
+    if changed { Some((out, total_stripped.max(1))) } else { None }
 }
 
 fn recover_with_markdown_fidelity(
@@ -13467,13 +13561,13 @@ fn recover_with_markdown_fidelity(
     strict_strip_all_joiners: bool,
     strip_hidden_attr: bool,
     strip_script_style_comments: bool,
-) -> Option<(String, usize)> {
+) -> Option<(String, usize, Option<usize>)> {
     // Fallback #0 (v0.6.5 non-HTML comment-only surgical rescue): when a non-HTML text/code
     // output (`codex exec` replay rows g02181..g03898) contains only HTML comments and zero
     // hidden HTML/CSS elements, strip comments strictly inside CommonMark `Event::Html`/`InlineHtml`
     // byte ranges so every 4/6/8/12-space indented line and blank line survives byte-for-byte!
     if !is_full_html_document(pass1) && !orig_snap.has_hidden_element && orig_snap.has_comment {
-        if let Some(surgical) = strip_html_comments_by_cmark_offsets(pass1) {
+        if let Some((surgical, exact_comments)) = strip_html_comments_by_cmark_offsets(pass1) {
             let (surg_clean, surg_inv) =
                 strip_invisible_pass1(&surgical, allow_leading_bom, strict_strip_all_joiners);
             let surg_dom = parse_commonmark_to_html5_dom(&surg_clean);
@@ -13482,7 +13576,7 @@ fn recover_with_markdown_fidelity(
             if !html5_dom_mismatch(orig_snap, &surg_snap)
                 && strip_invisible_pass1(&surg_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
             {
-                return Some((surg_clean, surg_inv));
+                return Some((surg_clean, surg_inv, Some(exact_comments)));
             }
         }
     }
@@ -13542,7 +13636,7 @@ fn recover_with_markdown_fidelity(
         if !html5_dom_mismatch(orig_snap, &cand_snap)
             && strip_invisible_pass1(&cand_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
         {
-            return Some((cand_clean, cand_inv));
+            return Some((cand_clean, cand_inv, None));
         }
     }
 
@@ -13565,7 +13659,7 @@ fn recover_with_markdown_fidelity(
     if !html5_dom_mismatch(orig_snap, &plain_snap)
         && strip_invisible_pass1(&plain_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
     {
-        return Some((plain_clean, plain_inv));
+        return Some((plain_clean, plain_inv, None));
     }
 
     // Fallback #3a (non-HTML indented text/code rescue, v0.6.4): for non-HTML tool outputs
@@ -13584,7 +13678,7 @@ fn recover_with_markdown_fidelity(
         if !html5_dom_mismatch(orig_snap, &ps_snap)
             && strip_invisible_pass1(&ps_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
         {
-            return Some((ps_clean, plain_inv + ps_inv));
+            return Some((ps_clean, plain_inv + ps_inv, None));
         }
     }
 
@@ -13609,7 +13703,7 @@ fn recover_with_markdown_fidelity(
     if !html5_dom_mismatch(orig_snap, &hs_snap)
         && strip_invisible_pass1(&hs_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
     {
-        return Some((hs_clean, plain_inv + hs_inv));
+        return Some((hs_clean, plain_inv + hs_inv, None));
     }
 
     // Fallback #4 (guaranteed invariant rescue): `orig_snap.visible_text` is ALREADY stripped of
@@ -13629,7 +13723,7 @@ fn recover_with_markdown_fidelity(
     if !html5_dom_mismatch(orig_snap, &fs_snap)
         && strip_invisible_pass1(&fs_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
     {
-        return Some((fs_clean, fs_inv));
+        return Some((fs_clean, fs_inv, None));
     }
     None
 }

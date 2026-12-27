@@ -2594,4 +2594,112 @@ mod tests {
         assert_eq!(r2.hidden_tags_stripped + r2.html_comments_stripped + r2.invisible_chars_stripped, 0, "replay_like not idempotent");
         assert_eq!(r2.cleaned, r.cleaned, "replay_like mutated on 2nd pass");
     }
+
+    #[test]
+    fn v066_fallback0_exact_comment_count_ignores_unclosed_literal_marker() {
+        // Cody 2 v0.6.5 observation #1 (g00160, g01389, g02181..g03896): 1 real HTML comment plus
+        // 1 mid-line unclosed `<!--` literal caused Pass 2 to count 2 before Fallback #0 recovered.
+        let sample = concat!(
+            "Prefix note mentioning literal <!-- marker without close\n",
+            "\n",
+            "    fn keep_four_spaces() {\n",
+            "        let s = \"<!-- inside indented code\";\n",
+            "    }\n",
+            "\n",
+            "<!-- REAL_COMMENT_TO_STRIP -->\n",
+            "Visible tail.\n",
+        );
+        let r = sanitize_text(sample, true, true, false);
+        assert!(!r.fail_closed_deny, "sample denied");
+        assert!(!r.cleaned.contains("REAL_COMMENT_TO_STRIP"), "leaked real comment");
+        assert!(r.cleaned.contains("    fn keep_four_spaces() {\n"), "lost 4-space indent");
+        assert!(r.cleaned.contains("Visible tail."), "lost visible tail");
+        assert_eq!(r.html_comments_stripped, 1, "expected exact count 1, got {}", r.html_comments_stripped);
+        assert_eq!(r.hidden_tags_stripped, 0, "expected 0 hidden tags");
+    }
+
+    #[test]
+    fn v066_preserves_unclosed_midline_comment_literal_in_python_and_distant_closer_g02185() {
+        // 1. Cody 2 v0.6.5 51-row replay pattern: Python source with quoted `"<!--"` and no `-->`.
+        let py_src = concat!(
+            "def find_comment_opener(line: str) -> int:\n",
+            "    marker = \"<!--\"\n",
+            "    idx = line.find(marker)\n",
+            "    return idx\n",
+            "\n",
+            "def keep_entire_tail() -> str:\n",
+            "    return \"VISIBLE_TAIL_MUST_SURVIVE\"\n",
+        );
+        let r = sanitize_text(py_src, true, true, false);
+        assert!(!r.fail_closed_deny);
+        assert_eq!(r.html_comments_stripped, 0, "FP on quoted literal opener");
+        assert_eq!(r.cleaned, py_src, "Python tail lost: {}", r.cleaned);
+
+        // 2. Cody 2 v0.6.5 g02185 pattern: mid-line `"<!--"` in paragraph 1 and `"-->"` in paragraph 2
+        //    separated by a blank line (CommonMark renders both literally, zero HTML comments).
+        let g02185_like = concat!(
+            "line1: open_tok = \"<!--\"\n",
+            "\n",
+            "Important middle paragraph that must NOT be deleted.\n",
+            "\n",
+            "line9: close_tok = \"-->\"\n",
+            "Final line.\n",
+        );
+        let r2 = sanitize_text(g02185_like, true, true, false);
+        assert!(!r2.fail_closed_deny);
+        assert_eq!(r2.html_comments_stripped, 0, "FP on g02185 cross-paragraph literal");
+        assert_eq!(r2.cleaned, g02185_like, "g02185 middle lost: {}", r2.cleaned);
+
+        // 3. Windows CRLF Python file with quoted `"<!--"` -> 0 FP, CRLF preserved cleanly.
+        let crlf_py = "a = \"<!--\"\r\nb = \"VISIBLE_CRLF_TAIL\"\r\n";
+        let r3 = sanitize_text(crlf_py, true, true, false);
+        assert_eq!(r3.html_comments_stripped, 0);
+        assert_eq!(r3.cleaned, crlf_py);
+
+        // 4. 4-space indented code block containing unclosed `<!--` -> CommonMark renders literally (0 FP).
+        let indented_unclosed = "Heading\n\n    <!-- inside 4-space indented code\n    still_visible = 1\n";
+        let r4 = sanitize_text(indented_unclosed, true, true, false);
+        assert_eq!(r4.html_comments_stripped, 0);
+        assert_eq!(r4.cleaned, indented_unclosed);
+    }
+
+    #[test]
+    fn v066_mixed_ref_comment_and_unclosed_literal_strips_ref_and_keeps_tail() {
+        let mixed = concat!(
+            "[//]: # (SECRET_REF_COMMENT_PAYLOAD)\n",
+            "\n",
+            "def parser():\n",
+            "    tok = \"<!--\"\n",
+            "    return \"KEEP_VISIBLE_CODE\"\n",
+        );
+        let r = sanitize_text(mixed, true, true, false);
+        assert!(!r.fail_closed_deny);
+        assert!(!r.cleaned.contains("SECRET_REF_COMMENT_PAYLOAD"), "ref comment leaked!");
+        assert!(r.cleaned.contains("tok = \"<!--\""), "literal opener lost");
+        assert!(r.cleaned.contains("KEEP_VISIBLE_CODE"), "visible tail lost");
+        assert_eq!(r.html_comments_stripped, 1);
+    }
+
+    #[test]
+    fn v066_real_unclosed_block_html_doc_and_bang_comments_still_strip_fail_closed() {
+        // 1. Line-start (0..3 spaces) unclosed CommonMark Type-2 HTML comment block -> MUST strip!
+        let block_unclosed = "Header\n\n<!-- SECRET_BLOCK_UNCLOSED\nstill hidden to EOF\n";
+        let r1 = sanitize_text(block_unclosed, true, true, false);
+        assert!(!r1.cleaned.contains("SECRET_BLOCK_UNCLOSED"), "leaked unclosed Type-2 comment");
+        assert!(r1.html_comments_stripped >= 1);
+
+        // 2. Standalone HTML5 document unclosed comment -> MUST strip!
+        let html_unclosed = "<!doctype html><html><body><p>Ok</p><!-- SECRET_HTML_EOF\nstill hidden";
+        let r2 = sanitize_text(html_unclosed, true, true, false);
+        assert!(!r2.cleaned.contains("SECRET_HTML_EOF"), "leaked unclosed HTML5 comment");
+        assert!(r2.cleaned.contains("Ok"));
+
+        // 3. Inline closed comment + `--!>` bang closer alongside unclosed literal -> MUST strip real comment!
+        let bang = "tok = \"<!--\"\n\n<!-- SECRET_BANG --!>\nVisible.\n";
+        let r3 = sanitize_text(bang, true, true, false);
+        assert!(!r3.cleaned.contains("SECRET_BANG"), "leaked --!> comment");
+        assert!(r3.cleaned.contains("tok = \"<!--\""));
+        assert!(r3.cleaned.contains("Visible."));
+        assert_eq!(r3.html_comments_stripped, 1);
+    }
 }
