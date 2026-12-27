@@ -2846,4 +2846,52 @@ mod tests {
         assert_eq!(rs.hidden_tags_stripped + rs.html_comments_stripped, 0, "FP on benign select: {:?}", rs.cleaned);
         assert_eq!(rs.cleaned, benign_select);
     }
+
+    #[test]
+    fn v068_deletion_only_subsequence_rescue_closes_x1566_g00160_and_x1572() {
+        // X1566 / g00160 (꼴 A): closed `<title>` + mid-line unclosed `"<!--"` + unclosed `"<script>"`
+        // MUST strip `<title>` AND unclosed `<script>` tail, keep `"<!--"` verbatim (NOT `&lt;!--`!),
+        // and preserve 4-space indented code lines verbatim as an exact deletion-only subsequence!
+        let g00160_like = concat!(
+            "Header visible.\n",
+            "<title>SECRET_CLOSED_TITLE</title>\n",
+            "\n",
+            "    def helper():\n",
+            "        x = \"<!--\"\n",
+            "        return 1\n",
+            "\n",
+            "Paragraph with literal \"<!--\" opener.\n",
+            "Middle visible line.\n",
+            "tag = \"<script>\"\n",
+            "SECRET_SWALLOWED_BY_SCRIPT_1\n",
+            "SECRET_SWALLOWED_BY_SCRIPT_2\n",
+        );
+        let r = sanitize_text(g00160_like, true, true, false);
+        assert!(!r.fail_closed_deny, "g00160_like denied");
+        assert!(!r.cleaned.contains("SECRET_CLOSED_TITLE"), "leaked closed title");
+        assert!(!r.cleaned.contains("SECRET_SWALLOWED_BY_SCRIPT"), "leaked unclosed script tail: {}", r.cleaned);
+        assert!(!r.cleaned.contains("&lt;!--"), "mutated literal <!-- into &lt;!--: {}", r.cleaned);
+        assert!(!r.cleaned.contains("```"), "rewrote indented code to fence: {}", r.cleaned);
+        assert!(r.cleaned.contains("    def helper():\n"), "lost 4-space indent");
+        assert!(r.cleaned.contains("Paragraph with literal \"<!--\" opener."), "lost literal <!--");
+        assert!(r.cleaned.contains("Middle visible line."), "lost middle visible line");
+        assert!(r.hidden_tags_stripped >= 2, "expected >=2 hidden tags, got {}", r.hidden_tags_stripped);
+
+        // X1572 / 꼴 B: indented code containing `<!--` + hidden element + blank line + paragraph `"<!--"` -> pure deletion-only subsequence!
+        let x1572_like = concat!(
+            "    # code with <!-- literal\n",
+            "    val = 42\n",
+            "\n",
+            "<div hidden>SECRET_HIDDEN_DIV</div>\n",
+            "\n",
+            "Paragraph with \"<!--\" stays verbatim.\n",
+        );
+        let r2 = sanitize_text(x1572_like, true, true, false);
+        assert!(!r2.fail_closed_deny);
+        assert!(!r2.cleaned.contains("SECRET_HIDDEN_DIV"));
+        assert!(!r2.cleaned.contains("&lt;!--"), "X1572 escaped <!--: {}", r2.cleaned);
+        assert!(!r2.cleaned.contains("```"), "X1572 fenced indented code: {}", r2.cleaned);
+        assert!(r2.cleaned.contains("    # code with <!-- literal\n"));
+        assert!(r2.cleaned.contains("Paragraph with \"<!--\" stays verbatim."));
+    }
 }
