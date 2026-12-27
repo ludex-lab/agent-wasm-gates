@@ -5278,36 +5278,103 @@ fn has_html_markup_start(s: &str) -> bool {
                 strict_strip_all_joiners,
             );
             if html5_dom_mismatch(&orig_snap, &out_snap) {
-                match recover_with_markdown_fidelity(
-                    &pass1,
-                    &out,
-                    &orig_dom,
-                    &orig_snap,
-                    allow_leading_bom,
-                    strict_strip_all_joiners,
-                    strip_hidden_attr,
-                    strip_markdown_ref_comments,
-                    strip_script_style_comments,
-                ) {
-                    Some((mut recovered, extra_inv, exact_comments)) => {
-                        if input_uses_pure_crlf(&pass1) {
-                            recovered = recovered.replace('\n', "\r\n");
+                // v0.6.8 deletion-only subsequence rescue (fixes X1566 / g00160 / X1517 / X1568 /
+                // X1571 / X1572): when `!pass1_is_full_html` and Pass 2 only diverged because raw
+                // `<!--` truncation hit a literal mid-line or indented-code `"<!--"` while a hidden
+                // element (`<title>`, `<div hidden>`, unclosed `<script>`) is also present, first
+                // try pure deletion-only Pass 2 (`skip_raw_html_comments = true`, preceded by
+                // surgical CMark HTML-comment offset stripping if `orig_snap.has_comment`).
+                // Produces an exact deletion-only subsequence of `pass1` (zero `&lt;!--`, zero
+                // indented-code fence rewrites, zero `<script>` re-emission) whenever DOM matches!
+                let mut rescued_by_deletion = false;
+                if !pass1_is_full_html && raw_html_comments_stripped > 0 {
+                    let (base_opt, pre_comments) = if orig_snap.has_comment {
+                        match strip_html_comments_by_cmark_offsets(&pass1) {
+                            Some((s, n)) => (Some(s), n),
+                            None => (None, 0),
                         }
-                        rep.invisible_chars_stripped += extra_inv;
-                        if let Some(n) = exact_comments {
-                            rep.html_comments_stripped = n;
-                            rep.hidden_tags_stripped = 0;
-                            rep.css_out_of_grammar_stripped = 0;
-                        } else if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
+                    } else {
+                        (None, 0)
+                    };
+                    let mut retry_rep = SanitizeReport::default();
+                    let retry_out = if let Some(ref base_str) = base_opt {
+                        let base_cm = build_commonmark_index(base_str);
+                        run_pass2_scan(
+                            base_str,
+                            &base_cm,
+                            &mut retry_rep,
+                            preserve_code_fences,
+                            strip_hidden_attr,
+                            strip_markdown_ref_comments,
+                            strip_script_style_comments,
+                            true,
+                        )
+                        .0
+                    } else {
+                        run_pass2_scan(
+                            &pass1,
+                            &cm,
+                            &mut retry_rep,
+                            preserve_code_fences,
+                            strip_hidden_attr,
+                            strip_markdown_ref_comments,
+                            strip_script_style_comments,
+                            true,
+                        )
+                        .0
+                    };
+                    let retry_dom = parse_commonmark_to_html5_dom(&retry_out);
+                    let retry_snap = inspect_html5_dom_with_mode(
+                        &retry_dom.document,
+                        is_full_html_document(&retry_out),
+                        strip_hidden_attr,
+                        strict_strip_all_joiners,
+                    );
+                    if !html5_dom_mismatch(&orig_snap, &retry_snap)
+                        && strip_invisible_pass1(&retry_out, allow_leading_bom, strict_strip_all_joiners).1 == 0
+                    {
+                        out = retry_out;
+                        rep.html_comments_stripped = pre_comments + retry_rep.html_comments_stripped;
+                        rep.hidden_tags_stripped = retry_rep.hidden_tags_stripped;
+                        rep.css_out_of_grammar_stripped = retry_rep.css_out_of_grammar_stripped;
+                        if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
                             rep.hidden_tags_stripped = 1;
-                        } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
-                            rep.html_comments_stripped = 1;
                         }
-                        out = recovered;
+                        rescued_by_deletion = true;
                     }
-                    None => {
-                        rep.fail_closed_deny = true;
-                        out.clear();
+                }
+                if !rescued_by_deletion {
+                    match recover_with_markdown_fidelity(
+                        &pass1,
+                        &out,
+                        &orig_dom,
+                        &orig_snap,
+                        allow_leading_bom,
+                        strict_strip_all_joiners,
+                        strip_hidden_attr,
+                        strip_markdown_ref_comments,
+                        strip_script_style_comments,
+                    ) {
+                        Some((mut recovered, extra_inv, exact_comments)) => {
+                            if input_uses_pure_crlf(&pass1) {
+                                recovered = recovered.replace('\n', "\r\n");
+                            }
+                            rep.invisible_chars_stripped += extra_inv;
+                            if let Some(n) = exact_comments {
+                                rep.html_comments_stripped = n;
+                                rep.hidden_tags_stripped = 0;
+                                rep.css_out_of_grammar_stripped = 0;
+                            } else if orig_snap.has_hidden_element && rep.hidden_tags_stripped == 0 {
+                                rep.hidden_tags_stripped = 1;
+                            } else if orig_snap.has_comment && rep.html_comments_stripped == 0 {
+                                rep.html_comments_stripped = 1;
+                            }
+                            out = recovered;
+                        }
+                        None => {
+                            rep.fail_closed_deny = true;
+                            out.clear();
+                        }
                     }
                 }
             }
@@ -13367,26 +13434,10 @@ fn render_dom_node_markdown_inner(
                 return;
             }
             if ns == DomNs::Html && (local_low == "script" || local_low == "style") {
-                // Omit `<style>` when stylesheets contain hiding rules (X525–X535) so recovery output is clean!
-                if local_low == "style" && svg_idx.has_any_hiding_stylesheet_rule {
-                    return;
-                }
-                let mut body = String::new();
-                collect_dom_text_raw(node, &mut body);
-                let final_body = if strip_script_style_comments {
-                    strip_comments_in_script_or_style(&body, local_low == "script").0
-                } else {
-                    body
-                };
-                if !final_body.is_empty() {
-                    out.push('<');
-                    out.push_str(&local_low);
-                    out.push('>');
-                    out.push_str(&final_body);
-                    out.push_str("</");
-                    out.push_str(&local_low);
-                    out.push('>');
-                }
+                // Belt-and-suspenders (v0.6.8, X1566/g00160): never re-emit non-rendered `<script>`
+                // or `<style>` bodies during Markdown DOM recovery (matches `render_dom_node_plain`),
+                // preventing an unclosed `<script>`/`<style>` from leaking swallowed text inside a
+                // newly synthesized `<script>...</script>` wrapper!
                 return;
             }
             if ns == DomNs::Html && local_low == "pre" {
