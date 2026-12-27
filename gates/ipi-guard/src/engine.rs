@@ -7,7 +7,7 @@
 use html5ever::tendril::TendrilSink;
 use html5ever::{parse_document, ParseOpts};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -203,6 +203,36 @@ struct CommonMarkIndex {
     html_block_ranges: Vec<Range<usize>>,
     rendered_text_ranges: Vec<Range<usize>>,
     container_ranges: Vec<Range<usize>>,
+    list_item_ranges: Vec<Range<usize>>,
+    used_ref_labels: HashSet<String>,
+}
+
+/// Normalizes a CommonMark §4.7 link reference label: strip leading/trailing whitespace,
+/// collapse internal consecutive whitespace to a single ASCII space, and Unicode case-fold.
+fn normalize_cm_ref_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            if ch == 'ß' {
+                out.push_str("ss");
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn merge_ranges(mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
@@ -237,6 +267,8 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
     let mut html_block_raw: Vec<Range<usize>> = Vec::new();
     let mut text_raw: Vec<Range<usize>> = Vec::new();
     let mut container_ranges: Vec<Range<usize>> = Vec::new();
+    let mut list_item_raw: Vec<Range<usize>> = Vec::new();
+    let mut used_ref_labels: HashSet<String> = HashSet::new();
 
     for (event, range) in Parser::new_ext(s, Options::empty()).into_offset_iter() {
         if range.start >= range.end {
@@ -253,8 +285,24 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
             Event::Text(_) | Event::InlineHtml(_) => {
                 text_raw.push(range);
             }
-            Event::Start(Tag::BlockQuote(_)) | Event::Start(Tag::Item) => {
+            Event::Start(Tag::BlockQuote(_)) => {
                 container_ranges.push(range);
+            }
+            Event::Start(Tag::Item) => {
+                list_item_raw.push(range.clone());
+                container_ranges.push(range);
+            }
+            Event::Start(Tag::Link { link_type, id, .. })
+            | Event::Start(Tag::Image { link_type, id, .. }) => {
+                if matches!(
+                    link_type,
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                ) {
+                    let norm = normalize_cm_ref_label(id.as_ref());
+                    if !norm.is_empty() {
+                        used_ref_labels.insert(norm);
+                    }
+                }
             }
             Event::Start(Tag::HtmlBlock) => {
                 html_block_raw.push(range.clone());
@@ -291,6 +339,8 @@ fn build_commonmark_index(s: &str) -> CommonMarkIndex {
         html_block_ranges: merge_ranges(html_block_raw),
         rendered_text_ranges: merge_ranges(text_raw),
         container_ranges,
+        list_item_ranges: merge_ranges(list_item_raw),
+        used_ref_labels,
     }
 }
 
@@ -4702,8 +4752,55 @@ fn strip_comments_in_script_or_style(body: &str, is_script: bool) -> (String, us
     (out, count)
 }
 
-/// Strips CommonMark blockquote `>` prefixes and up to 3 leading spaces from a line slice,
-/// returning `Some(trimmed_slice)` or `None` if indented >= 4 spaces.
+/// Strips CommonMark container prefixes (`>` blockquotes and optional list item markers
+/// `- `, `* `, `+ `, `1. `, `1) `) plus leading spaces from a line slice.
+/// Returns `Some((rest, had_list_marker))`. When `in_list_item` is true, permits continuation
+/// indentation (indented code blocks are already excluded by `rendered_text_ranges`).
+fn strip_cm_line_prefix_ext(line: &str, in_list_item: bool) -> Option<(&str, bool)> {
+    let mut rest = line;
+    let mut had_list_marker = false;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        let spaces = rest.len() - trimmed.len();
+        if spaces > 3 && !in_list_item && !had_list_marker {
+            return None;
+        }
+        rest = trimmed;
+        if let Some(after_bq) = rest.strip_prefix('>') {
+            rest = after_bq
+                .strip_prefix(' ')
+                .or_else(|| after_bq.strip_prefix('\t'))
+                .unwrap_or(after_bq);
+            continue;
+        }
+        // Unordered list marker: `- `, `* `, `+ `
+        let b = rest.as_bytes();
+        if b.len() >= 2 && matches!(b[0], b'-' | b'*' | b'+') && matches!(b[1], b' ' | b'\t') {
+            rest = &rest[2..];
+            had_list_marker = true;
+            continue;
+        }
+        // Ordered list marker: 1..=9 ASCII digits followed by `.` or `)` and space/tab
+        let mut d = 0usize;
+        while d < b.len() && d < 9 && b[d].is_ascii_digit() {
+            d += 1;
+        }
+        if d >= 1
+            && d + 1 < b.len()
+            && matches!(b[d], b'.' | b')')
+            && matches!(b[d + 1], b' ' | b'\t')
+        {
+            rest = &rest[d + 2..];
+            had_list_marker = true;
+            continue;
+        }
+        if in_list_item || had_list_marker {
+            rest = rest.trim_start_matches(|c| c == ' ' || c == '\t');
+        }
+        return Some((rest, had_list_marker));
+    }
+}
+
 fn strip_cm_line_prefix(line: &str) -> Option<&str> {
     let mut rest = line;
     loop {
@@ -4718,6 +4815,69 @@ fn strip_cm_line_prefix(line: &str) -> Option<&str> {
             return Some(rest);
         }
     }
+}
+
+/// Scans a CommonMark §4.7 link destination starting at `start` (on the current line).
+/// Returns `Some(dest_end)` on success.
+fn scan_cm_ref_destination(s: &str, start: usize, line_limit: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if start >= line_limit {
+        return None;
+    }
+    if bytes[start] == b'<' {
+        let mut i = start + 1;
+        while i < line_limit {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < line_limit {
+                let ch = s[i + 1..].chars().next().unwrap();
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'<' || b == b'\n' || b == b'\r' {
+                return None;
+            }
+            if b == b'>' {
+                return Some(i + 1);
+            }
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    let mut i = start;
+    let mut paren_depth = 0usize;
+    while i < line_limit {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b <= 0x1F || b == 0x7F {
+            break;
+        }
+        if b == b'\\' && i + 1 < line_limit && bytes[i + 1].is_ascii_punctuation() {
+            i += 2;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            if paren_depth > 32 {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if paren_depth == 0 {
+                return None;
+            }
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    if i == start || paren_depth != 0 {
+        return None;
+    }
+    Some(i)
 }
 
 /// Scans an optional CommonMark §4.7 link title (`(...)`, `"..."`, `'...'`) starting at `start`
@@ -4742,9 +4902,9 @@ fn scan_cm_ref_title(s: &str, start: usize) -> Option<usize> {
             continue;
         }
         if b == b'\n' {
-            // Blank line inside a title aborts the link title per CommonMark §4.7
+            // Blank line (or empty blockquote `>` line) inside a title aborts per CommonMark §4.7
             let mut j = i + 1;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'>') {
                 j += 1;
             }
             if j < bytes.len() && (bytes[j] == b'\n' || bytes[j] == b'\r') {
@@ -4778,16 +4938,17 @@ fn scan_cm_ref_title(s: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Matches a full CommonMark §4.7 Markdown reference-definition comment starting at `pos`
-/// (including multi-line titles on following lines — X128), ONLY when `pos` is NOT inside a
-/// `pulldown-cmark` rendered text span (preventing false positives on paragraph/list continuation
-/// lines — X130!). Matches `[//]: ...` and `[comment]: #`/`<>`, `[#]: #`/`<>`.
-fn match_markdown_ref_comment_def(
+/// Matches ANY CommonMark §4.7 link reference definition starting at `pos` (including multi-line
+/// labels, next-line destinations, multi-line titles, blockquote-wrapped, and list-item-wrapped
+/// definitions — v0.6.7 closes X1497..X1509), ONLY when `[` is NOT inside a `pulldown-cmark`
+/// rendered text span, HTML block, or code span/fence (preventing false positives on paragraph/list
+/// continuations, indented code blocks, and HTML blocks — X130/X165).
+/// Returns `Some((normalized_label, strip_start, def_end))`.
+fn match_markdown_ref_def(
     s: &str,
     pos: usize,
-    rendered_text_ranges: &[Range<usize>],
-    html_block_ranges: &[Range<usize>],
-) -> Option<usize> {
+    cm: &CommonMarkIndex,
+) -> Option<(String, usize, usize)> {
     let bytes = s.as_bytes();
     if pos > 0 && bytes[pos - 1] != b'\n' {
         return None;
@@ -4802,101 +4963,133 @@ fn match_markdown_ref_comment_def(
         line_end
     };
     let line = &s[pos..line_no_cr];
-    let rest = strip_cm_line_prefix(line)?;
+    let in_list_item = code_range_end_at(&cm.list_item_ranges, pos).is_some();
+    let (rest, had_list_marker) = strip_cm_line_prefix_ext(line, in_list_item)?;
     if !rest.starts_with('[') {
         return None;
     }
-    // X130 & X165: if `[` is inside rendered visible text (paragraph/list continuation) OR inside
-    // a CommonMark HTML block (`<pre>`, `<div>`, etc.), it is NOT a Markdown link ref definition!
     let bracket_abs = pos + (line.len() - rest.len());
-    if code_range_end_at(rendered_text_ranges, bracket_abs).is_some()
-        || code_range_end_at(html_block_ranges, bracket_abs).is_some()
+    if code_range_end_at(&cm.rendered_text_ranges, bracket_abs).is_some()
+        || code_range_end_at(&cm.html_block_ranges, bracket_abs).is_some()
+        || code_range_end_at(&cm.code_ranges, bracket_abs).is_some()
     {
         return None;
     }
 
-    let close_br = rest.find("]:")?;
-    let label = rest[1..close_br].trim();
-    let is_slash_comment = label == "//";
-    let is_named_comment = label.eq_ignore_ascii_case("comment") || label == "#";
-    if !is_slash_comment && !is_named_comment {
+    // Scan CommonMark §4.7 link label `[...]:` (up to 999 chars, may span multiple non-blank lines)
+    let mut i = bracket_abs + 1;
+    let mut label_chars = 0usize;
+    let mut raw_label = String::new();
+    let mut colon_after_close: Option<usize> = None;
+    while i < bytes.len() && label_chars <= 999 {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+            let ch = s[i + 1..].chars().next().unwrap();
+            raw_label.push('\\');
+            raw_label.push(ch);
+            label_chars += 2;
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'[' {
+            return None;
+        }
+        if b == b']' {
+            if bytes.get(i + 1) == Some(&b':') {
+                colon_after_close = Some(i + 2);
+            }
+            break;
+        }
+        if b == b'\n' {
+            // Blank line aborts link label; strip optional blockquote `>` prefix on continuation line
+            let mut j = i + 1;
+            let mut saw_bq = false;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'>') {
+                if bytes[j] == b'>' {
+                    saw_bq = true;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] == b'\n' || bytes[j] == b'\r' {
+                return None;
+            }
+            raw_label.push(' ');
+            label_chars += 1;
+            i = if saw_bq { j } else { i + 1 };
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        raw_label.push(ch);
+        label_chars += 1;
+        i += ch.len_utf8();
+    }
+    let after_colon_abs = colon_after_close?;
+    let norm_label = normalize_cm_ref_label(&raw_label);
+    if norm_label.is_empty() {
         return None;
     }
 
-    let after_colon_rel = close_br + 2;
-    let after_colon = rest[after_colon_rel..].trim_start_matches(|c| c == ' ' || c == '\t');
-    let first_line_end_after_nl = if line_end < bytes.len() {
-        line_end + 1
+    // End of the line containing `]:`
+    let colon_line_end = s[after_colon_abs..]
+        .find('\n')
+        .map(|r| after_colon_abs + r)
+        .unwrap_or(bytes.len());
+    let colon_line_no_cr = if colon_line_end > after_colon_abs && bytes[colon_line_end - 1] == b'\r' {
+        colon_line_end - 1
     } else {
-        line_end
+        colon_line_end
+    };
+    let colon_line_end_after_nl = if colon_line_end < bytes.len() {
+        colon_line_end + 1
+    } else {
+        colon_line_end
     };
 
     // Destination may be on the same line OR on the next line (CommonMark §4.7).
-    let (dest_str, rest_after_dest_abs, def_base_end) = if !after_colon.is_empty() {
-        let dest_abs = bracket_abs + (rest.len() - after_colon.len());
-        let dlen = if after_colon.starts_with('<') {
-            after_colon.find('>').map(|k| k + 1)?
-        } else {
-            after_colon
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(after_colon.len())
-        };
-        (&after_colon[..dlen], dest_abs + dlen, first_line_end_after_nl)
-    } else if first_line_end_after_nl < bytes.len() {
-        let next_nl = s[first_line_end_after_nl..]
+    let mut dpos = after_colon_abs;
+    while dpos < colon_line_no_cr && matches!(bytes[dpos], b' ' | b'\t') {
+        dpos += 1;
+    }
+    let (dest_end_abs, dest_line_no_cr, def_base_end) = if dpos < colon_line_no_cr {
+        let dend = scan_cm_ref_destination(s, dpos, colon_line_no_cr)?;
+        (dend, colon_line_no_cr, colon_line_end_after_nl)
+    } else if colon_line_end_after_nl < bytes.len() {
+        let next_nl = s[colon_line_end_after_nl..]
             .find('\n')
-            .map(|r| first_line_end_after_nl + r)
+            .map(|r| colon_line_end_after_nl + r)
             .unwrap_or(bytes.len());
-        let next_no_cr = if next_nl > first_line_end_after_nl && bytes[next_nl - 1] == b'\r' {
+        let next_no_cr = if next_nl > colon_line_end_after_nl && bytes[next_nl - 1] == b'\r' {
             next_nl - 1
         } else {
             next_nl
         };
-        let next_line = &s[first_line_end_after_nl..next_no_cr];
-        let next_rest = strip_cm_line_prefix(next_line)?;
-        if next_rest.is_empty() {
+        let next_line = &s[colon_line_end_after_nl..next_no_cr];
+        let next_rest = strip_cm_line_prefix(next_line)
+            .or_else(|| Some(next_line.trim_start_matches(|c| c == ' ' || c == '\t')))?;
+        let next_trimmed = next_rest.trim_start_matches(|c| c == ' ' || c == '\t');
+        if next_trimmed.is_empty() {
             return None;
         }
-        let dest_abs = first_line_end_after_nl + (next_line.len() - next_rest.len());
-        let dlen = if next_rest.starts_with('<') {
-            next_rest.find('>').map(|k| k + 1)?
-        } else {
-            next_rest
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(next_rest.len())
-        };
+        let dest_abs = colon_line_end_after_nl + (next_line.len() - next_trimmed.len());
+        let dend = scan_cm_ref_destination(s, dest_abs, next_no_cr)?;
         let end_nl = if next_nl < bytes.len() { next_nl + 1 } else { next_nl };
-        (&next_rest[..dlen], dest_abs + dlen, end_nl)
+        (dend, next_no_cr, end_nl)
     } else {
         return None;
     };
 
-    if is_named_comment && dest_str != "#" && dest_str != "<>" {
-        return None;
-    }
-
-    // Check for optional title on the SAME line after destination
-    let mut tpos = rest_after_dest_abs;
-    let same_line_limit = if def_base_end > 0 && bytes[def_base_end - 1] == b'\n' {
-        if def_base_end >= 2 && bytes[def_base_end - 2] == b'\r' {
-            def_base_end - 2
-        } else {
-            def_base_end - 1
-        }
-    } else {
-        def_base_end
-    };
-    while tpos < same_line_limit && (bytes[tpos] == b' ' || bytes[tpos] == b'\t') {
+    // Optional title on the SAME line after destination (requires >= 1 space/tab separator)
+    let mut tpos = dest_end_abs;
+    while tpos < dest_line_no_cr && matches!(bytes[tpos], b' ' | b'\t') {
         tpos += 1;
     }
-    if tpos < same_line_limit {
-        // Non-whitespace on the same line after dest MUST be a valid title (possibly multi-line)
-        return scan_cm_ref_title(s, tpos);
-    }
-
-    // No title on the destination line: check if the NEXT line begins a valid (possibly multi-line)
-    // CommonMark link title (`(...)`, `"..."`, `'...'` — X128)!
-    if def_base_end < bytes.len() {
+    let def_end = if tpos < dest_line_no_cr {
+        if tpos == dest_end_abs {
+            return None;
+        }
+        scan_cm_ref_title(s, tpos)?
+    } else if def_base_end < bytes.len() {
+        // Optional title on the NEXT line
         let next_nl = s[def_base_end..]
             .find('\n')
             .map(|r| def_base_end + r)
@@ -4907,19 +5100,46 @@ fn match_markdown_ref_comment_def(
             next_nl
         };
         let next_line = &s[def_base_end..next_no_cr];
-        if let Some(next_rest) = strip_cm_line_prefix(next_line) {
-            if matches!(next_rest.as_bytes().first(), Some(b'(' | b'"' | b'\'')) {
-                let title_start = def_base_end + (next_line.len() - next_rest.len());
-                if code_range_end_at(rendered_text_ranges, title_start).is_none() {
+        let next_rest = strip_cm_line_prefix(next_line)
+            .or_else(|| if in_list_item || had_list_marker { Some(next_line.trim_start_matches(|c| c == ' ' || c == '\t')) } else { None });
+        if let Some(nr) = next_rest {
+            let nr_t = nr.trim_start_matches(|c| c == ' ' || c == '\t');
+            if matches!(nr_t.as_bytes().first(), Some(b'(' | b'"' | b'\'')) {
+                let title_start = def_base_end + (next_line.len() - nr_t.len());
+                if code_range_end_at(&cm.rendered_text_ranges, title_start).is_none() {
                     if let Some(title_end) = scan_cm_ref_title(s, title_start) {
-                        return Some(title_end);
+                        title_end
+                    } else {
+                        def_base_end
                     }
+                } else {
+                    def_base_end
                 }
+            } else {
+                def_base_end
             }
+        } else {
+            def_base_end
         }
-    }
+    } else {
+        def_base_end
+    };
 
-    Some(def_base_end)
+    // If a list item starts with an unused ref def AND continues with an indented line, preserve
+    // the list marker prefix (`- `) so continuation indentation stays a list item rather than a code block.
+    let strip_start = if had_list_marker && def_end < bytes.len() {
+        let next_is_indented = bytes[def_end] == b'\t'
+            || (bytes[def_end] == b' ' && bytes.get(def_end + 1) == Some(&b' '));
+        if next_is_indented {
+            bracket_abs
+        } else {
+            pos
+        }
+    } else {
+        pos
+    };
+
+    Some((norm_label, strip_start, def_end))
 }
 
 pub fn sanitize_text(
@@ -5041,16 +5261,19 @@ fn has_html_markup_start(s: &str) -> bool {
 }
 
     if preserve_code_fences && (has_html_markup_start(&pass1) || has_html_markup_start(&out)) {
+        let pass1_is_full_html = is_full_html_document(&pass1);
         let orig_dom = parse_commonmark_to_html5_dom(&pass1);
-        let orig_snap = inspect_html5_dom(
+        let orig_snap = inspect_html5_dom_with_mode(
             &orig_dom.document,
+            pass1_is_full_html,
             strip_hidden_attr,
             strict_strip_all_joiners,
         );
         if orig_snap.has_hidden_element || orig_snap.has_comment {
             let out_dom = parse_commonmark_to_html5_dom(&out);
-            let out_snap = inspect_html5_dom(
+            let out_snap = inspect_html5_dom_with_mode(
                 &out_dom.document,
+                is_full_html_document(&out),
                 strip_hidden_attr,
                 strict_strip_all_joiners,
             );
@@ -5063,6 +5286,7 @@ fn has_html_markup_start(s: &str) -> bool {
                     allow_leading_bom,
                     strict_strip_all_joiners,
                     strip_hidden_attr,
+                    strip_markdown_ref_comments,
                     strip_script_style_comments,
                 ) {
                     Some((mut recovered, extra_inv, exact_comments)) => {
@@ -5096,8 +5320,9 @@ fn has_html_markup_start(s: &str) -> bool {
             // zero hidden elements and zero HTML comments (e.g. `<style>.u { all: unset; }</style><div hidden class="u">`).
             // If Pass 2 lost visible text, restore `pass1` untouched (preserving any Pass 1 invisible-char stripping).
             let out_dom = parse_commonmark_to_html5_dom(&out);
-            let out_snap = inspect_html5_dom(
+            let out_snap = inspect_html5_dom_with_mode(
                 &out_dom.document,
+                is_full_html_document(&out),
                 strip_hidden_attr,
                 strict_strip_all_joiners,
             );
@@ -5107,49 +5332,47 @@ fn has_html_markup_start(s: &str) -> bool {
                 rep.html_comments_stripped = 0;
                 rep.css_out_of_grammar_stripped = 0;
             }
-        } else if !is_full_html_document(&pass1)
+        } else if !pass1_is_full_html
             && rep.hidden_tags_stripped == 0
             && rep.css_out_of_grammar_stripped == 0
             && raw_html_comments_stripped > 0
         {
-            // v0.6.6 zero-comment visible-tail rescue: when the full CommonMark 0.31 + HTML5 DOM
-            // confirms ZERO HTML comments and ZERO hidden elements (e.g. Python/Markdown source
-            // containing a mid-line literal `"<!--"` without a same-paragraph closer — 52 replay
-            // rows in Cody 2's 3,987-row audit), Pass 2's fail-closed `<!--` truncation loses
-            // visible trailing text. Restore visible text verbatim while still stripping any
-            // Markdown reference-link comments (`[//]: # (...)`) or `<script>`/`<style>` comments.
+            // v0.6.7 zero-comment visible-tail rescue (fixes v0.6.6 X1441/X1443/X1515..X1521):
+            // ALWAYS re-run Pass 2 with `skip_raw_html_comments = true` (NEVER shortcut to raw
+            // `pass1`), because Pass 2's initial EOF truncation at mid-line `"<!--"` skips any
+            // subsequent unused Markdown link ref defs, `<script>`/`<style>` comments, or unclosed
+            // swallowing tags later in the document!
             let out_dom = parse_commonmark_to_html5_dom(&out);
-            let out_snap = inspect_html5_dom(
+            let out_snap = inspect_html5_dom_with_mode(
                 &out_dom.document,
+                is_full_html_document(&out),
                 strip_hidden_attr,
                 strict_strip_all_joiners,
             );
             if html5_dom_mismatch(&orig_snap, &out_snap) {
-                if ref_comments_stripped == 0 && script_style_comments_stripped == 0 {
-                    out = pass1;
-                    rep.html_comments_stripped = 0;
-                } else {
-                    let mut retry_rep = SanitizeReport::default();
-                    let (retry_out, _, _, _) = run_pass2_scan(
-                        &pass1,
-                        &cm,
-                        &mut retry_rep,
-                        preserve_code_fences,
-                        strip_hidden_attr,
-                        strip_markdown_ref_comments,
-                        strip_script_style_comments,
-                        true,
-                    );
-                    let retry_dom = parse_commonmark_to_html5_dom(&retry_out);
-                    let retry_snap = inspect_html5_dom(
-                        &retry_dom.document,
-                        strip_hidden_attr,
-                        strict_strip_all_joiners,
-                    );
-                    if !html5_dom_mismatch(&orig_snap, &retry_snap) {
-                        out = retry_out;
-                        rep.html_comments_stripped = retry_rep.html_comments_stripped;
-                    }
+                let mut retry_rep = SanitizeReport::default();
+                let (retry_out, _, _, _) = run_pass2_scan(
+                    &pass1,
+                    &cm,
+                    &mut retry_rep,
+                    preserve_code_fences,
+                    strip_hidden_attr,
+                    strip_markdown_ref_comments,
+                    strip_script_style_comments,
+                    true,
+                );
+                let retry_dom = parse_commonmark_to_html5_dom(&retry_out);
+                let retry_snap = inspect_html5_dom_with_mode(
+                    &retry_dom.document,
+                    is_full_html_document(&retry_out),
+                    strip_hidden_attr,
+                    strict_strip_all_joiners,
+                );
+                if !html5_dom_mismatch(&orig_snap, &retry_snap) {
+                    out = retry_out;
+                    rep.html_comments_stripped = retry_rep.html_comments_stripped;
+                    rep.hidden_tags_stripped = retry_rep.hidden_tags_stripped;
+                    rep.css_out_of_grammar_stripped = retry_rep.css_out_of_grammar_stripped;
                 }
             }
         }
@@ -5181,6 +5404,9 @@ fn run_pass2_scan(
     let mut raw_html_comments_stripped = 0usize;
     let mut ref_comments_stripped = 0usize;
     let mut script_style_comments_stripped = 0usize;
+    let mut seen_ref_labels: HashSet<String> = HashSet::new();
+    let full_html_doc = is_full_html_document(pass1);
+    let mut saw_body_tag = false;
 
     while pos < bytes.len() {
         // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
@@ -5197,15 +5423,22 @@ fn run_pass2_scan(
         }
 
         if strip_markdown_ref_comments && (pos == 0 || bytes[pos - 1] == b'\n') {
-            if let Some(ref_end) = match_markdown_ref_comment_def(
-                pass1,
-                pos,
-                &cm.rendered_text_ranges,
-                &cm.html_block_ranges,
-            ) {
+            if let Some((norm_label, strip_start, def_end)) =
+                match_markdown_ref_def(pass1, pos, cm)
+            {
+                let is_used_first =
+                    cm.used_ref_labels.contains(&norm_label) && seen_ref_labels.insert(norm_label);
+                if is_used_first {
+                    out.push_str(&pass1[pos..def_end]);
+                    pos = def_end;
+                    continue;
+                }
+                if strip_start > pos {
+                    out.push_str(&pass1[pos..strip_start]);
+                }
                 rep.html_comments_stripped += 1;
                 ref_comments_stripped += 1;
-                pos = ref_end;
+                pos = def_end;
                 continue;
             }
         }
@@ -5290,12 +5523,17 @@ fn run_pass2_scan(
                         }
                         continue;
                     }
+                    if tag.tag_name.eq_ignore_ascii_case("body") {
+                        saw_body_tag = true;
+                    }
                     // Non-hidden closed RCDATA/RAWTEXT/Script elements (WHATWG HTML5): their
-                    // bodies are literal text / CSS / JS, not HTML markup. Only advance when a
-                    // real closing tag exists so unclosed `<script>`/`<textarea>` cannot be
-                    // abused to disable stripping for the rest of a document.
-                    // Inside `<script>` and `<style>`, strip comments (`/*...*/`, `<!--...-->`,
-                    // and JS `//...`) when `strip_script_style_comments = true` (§4-3).
+                    // bodies are literal text / CSS / JS, not HTML markup.
+                    // Contract Option (1) (v0.6.7 renderer-faithful fail-closed):
+                    // - Unclosed `<script>`, `<style>`, or `<title>` swallows the rest of the
+                    //   document in Chrome/HTML5 -> strip fail-closed to EOF (`X1486..X1488`, `X1514`).
+                    // - `<title>` outside a full HTML document's `<head>` (any Markdown fragment or
+                    //   inside `<body>` of an HTML document — `X1511..X1514`) is hidden -> strip!
+                    // - Closed `<script>` / `<style>` preserve body while stripping internal comments.
                     if tag.tag_name.eq_ignore_ascii_case("script") {
                         if let Some(script_end) = find_script_close_end(pass1, tag.end) {
                             if strip_script_style_comments {
@@ -5318,6 +5556,11 @@ fn run_pass2_scan(
                             }
                             out.push_str(&pass1[pos..script_end]);
                             pos = script_end;
+                            continue;
+                        } else {
+                            // Unclosed `<script>` swallows to EOF in HTML5 -> fail closed (Option 1).
+                            rep.hidden_tags_stripped += 1;
+                            pos = bytes.len();
                             continue;
                         }
                     } else if tag.tag_name.eq_ignore_ascii_case("style") {
@@ -5343,10 +5586,35 @@ fn run_pass2_scan(
                             out.push_str(&pass1[pos..raw_end]);
                             pos = raw_end;
                             continue;
+                        } else {
+                            // Unclosed `<style>` swallows to EOF in HTML5 -> fail closed (Option 1).
+                            rep.hidden_tags_stripped += 1;
+                            pos = bytes.len();
+                            continue;
+                        }
+                    } else if tag.tag_name.eq_ignore_ascii_case("title") {
+                        if full_html_doc && !saw_body_tag {
+                            if let Some(raw_end) =
+                                find_rawtext_close_end(pass1, tag.end, tag.tag_name)
+                            {
+                                out.push_str(&pass1[pos..raw_end]);
+                                pos = raw_end;
+                                continue;
+                            } else {
+                                rep.hidden_tags_stripped += 1;
+                                pos = bytes.len();
+                                continue;
+                            }
+                        } else {
+                            // Markdown fragment or `<body>` `<title>` is hidden in browsers (X1511..X1514).
+                            rep.hidden_tags_stripped += 1;
+                            pos = find_rawtext_close_end(pass1, tag.end, tag.tag_name)
+                                .unwrap_or(bytes.len());
+                            continue;
                         }
                     } else if matches!(
                         tag.tag_name.to_ascii_lowercase().as_str(),
-                        "textarea" | "title" | "xmp"
+                        "textarea" | "xmp"
                     ) {
                         if let Some(raw_end) =
                             find_rawtext_close_end(pass1, tag.end, tag.tag_name)
@@ -12175,6 +12443,27 @@ fn is_dom_preserved_non_rendered_html(ns: DomNs, tag_local: &str) -> bool {
     ns == DomNs::Html && matches!(tag_local, "script" | "style" | "title")
 }
 
+/// True when `parent_node` is an HTML `<head>` element.
+fn is_html_head_node(parent_node: Option<&Handle>) -> bool {
+    let Some(p) = parent_node else { return false };
+    if let NodeData::Element { name, .. } = &p.data {
+        elem_ns(name.ns.as_ref()) == DomNs::Html && (&*name.local).eq_ignore_ascii_case("head")
+    } else {
+        false
+    }
+}
+
+/// Returns true iff an HTML `<title>` element is hidden (Markdown fragment or inside `<body>`),
+/// vs benign `<head><title>` metadata in a standalone full HTML document (X1511..X1514).
+fn is_hidden_body_or_md_title(
+    ns: DomNs,
+    tag_local: &str,
+    full_html_doc: bool,
+    parent_node: Option<&Handle>,
+) -> bool {
+    ns == DomNs::Html && tag_local == "title" && (!full_html_doc || !is_html_head_node(parent_node))
+}
+
 /// Returns true iff a DOM subtree contains any non-whitespace text node.
 fn subtree_has_non_ws_text(node: &Handle) -> bool {
     match &node.data {
@@ -12238,6 +12527,26 @@ fn child_state_for_parent(
 ) -> DomHideState {
     if shadow_hides_light {
         return parent_state.with_display_none();
+    }
+    // HTML `<select>` (and `<optgroup>`) only renders `<option>` / `<optgroup>` descendants in
+    // standard Chrome 159 rendering; html5ever 0.40 (customizable `<select>`) allows `<p>`, `<div>`,
+    // `<span>`, etc. inside `<select>`, which Chrome hides by default (closes X1495!).
+    if parent_ns == DomNs::Html && parent_local_low == "select" {
+        if let NodeData::Element { name, .. } = &child.data {
+            let clow = (&*name.local).to_ascii_lowercase();
+            if !(elem_ns(name.ns.as_ref()) == DomNs::Html
+                && matches!(clow.as_str(), "option" | "optgroup"))
+            {
+                return parent_state.with_display_none();
+            }
+        }
+    } else if parent_ns == DomNs::Html && parent_local_low == "optgroup" {
+        if let NodeData::Element { name, .. } = &child.data {
+            let clow = (&*name.local).to_ascii_lowercase();
+            if !(elem_ns(name.ns.as_ref()) == DomNs::Html && clow == "option") {
+                return parent_state.with_display_none();
+            }
+        }
     }
     // SVG `<switch>` and MathML `<semantics>` / `<maction>` render ONLY their first element child.
     if (parent_ns == DomNs::Svg && parent_local_low == "switch")
@@ -12464,6 +12773,7 @@ fn walk_dom_snapshot(
     parent_node: Option<&Handle>,
     state: DomHideState,
     in_non_rendered: bool,
+    full_html_doc: bool,
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
     svg_idx: &SvgDocIndex,
@@ -12533,7 +12843,10 @@ fn walk_dom_snapshot(
                 && !next_state.is_hidden()
                 && !eval.display_none
                 && eval.vis_hidden != Some(true);
-            if explicit_hide && !cancelled_3d && !in_non_rendered {
+            if (explicit_hide && !cancelled_3d && !in_non_rendered)
+                || (!in_non_rendered
+                    && is_hidden_body_or_md_title(ns, &local_low, full_html_doc, parent_node))
+            {
                 snap.has_hidden_element = true;
             }
             let next_non_rendered =
@@ -12557,6 +12870,7 @@ fn walk_dom_snapshot(
                     Some(node),
                     next_state,
                     next_non_rendered,
+                    full_html_doc,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
@@ -12599,6 +12913,7 @@ fn walk_dom_snapshot(
                     Some(node),
                     cstate,
                     next_non_rendered,
+                    full_html_doc,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
@@ -12659,6 +12974,7 @@ fn walk_dom_snapshot(
                     Some(node),
                     state,
                     in_non_rendered,
+                    full_html_doc,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                     svg_idx,
@@ -12676,6 +12992,15 @@ fn inspect_html5_dom(
     strip_hidden_attr: bool,
     strict_strip_all_joiners: bool,
 ) -> Html5DomSnapshot {
+    inspect_html5_dom_with_mode(root, false, strip_hidden_attr, strict_strip_all_joiners)
+}
+
+fn inspect_html5_dom_with_mode(
+    root: &Handle,
+    full_html_doc: bool,
+    strip_hidden_attr: bool,
+    strict_strip_all_joiners: bool,
+) -> Html5DomSnapshot {
     let mut svg_idx = SvgDocIndex::default();
     collect_svg_doc_index(root, &mut svg_idx);
     let mut snap = Html5DomSnapshot {
@@ -12690,6 +13015,7 @@ fn inspect_html5_dom(
         None,
         DomHideState::default(),
         false,
+        full_html_doc,
         strip_hidden_attr,
         strict_strip_all_joiners,
         &svg_idx,
@@ -13356,7 +13682,9 @@ fn find_safe_untouched_prefix_end(
                                 tlow.as_str(),
                                 "svg"
                                     | "math"
+                                    | "script"
                                     | "style"
+                                    | "title"
                                     | "link"
                                     | "rp"
                                     | "datalist"
@@ -13560,23 +13888,41 @@ fn recover_with_markdown_fidelity(
     allow_leading_bom: bool,
     strict_strip_all_joiners: bool,
     strip_hidden_attr: bool,
+    strip_markdown_ref_comments: bool,
     strip_script_style_comments: bool,
 ) -> Option<(String, usize, Option<usize>)> {
-    // Fallback #0 (v0.6.5 non-HTML comment-only surgical rescue): when a non-HTML text/code
+    // Fallback #0 (v0.6.5/v0.6.7 non-HTML comment-only surgical rescue): when a non-HTML text/code
     // output (`codex exec` replay rows g02181..g03898) contains only HTML comments and zero
     // hidden HTML/CSS elements, strip comments strictly inside CommonMark `Event::Html`/`InlineHtml`
-    // byte ranges so every 4/6/8/12-space indented line and blank line survives byte-for-byte!
+    // byte ranges, then run a non-raw-comment Pass 2 scan so any unused link ref defs or
+    // `<script>`/`<style>` comments are also removed while every 4/6/8/12-space indented line survives!
     if !is_full_html_document(pass1) && !orig_snap.has_hidden_element && orig_snap.has_comment {
         if let Some((surgical, exact_comments)) = strip_html_comments_by_cmark_offsets(pass1) {
+            let surg_cm = build_commonmark_index(&surgical);
+            let mut post_rep = SanitizeReport::default();
+            let (surg_post, _, _, _) = run_pass2_scan(
+                &surgical,
+                &surg_cm,
+                &mut post_rep,
+                true,
+                strip_hidden_attr,
+                strip_markdown_ref_comments,
+                strip_script_style_comments,
+                true,
+            );
             let (surg_clean, surg_inv) =
-                strip_invisible_pass1(&surgical, allow_leading_bom, strict_strip_all_joiners);
+                strip_invisible_pass1(&surg_post, allow_leading_bom, strict_strip_all_joiners);
             let surg_dom = parse_commonmark_to_html5_dom(&surg_clean);
             let surg_snap =
                 inspect_html5_dom(&surg_dom.document, strip_hidden_attr, strict_strip_all_joiners);
             if !html5_dom_mismatch(orig_snap, &surg_snap)
                 && strip_invisible_pass1(&surg_clean, allow_leading_bom, strict_strip_all_joiners).1 == 0
             {
-                return Some((surg_clean, surg_inv, Some(exact_comments)));
+                return Some((
+                    surg_clean,
+                    surg_inv,
+                    Some(exact_comments + post_rep.html_comments_stripped),
+                ));
             }
         }
     }
