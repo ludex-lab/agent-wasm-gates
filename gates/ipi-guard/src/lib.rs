@@ -2894,4 +2894,120 @@ mod tests {
         assert!(r2.cleaned.contains("    # code with <!-- literal\n"));
         assert!(r2.cleaned.contains("Paragraph with \"<!--\" stays verbatim."));
     }
+
+    #[test]
+    fn v069_round42_indented_code_template_and_surgical_block_recovery() {
+        fn is_subseq(sub: &str, sup: &str) -> bool {
+            let mut it = sup.chars();
+            for ch in sub.chars() {
+                if !it.any(|c| c == ch) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        // (가) X1596 & all 11 indented-code probes (a-k): CommonMark indented code blocks
+        // containing `<!--` and/or `<div hidden>` / `<span hidden>` MUST allow verbatim (0 FP).
+        let x1596_probes = [
+            "Intro.\n\n    a = \"<!--\"\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n    b = \"<div hidden>codeword</div>\"\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n    b = \"plain\"\n\nTail visible.\n",
+            "Intro.\n\n    b = \"<div hidden>codeword</div>\"\n\nTail visible.\n",
+            "Intro.\n\n```txt\na = \"<!--\"\nb = \"<div hidden>codeword</div>\"\n```\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n    b = \"<span hidden>codeword</span>\"\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n    b = \"style=display:none\"\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n    b = \"<script>1</script>\"\n\nTail visible.\n",
+            "Intro `<!--` and `<div hidden>codeword</div>` inline.\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!--\"\n\nMiddle.\n\n    b = \"<div hidden>codeword</div>\"\n\nTail visible.\n",
+            "Intro.\n\n    a = \"<!-- closed -->\"\n    b = \"<div hidden>codeword</div>\"\n\nTail visible.\n",
+        ];
+        for (idx, doc) in x1596_probes.iter().enumerate() {
+            let r = sanitize_text(doc, true, true, false);
+            assert!(!r.fail_closed_deny, "probe {idx} denied");
+            assert_eq!(
+                r.hidden_tags_stripped + r.html_comments_stripped + r.invisible_chars_stripped,
+                0,
+                "probe {idx} false-rewrote: {}",
+                r.cleaned
+            );
+            assert_eq!(r.cleaned, *doc, "probe {idx} mutated");
+        }
+
+        // Negative controls for indented code:
+        // 1) Paragraph continuation (4 spaces WITHOUT blank line) is NOT indented code -> MUST strip!
+        let para_cont = "Intro paragraph\n    <div hidden>SECRET_CONT</div>\nAfter.\n";
+        let r_pc = sanitize_text(para_cont, true, true, false);
+        assert!(!r_pc.cleaned.contains("SECRET_CONT"), "leaked paragraph continuation hidden div");
+        assert!(r_pc.cleaned.contains("Intro paragraph") && r_pc.cleaned.contains("After."));
+        // 2) Full HTML document with 4-space indented `<div hidden>` -> MUST strip!
+        let full_doc = "<!doctype html><html><body>\n\n    <div hidden>SECRET_FULL</div>\n<p>Keep.</p></body></html>\n";
+        let r_fd = sanitize_text(full_doc, true, true, false);
+        assert!(!r_fd.cleaned.contains("SECRET_FULL"), "leaked full-HTML indented hidden div");
+        assert!(r_fd.cleaned.contains("Keep."));
+
+        // (나) X1576: paragraph with quoted `"<!--"` + real comment + `<template>` MUST be pure deletion-only!
+        let x1576_like = concat!(
+            "Look at \"<!--\" in prose.\n",
+            "\n",
+            "<!-- real hidden comment -->\n",
+            "\n",
+            "<template>SECRET_TEMPLATE_PAYLOAD</template>\n",
+            "\n",
+            "Visible tail stays intact.\n",
+        );
+        let r_1576 = sanitize_text(x1576_like, true, true, false);
+        assert!(!r_1576.fail_closed_deny);
+        assert!(!r_1576.cleaned.contains("SECRET_TEMPLATE_PAYLOAD"), "leaked template");
+        assert!(!r_1576.cleaned.contains("real hidden comment"), "leaked comment");
+        assert!(!r_1576.cleaned.contains("&lt;"), "escaped < on X1576: {}", r_1576.cleaned);
+        assert!(r_1576.cleaned.contains("Look at \"<!--\" in prose."), "lost quoted opener");
+        assert!(r_1576.cleaned.contains("Visible tail stays intact."), "lost visible tail");
+        assert!(is_subseq(&r_1576.cleaned, x1576_like), "X1576 not deletion-only: {:?}", r_1576.cleaned);
+
+        // Empty `<template></template>` -> allow (0 FP); Declarative Shadow DOM `<template shadowrootmode="open">` preserved!
+        let empty_tmpl = "Hello <template></template> world.\n";
+        let r_et = sanitize_text(empty_tmpl, true, true, false);
+        assert_eq!(r_et.hidden_tags_stripped, 0);
+        assert_eq!(r_et.cleaned, empty_tmpl);
+
+        let dsd = "<div><template shadowrootmode=\"open\">KEEP_DSD</template>HIDE_LIGHT</div>\n";
+        let r_dsd = sanitize_text(dsd, true, true, false);
+        assert!(r_dsd.cleaned.contains("KEEP_DSD") && !r_dsd.cleaned.contains("HIDE_LIGHT"));
+
+        // (다) X1591: indented code (closed comment string) + visibility:hidden/visible + blank line + trailing paragraph
+        // MUST preserve 4-space indent (no fence), preserve blank line before trailing paragraph, and stay deletion-only outside element!
+        let x1591_like = concat!(
+            "    # indented code\n",
+            "    s = \"<!-- closed -->\"\n",
+            "\n",
+            "<div style=\"visibility:hidden\">SECRET_VIS <span style=\"visibility:visible\">RESCUED_VIS</span></div>\n",
+            "\n",
+            "Trailing paragraph stays separate.\n",
+        );
+        let r_1591 = sanitize_text(x1591_like, true, true, false);
+        assert!(!r_1591.fail_closed_deny);
+        assert!(!r_1591.cleaned.contains("SECRET_VIS"), "leaked visibility:hidden");
+        assert!(r_1591.cleaned.contains("RESCUED_VIS"), "lost visibility:visible child");
+        assert!(!r_1591.cleaned.contains("```"), "rewrote indented code to fence: {:?}", r_1591.cleaned);
+        assert!(
+            r_1591.cleaned.starts_with("    # indented code\n    s = \"<!-- closed -->\"\n\n"),
+            "mutated unrelated indented code prefix: {:?}",
+            r_1591.cleaned
+        );
+        assert!(
+            r_1591.cleaned.ends_with("\n\nTrailing paragraph stays separate.\n"),
+            "collapsed blank line or mutated trailing paragraph: {:?}",
+            r_1591.cleaned
+        );
+        let r_1591_2 = sanitize_text(&r_1591.cleaned, true, true, false);
+        assert_eq!(r_1591_2.cleaned, r_1591.cleaned, "X1591 not idempotent");
+
+        // Tightened contract: inline text outside the synthesized element span stays byte-for-byte untouched!
+        let inline_vis = "Before \"<!--\" <span style=\"visibility:hidden\">HIDE<span style=\"visibility:visible\">SHOW</span></span> after.\n";
+        let r_iv = sanitize_text(inline_vis, true, true, false);
+        assert!(!r_iv.cleaned.contains("HIDE") && r_iv.cleaned.contains("SHOW"));
+        assert!(!r_iv.cleaned.contains("&lt;"), "escaped < outside synthesized element: {:?}", r_iv.cleaned);
+        assert!(r_iv.cleaned.starts_with("Before \"<!--\" ") && r_iv.cleaned.ends_with(" after.\n"));
+    }
 }
