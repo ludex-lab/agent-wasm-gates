@@ -22,7 +22,7 @@ bash scripts/audit-public-release.sh
 - [x] **SHA-256 pin verification:** `shasum -a 256 -c SHA256SUMS.txt` passes 18/18 OK.
 - [x] **Unit & integration test suites (`v0.6.5`):**
   - `@naru/ipi-guard` (`v0.6.5`): `44/44` PASS (0 warnings)
-  - `@naru/skill-intake-guard` (`v0.1.4`): `17/17` PASS (0 warnings)
+  - `@naru/skill-intake-guard` (`v0.1.4`): `14/14` PASS (0 warnings)
   - `agent-wasm-gate` runner: `34/34` PASS (`--release` `7.07s`; 5-WASI full chain + `--cache-readonly --cwasm-sha256` TOCTOU pinning)
   - `scripts/demo-skill-intake.sh`: `3/3` PASS
   - `adapters/python`: `12/12` PASS (`test_wasm_gate_client.py` 5 + `test_two_stage_intake.py` 7, `0.78s`)
