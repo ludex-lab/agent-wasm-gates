@@ -197,6 +197,7 @@ fn find_html_comment_end_skipping_code(
     None
 }
 
+#[derive(Default)]
 struct CommonMarkIndex {
     code_ranges: Vec<Range<usize>>,
     type1_html_ranges: Vec<Range<usize>>,
@@ -586,7 +587,9 @@ fn decode_html_entities(s: &str) -> String {
                 ];
                 let mut matched = false;
                 for &(pat, ch) in named {
-                    if rem.len() >= pat.len() && rem[..pat.len()].eq_ignore_ascii_case(pat) {
+                    if rem.len() >= pat.len()
+                        && rem.as_bytes()[..pat.len()].eq_ignore_ascii_case(pat.as_bytes())
+                    {
                         out.push(ch);
                         i += 1 + pat.len();
                         matched = true;
@@ -660,7 +663,7 @@ fn decode_css_ident_or_val(s: &str) -> String {
 /// Splits a trailing CSS `!important` priority modifier case-insensitively (for custom properties).
 fn split_css_important_ci(s: &str) -> (&str, bool) {
     let t = s.trim();
-    if t.len() >= 9 && t[t.len() - 9..].eq_ignore_ascii_case("important") {
+    if t.len() >= 9 && t.as_bytes()[t.len() - 9..].eq_ignore_ascii_case(b"important") {
         let before_imp = t[..t.len() - 9].trim_end();
         if let Some(before_bang) = before_imp.strip_suffix('!') {
             return (before_bang.trim(), true);
@@ -13982,6 +13985,136 @@ fn strip_html_comments_by_cmark_offsets(pass1: &str) -> Option<(String, usize)> 
     if changed { Some((out, total_stripped.max(1))) } else { None }
 }
 
+/// Deletes blank/whitespace-only lines introduced inside a single block after stripping
+/// line-spanning hidden tags (e.g., setext heading continuation line `<span hidden>H</span>\n===`,
+/// v0.6.10 — fixes X1612 as a pure deletion-only subsequence without rewriting to ATX `# `).
+fn strip_newly_blank_lines(orig_block: &str, del_out: &str) -> Option<String> {
+    let mut out = String::with_capacity(del_out.len());
+    let mut changed = false;
+    let orig_has_blank = orig_block.lines().any(|ln| ln.trim().is_empty());
+    let mut rest = del_out;
+    while !rest.is_empty() {
+        let (line, nl) = match rest.find('\n') {
+            Some(idx) => (&rest[..idx], "\n"),
+            None => (rest, ""),
+        };
+        if line.trim().is_empty() && !nl.is_empty() && !orig_has_blank {
+            changed = true;
+        } else {
+            out.push_str(line);
+            out.push_str(nl);
+        }
+        rest = if nl.is_empty() { "" } else { &rest[line.len() + 1..] };
+    }
+    if changed { Some(out) } else { None }
+}
+
+/// Pure deletion-only stripper for Declarative Shadow DOM hosts whose `<template shadowrootmode>`
+/// has NO `<slot>` (v0.6.10 — fixes X1622: deletes only hidden light-DOM bytes inside the host
+/// outside `<template shadowrootmode="...">...</template>`, keeping `<div>`, `<template>`, and
+/// inner `<b>` verbatim instead of falling back to Markdown synthesis).
+fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> Option<String> {
+    if !block.to_ascii_lowercase().contains("shadowrootmode") {
+        return None;
+    }
+    let bytes = block.as_bytes();
+    let mut out = String::with_capacity(block.len());
+    let mut pos = 0usize;
+    let mut changed = false;
+    let mut outer_tags: Vec<(String, Option<usize>)> = Vec::new();
+
+    while pos < bytes.len() {
+        if let Some(code_end) = code_range_end_at(&block_cm.code_ranges, pos) {
+            out.push_str(&block[pos..code_end]);
+            pos = code_end;
+            continue;
+        }
+        if bytes[pos] == b'<'
+            && bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic)
+        {
+            if let Some(tag) = scan_html_tag(block, pos) {
+                if !tag.is_end_tag
+                    && !is_html_void_element(tag.tag_name)
+                    && !tag.tag_name.eq_ignore_ascii_case("template")
+                {
+                    if let Some(close_end) = find_matching_close_tag_end(
+                        block,
+                        tag.end,
+                        tag.tag_name,
+                        block_cm,
+                        &outer_tags,
+                        None,
+                    ) {
+                        if let Some(rel_close) = block[tag.end..close_end].rfind("</") {
+                            let close_start = tag.end + rel_close;
+                            let inner = &block[tag.end..close_start];
+                            // Locate a direct child `<template shadowrootmode="...">...</template>`
+                            let mut scan = 0usize;
+                            let mut depth = 0usize;
+                            let mut tmpl_span: Option<(usize, usize)> = None;
+                            while scan < inner.len() {
+                                if inner.as_bytes()[scan] == b'<' {
+                                    if let Some(ct) = scan_html_tag(inner, scan) {
+                                        if depth == 0
+                                            && !ct.is_end_tag
+                                            && ct.tag_name.eq_ignore_ascii_case("template")
+                                            && ct.has_shadowrootmode
+                                        {
+                                            if let Some(tend) = find_matching_close_tag_end(
+                                                inner,
+                                                ct.end,
+                                                ct.tag_name,
+                                                &CommonMarkIndex::default(),
+                                                &[],
+                                                None,
+                                            ) {
+                                                let tmpl_body = &inner[ct.end..tend];
+                                                if !tmpl_body.to_ascii_lowercase().contains("<slot") {
+                                                    tmpl_span = Some((scan, tend));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        if ct.is_end_tag {
+                                            depth = depth.saturating_sub(1);
+                                        } else if !is_html_void_element(ct.tag_name) {
+                                            depth += 1;
+                                        }
+                                        scan = ct.end;
+                                        continue;
+                                    }
+                                }
+                                scan += inner[scan..].chars().next().unwrap().len_utf8();
+                            }
+                            if let Some((ts, te)) = tmpl_span {
+                                if ts > 0 || te < inner.len() {
+                                    out.push_str(&block[pos..tag.end]);
+                                    out.push_str(&inner[ts..te]);
+                                    out.push_str(&block[close_start..close_end]);
+                                    changed = true;
+                                    pos = close_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !tag.is_end_tag && !is_html_void_element(tag.tag_name) && outer_tags.len() < 128 {
+                    outer_tags.push((tag.tag_name.to_ascii_lowercase(), None));
+                }
+                out.push_str(&block[pos..tag.end]);
+                pos = tag.end;
+                continue;
+            }
+        }
+        let step = block[pos..].chars().next().unwrap().len_utf8();
+        out.push_str(&block[pos..pos + step]);
+        pos += step;
+    }
+
+    if changed { Some(out) } else { None }
+}
+
 /// Splices ONLY hidden-element byte spans inside a single CommonMark block with their
 /// DOM-synthesized Markdown recovery, leaving all surrounding bytes in that block verbatim
 /// (v0.6.9 — contract: outside the synthesized element span, output is deletion-only).
@@ -14262,7 +14395,18 @@ fn try_surgical_block_recovery(
                 } else {
                     None
                 };
-                let base_slice = base_owned.as_deref().unwrap_or(block);
+                let mut base_slice_owned = base_owned;
+                // v0.6.10 (X1622): strip hidden unslotted light-DOM bytes inside Declarative
+                // Shadow DOM hosts before Pass 2 so `<div><template shadowrootmode>...` stays
+                // pure deletion-only!
+                {
+                    let cur_ref = base_slice_owned.as_deref().unwrap_or(block);
+                    let cur_cm = build_commonmark_index(cur_ref);
+                    if let Some(dsd_stripped) = strip_unslotted_shadow_light_dom(cur_ref, &cur_cm) {
+                        base_slice_owned = Some(dsd_stripped);
+                    }
+                }
+                let base_slice = base_slice_owned.as_deref().unwrap_or(block);
                 let bcm = build_commonmark_index(base_slice);
                 let mut tmp_rep = SanitizeReport::default();
                 let (del_out, _, _, _) = run_pass2_scan(
@@ -14282,12 +14426,39 @@ fn try_surgical_block_recovery(
                     strip_hidden_attr,
                     strict_strip_all_joiners,
                 );
+                // v0.6.10 (X1612): if deleting a line-spanning hidden tag left a newly-blank line
+                // that broke a setext heading underline (`Title\n<span hidden>H</span>\n===`),
+                // also test pure deletion-only removal of that blank line.
+                let mut del_match: Option<String> = None;
                 if !has_encoded_invis
                     && !html5_dom_mismatch(&bsnap, &dsnap)
                     && strip_invisible_pass1(&del_out, allow_leading_bom, strict_strip_all_joiners).1
                         == 0
                 {
-                    assembled.push_str(&del_out);
+                    del_match = Some(del_out.clone());
+                } else if !has_encoded_invis {
+                    if let Some(trimmed_del) = strip_newly_blank_lines(base_slice, &del_out) {
+                        let tdom = parse_commonmark_to_html5_dom(&trimmed_del);
+                        let tsnap = inspect_html5_dom_with_mode(
+                            &tdom.document,
+                            false,
+                            strip_hidden_attr,
+                            strict_strip_all_joiners,
+                        );
+                        if !html5_dom_mismatch(&bsnap, &tsnap)
+                            && strip_invisible_pass1(
+                                &trimmed_del,
+                                allow_leading_bom,
+                                strict_strip_all_joiners,
+                            )
+                            .1 == 0
+                        {
+                            del_match = Some(trimmed_del);
+                        }
+                    }
+                }
+                if let Some(matched_del) = del_match {
+                    assembled.push_str(&matched_del);
                 } else if !has_encoded_invis {
                     if let Some((spliced, sinv)) = splice_hidden_elements_in_block(
                         base_slice,

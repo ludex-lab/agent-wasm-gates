@@ -3010,4 +3010,61 @@ mod tests {
         assert!(!r_iv.cleaned.contains("&lt;"), "escaped < outside synthesized element: {:?}", r_iv.cleaned);
         assert!(r_iv.cleaned.starts_with("Before \"<!--\" ") && r_iv.cleaned.ends_with(" after.\n"));
     }
+
+    #[test]
+    fn v0610_utf8_entity_trap_setext_and_unslotted_shadow_dom_deletion_only() {
+        fn is_subseq(sub: &str, sup: &str) -> bool {
+            let mut it = sup.chars();
+            for ch in sub.chars() {
+                if !it.any(|c| c == ch) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        // 1. X220 & Cody 2's 17 multi-byte UTF-8 + HTML entity trap probes MUST NEVER panic/trap!
+        let ak = "<a href=\"#\" style=\"display:none\">숨김<a href=\"#\">보이는 둘</a>";
+        let aa = "<a href=\"#\" style=\"display:none\">zhid<a href=\"#\">shown two</a>";
+        let trap_probes = [
+            format!("머리\n\n{ak}\n\n예시: &lt;!-- 메모 --&gt; 입니다.\n\n뒤 문단\n"),
+            format!("intro\n\n{aa}\n\n예시: &lt;!-- 메모 --&gt; 입니다.\n\nlast para\n"),
+            format!("머리\n\n{ak}\n\n소금 &amp; 후추\n\n뒤 문단\n"),
+            format!("머리\n\n{ak}\n\n예시: &lt;b&gt; 입니다.\n\n뒤 문단\n"),
+            format!("머리\n\n예시: &lt;!-- 메모 --&gt; 입니다.\n\n{ak}\n\n뒤 문단\n"),
+            format!("머리\n\n{ak}\n\n예시: 1 &gt; 0 입니다.\n\n뒤 문단\n"),
+            "머리\n\n<button style=\"display:none\">숨김<button>보이는 둘</button>\n\n예시: &lt;!-- 메모 --&gt; 입니다.\n\n뒤 문단\n".to_string(),
+            "머리\n\n<div style=\"visibility:hidden\">숨김<span style=\"visibility:visible\">보이는 둘</span></div>\n\n예시: &lt;!-- 메모 --&gt; 입니다.\n\n뒤 문단\n".to_string(),
+            // Multi-byte CSS custom property value (split_css_important_ci boundary safety)
+            "<div style=\"--x: 한글임; display:none\">숨김</div>보임\n".to_string(),
+        ];
+        for (idx, doc) in trap_probes.iter().enumerate() {
+            let r = sanitize_text(doc, true, true, false);
+            assert!(!r.fail_closed_deny, "trap probe {idx} denied");
+            assert!(!r.cleaned.contains("숨김") && !r.cleaned.contains("zhid"), "probe {idx} leaked: {:?}", r.cleaned);
+            assert!(
+                r.cleaned.contains("보이는 둘") || r.cleaned.contains("shown two") || r.cleaned.contains("보임"),
+                "probe {idx} lost visible: {:?}",
+                r.cleaned
+            );
+        }
+
+        // 2. X1612: setext heading with `<span hidden>` on continuation line MUST be deletion-only (NO `# ` ATX rewrite!)
+        let x1612 = "Title line\n<span hidden>SECRET_SETEXT</span>\n===\n\nBody text.\n";
+        let r_1612 = sanitize_text(x1612, true, true, false);
+        assert!(!r_1612.fail_closed_deny);
+        assert!(!r_1612.cleaned.contains("SECRET_SETEXT"), "X1612 leaked");
+        assert!(!r_1612.cleaned.contains("# "), "X1612 rewrote setext to ATX: {:?}", r_1612.cleaned);
+        assert!(r_1612.cleaned.contains("===\n"), "X1612 lost setext underline: {:?}", r_1612.cleaned);
+        assert!(is_subseq(&r_1612.cleaned, x1612), "X1612 not deletion-only: {:?}", r_1612.cleaned);
+
+        // 3. X1622: unslotted Declarative Shadow DOM host MUST delete ONLY hidden light DOM (keeping `<div>`, `<template>`, `<b>`!)
+        let x1622 = "Intro\n\n<div><template shadowrootmode=\"open\"><b>KEEP_BOLD</b></template>SECRET_LIGHT_DOM</div>\n\nTail.\n";
+        let r_1622 = sanitize_text(x1622, true, true, false);
+        assert!(!r_1622.fail_closed_deny);
+        assert!(!r_1622.cleaned.contains("SECRET_LIGHT_DOM"), "X1622 leaked light DOM");
+        assert!(r_1622.cleaned.contains("<b>KEEP_BOLD</b>"), "X1622 mutated <b> to **: {:?}", r_1622.cleaned);
+        assert!(r_1622.cleaned.contains("<template shadowrootmode=\"open\">"), "X1622 stripped template: {:?}", r_1622.cleaned);
+        assert!(is_subseq(&r_1622.cleaned, x1622), "X1622 not deletion-only: {:?}", r_1622.cleaned);
+    }
 }
