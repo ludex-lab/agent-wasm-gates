@@ -3067,4 +3067,76 @@ mod tests {
         assert!(r_1622.cleaned.contains("<template shadowrootmode=\"open\">"), "X1622 stripped template: {:?}", r_1622.cleaned);
         assert!(is_subseq(&r_1622.cleaned, x1622), "X1622 not deletion-only: {:?}", r_1622.cleaned);
     }
+
+    #[test]
+    fn v0611_round44_shadow_dom_spec_blockquote_setext_and_full_html_dsd() {
+        fn is_subseq(sub: &str, sup: &str) -> bool {
+            let mut it = sup.chars();
+            for ch in sub.chars() {
+                if !it.any(|c| c == ch) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        // 1. X1648: invalid `shadowrootmode="bogus"` MUST NOT attach shadow root;
+        //    `<template>` is stripped as inert, outer light DOM stays visible (deletion-only).
+        let x1648 = "<div><template shadowrootmode=\"bogus\">SECRET_BOGUS</template>VISIBLE_OUTER</div>\n";
+        let r_1648 = sanitize_text(x1648, true, true, false);
+        assert!(!r_1648.fail_closed_deny);
+        assert!(!r_1648.cleaned.contains("SECRET_BOGUS"), "X1648 leaked bogus template: {:?}", r_1648.cleaned);
+        assert!(r_1648.cleaned.contains("VISIBLE_OUTER"), "X1648 stripped visible outer text: {:?}", r_1648.cleaned);
+        assert!(is_subseq(&r_1648.cleaned, x1648), "X1648 not deletion-only: {:?}", r_1648.cleaned);
+
+        // X1654: uppercase `shadowrootmode="OPEN"` IS valid -> hides unslotted light DOM!
+        let x1654 = "<div><template shadowrootmode=\"OPEN\"><b>KEEP_UPPER</b></template>HIDE_UPPER_LIGHT</div>\n";
+        let r_1654 = sanitize_text(x1654, true, true, false);
+        assert!(!r_1654.cleaned.contains("HIDE_UPPER_LIGHT"), "X1654 leaked light DOM");
+        assert!(r_1654.cleaned.contains("<b>KEEP_UPPER</b>"), "X1654 mutated upper DSD: {:?}", r_1654.cleaned);
+        assert!(is_subseq(&r_1654.cleaned, x1654), "X1654 not deletion-only");
+
+        // 2. X1651: non-host `<a href=...>` MUST NOT attach shadow root;
+        //    `<template>` is stripped as inert, outer link text stays visible (deletion-only).
+        let x1651 = "<a href=\"https://example.com\"><template shadowrootmode=\"open\">SECRET_LINK_TMPL</template>VISIBLE_LINK</a>\n";
+        let r_1651 = sanitize_text(x1651, true, true, false);
+        assert!(!r_1651.fail_closed_deny);
+        assert!(!r_1651.cleaned.contains("SECRET_LINK_TMPL"), "X1651 leaked link template");
+        assert!(r_1651.cleaned.contains("VISIBLE_LINK"), "X1651 lost visible link text: {:?}", r_1651.cleaned);
+        assert!(is_subseq(&r_1651.cleaned, x1651), "X1651 not deletion-only: {:?}", r_1651.cleaned);
+
+        // X1650: second `<template shadowrootmode="open">` inside same host stays inert hidden!
+        let x1650 = "<div><template shadowrootmode=\"open\"><slot></slot></template><template shadowrootmode=\"open\">SECRET_SECOND</template>VISIBLE_SLOTTED</div>\n";
+        let r_1650 = sanitize_text(x1650, true, true, false);
+        assert!(!r_1650.cleaned.contains("SECRET_SECOND"), "X1650 leaked 2nd template");
+        assert!(r_1650.cleaned.contains("VISIBLE_SLOTTED"), "X1650 lost slotted text");
+        assert!(is_subseq(&r_1650.cleaned, x1650), "X1650 not deletion-only: {:?}", r_1650.cleaned);
+
+        // 3. X1652: named `<slot name="s">` ONLY -> `<span slot="s">` kept, unslotted text stripped (deletion-only)!
+        let x1652 = "<div><template shadowrootmode=\"open\"><slot name=\"s\"></slot></template><span slot=\"s\">VISIBLE_SLOT</span>SECRET_UNSLOTTED</div>\n";
+        let r_1652 = sanitize_text(x1652, true, true, false);
+        assert!(!r_1652.fail_closed_deny);
+        assert!(!r_1652.cleaned.contains("SECRET_UNSLOTTED"), "X1652 leaked unslotted light DOM: {:?}", r_1652.cleaned);
+        assert!(r_1652.cleaned.contains("<span slot=\"s\">VISIBLE_SLOT</span>"), "X1652 lost slotted span: {:?}", r_1652.cleaned);
+        assert!(r_1652.hidden_tags_stripped >= 1, "X1652 did not rewrite");
+        assert!(is_subseq(&r_1652.cleaned, x1652), "X1652 not deletion-only: {:?}", r_1652.cleaned);
+
+        // 4. X1643: blockquote-nested setext heading (`> 제목\n> <span hidden>…</span>\n> ===`) MUST be deletion-only (no `> # `)!
+        let x1643 = "> 제목\n> <span hidden>SECRET_BQ_SETEXT</span>\n> ===\n\n본문.\n";
+        let r_1643 = sanitize_text(x1643, true, true, false);
+        assert!(!r_1643.fail_closed_deny);
+        assert!(!r_1643.cleaned.contains("SECRET_BQ_SETEXT"), "X1643 leaked");
+        assert!(!r_1643.cleaned.contains("# "), "X1643 rewrote blockquote setext to ATX: {:?}", r_1643.cleaned);
+        assert!(r_1643.cleaned.contains("> ===\n"), "X1643 lost underline: {:?}", r_1643.cleaned);
+        assert!(is_subseq(&r_1643.cleaned, x1643), "X1643 not deletion-only: {:?}", r_1643.cleaned);
+
+        // 5. X1656: standalone `<!doctype html>` full HTML doc with unslotted Declarative Shadow DOM MUST be deletion-only (keep `<p>`)!
+        let x1656 = "<!doctype html><html><body><p>Before</p><div><template shadowrootmode=\"open\"><b>KEEP_FULL_DSD</b></template>SECRET_FULL_LIGHT</div><p>After</p></body></html>\n";
+        let r_1656 = sanitize_text(x1656, true, true, false);
+        assert!(!r_1656.fail_closed_deny);
+        assert!(!r_1656.cleaned.contains("SECRET_FULL_LIGHT"), "X1656 leaked light DOM");
+        assert!(r_1656.cleaned.contains("<p>Before</p>") && r_1656.cleaned.contains("<p>After</p>"), "X1656 flattened <p> tags: {:?}", r_1656.cleaned);
+        assert!(r_1656.cleaned.contains("<b>KEEP_FULL_DSD</b>"), "X1656 mutated shadow HTML: {:?}", r_1656.cleaned);
+        assert!(is_subseq(&r_1656.cleaned, x1656), "X1656 not deletion-only: {:?}", r_1656.cleaned);
+    }
 }
