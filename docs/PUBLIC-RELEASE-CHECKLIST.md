@@ -20,8 +20,8 @@ bash scripts/audit-public-release.sh
 
 - [x] **Reproducible 6/6 `.wasm` builds:** `scripts/verify-reproducible.sh` passes 6/6 `BIT-IDENTICAL` across independent checkout paths (`rustc 1.100.1`, `CARGO_INCREMENTAL=0`, `--locked`).
 - [x] **SHA-256 pin verification:** `shasum -a 256 -c SHA256SUMS.txt` passes 18/18 OK.
-- [x] **Unit & integration test suites (`v0.6.10`):**
-  - `@naru/ipi-guard` (`v0.6.10`): `55/55` PASS (0 warnings; fixes `X220` multi-byte UTF-8 entity trap `17/17` probes, `X1612` deletion-only setext heading, and `X1622` deletion-only unslotted Declarative Shadow DOM)
+- [x] **Unit & integration test suites (`v0.6.11`):**
+  - `@naru/ipi-guard` (`v0.6.11`): `56/56` PASS (0 warnings; closes all 5 Round 44 cases — WHATWG `shadowrootmode` `open|closed`, 18-tag+custom host allowlist, named vs default `<slot>` DOM + deletion-only stripping, blockquote setext, and full-HTML DSD — all as pure deletion-only)
   - `@naru/skill-intake-guard` (`v0.1.4`): `14/14` PASS (0 warnings)
   - `agent-wasm-gate` runner: `34/34` PASS (`--release`; 5-WASI full chain + `--cache-readonly --cwasm-sha256` TOCTOU pinning)
   - `scripts/demo-skill-intake.sh`: `3/3` PASS
@@ -32,7 +32,7 @@ bash scripts/audit-public-release.sh
 
 ## 3. External Public Launch Actions (Operator / Maintainer)
 
-- [ ] **Stop criterion ① (`2/2` consecutive brand-new sealed rounds with `0` errors — currently `0/2`):** Run independent Round 39–43 + sealed `1,592` regression & Round 44 + 45 brand-new sealed rounds on `v0.6.10` (`38f5322c…`).
+- [ ] **Stop criterion ① (`2/2` consecutive brand-new sealed rounds with `0` errors — currently `0/2`):** Run independent Round 39–44 + sealed `1,619` regression & Round 45 + 46 brand-new sealed rounds on `v0.6.11` (`86e615da…`).
 - [ ] **Flip GitHub repository visibility** (`Settings → Danger Zone → Change visibility → Public`) — this also automatically lifts private-repo GitHub Actions spending-limit blocks so `.github/workflows/ci.yml` builds and attaches `agent-wasm-gate-x86_64-pc-windows-msvc.exe` on release publication.
 - [ ] **Enable Private Vulnerability Reporting** (`Settings → Code security → Private vulnerability reporting`) so the link in `SECURITY.md` is live.
 - [ ] **Set repository topics & description:** `webassembly`, `wasi`, `ai-security`, `prompt-injection`, `agent-governance`, `wasmtime`, `rust`.
