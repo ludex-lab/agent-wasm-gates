@@ -9203,6 +9203,74 @@ fn parse_scope_prelude(
 /// `@scope`, EOF auto-close, and CSS nesting `&`) and records ALL hiding-relevant declarations
 /// with full cascade metadata (`layer_order`, `specificity`, `source_order`).
 #[allow(clippy::too_many_arguments)]
+fn flush_parsed_rule_decls(
+    top_decls: &mut String,
+    parent_sel: Option<&str>,
+    scope_root: Option<&ScopeRoot>,
+    scope_limit: Option<&Vec<(Option<SelCombinator>, String)>>,
+    container_queries: &[ContainerQuery],
+    current_layer: Option<&str>,
+    hiding_keyframes: &HashSet<String>,
+    layer_names: &mut Vec<String>,
+    source_counter: &mut usize,
+    out_rules: &mut Vec<CssStyleRule>,
+    has_any_hiding: &mut bool,
+) {
+    let Some(sel_raw) = parent_sel else {
+        top_decls.clear();
+        return;
+    };
+    if top_decls.trim().is_empty() {
+        top_decls.clear();
+        return;
+    }
+    let decls = parse_css_declarations_list(top_decls);
+    if !decls.is_empty() {
+        let (ev, _) = eval_style_closed_grammar(top_decls);
+        let anim_hides = ev
+            .animation_names
+            .iter()
+            .any(|n| hiding_keyframes.contains(&n.to_ascii_lowercase()));
+        let svg_fill_hide = ev.style_fill.as_deref().is_some_and(|f| {
+            extract_css_url_fragment(f).is_none()
+                && (f == "none" || is_css_color_transparent(f))
+        }) || ev.style_fill_opacity_zero == Some(true);
+        let is_hiding_rule = ev.hides_self()
+            || ev.style_color_transparent == Some(true)
+            || ev.style_color_dark_transparent
+            || anim_hides
+            || ev.style_clip_path_url_id.is_some()
+            || ev.style_mask_url_id.is_some()
+            || ev.style_filter_url_id.is_some()
+            || svg_fill_hide;
+        if is_hiding_rule {
+            *has_any_hiding = true;
+        }
+        let layer_order = match current_layer {
+            Some(ln) => register_layer_name(layer_names, ln),
+            None => usize::MAX,
+        };
+        *source_counter += 1;
+        let src_ord = *source_counter;
+        let parts = parse_compound_selector_chain(sel_raw);
+        let spec = compute_chain_specificity(&parts);
+        if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 2048 {
+            out_rules.push(CssStyleRule {
+                parts,
+                scope_root: scope_root.cloned(),
+                scope_limit: scope_limit.cloned(),
+                container_queries: container_queries.to_vec(),
+                layer_order,
+                specificity: spec,
+                source_order: src_ord,
+                decls,
+                is_hiding_rule,
+            });
+        }
+    }
+    top_decls.clear();
+}
+
 fn parse_stylesheet_rules(
     css: &str,
     style_parent_ptr: Option<usize>,
@@ -9357,6 +9425,21 @@ fn parse_stylesheet_rules(
         if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
             // Indexed in pass 1
         } else if prel_low.starts_with("@media") {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let mq = prelude["@media".len()..].trim();
             if eval_media_query_list(mq) {
                 parse_stylesheet_rules(
@@ -9377,6 +9460,21 @@ fn parse_stylesheet_rules(
                 );
             }
         } else if prel_low.starts_with("@supports") {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let sc = prelude["@supports".len()..].trim();
             if eval_supports_condition(sc) {
                 parse_stylesheet_rules(
@@ -9397,6 +9495,21 @@ fn parse_stylesheet_rules(
                 );
             }
         } else if prel_low.starts_with("@container") {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let (cq, ok) = parse_container_query(prelude);
             if ok {
                 let mut next_cqs = container_queries.to_vec();
@@ -9419,6 +9532,21 @@ fn parse_stylesheet_rules(
                 );
             }
         } else if prel_low.starts_with("@layer") {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let raw_name = prelude["@layer".len()..].trim();
             let full_layer = if raw_name.is_empty() {
                 let seg = format!("__anon_{}", layer_names.len());
@@ -9453,6 +9581,21 @@ fn parse_stylesheet_rules(
                 depth + 1,
             );
         } else if prel_low.starts_with("@scope") {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let (new_root, new_limit) = parse_scope_prelude(prelude, style_parent_ptr);
             parse_stylesheet_rules(
                 body,
@@ -9471,6 +9614,23 @@ fn parse_stylesheet_rules(
                 depth + 1,
             );
         } else if !prelude.starts_with('@') {
+            if parent_sel.is_some() && !top_decls.trim().is_empty() {
+                // CSS Nesting L1 §3.2 (Round 51 X1920/#9418-#9422): flush declarations that precede
+                // a nested rule block so the nested rule receives a strictly higher `source_order`.
+                flush_parsed_rule_decls(
+                    &mut top_decls,
+                    parent_sel,
+                    scope_root,
+                    scope_limit,
+                    container_queries,
+                    current_layer,
+                    hiding_keyframes,
+                    layer_names,
+                    source_counter,
+                    out_rules,
+                    has_any_hiding,
+                );
+            }
             let raw_sels: Vec<&str> = split_top_level_commas(prelude)
                 .into_iter()
                 .map(str::trim)
@@ -9522,55 +9682,20 @@ fn parse_stylesheet_rules(
         i = close.saturating_add(1);
     }
 
-    // Record declarations belonging to `parent_sel` with full cascade metadata
-    if let Some(sel_raw) = parent_sel {
-        if !top_decls.trim().is_empty() {
-            let decls = parse_css_declarations_list(&top_decls);
-            if !decls.is_empty() {
-                let (ev, _) = eval_style_closed_grammar(&top_decls);
-                let anim_hides = ev
-                    .animation_names
-                    .iter()
-                    .any(|n| hiding_keyframes.contains(&n.to_ascii_lowercase()));
-                let svg_fill_hide = ev.style_fill.as_deref().is_some_and(|f| {
-                    extract_css_url_fragment(f).is_none()
-                        && (f == "none" || is_css_color_transparent(f))
-                }) || ev.style_fill_opacity_zero == Some(true);
-                let is_hiding_rule = ev.hides_self()
-                    || ev.style_color_transparent == Some(true)
-                    || ev.style_color_dark_transparent
-                    || anim_hides
-                    || ev.style_clip_path_url_id.is_some()
-                    || ev.style_mask_url_id.is_some()
-                    || ev.style_filter_url_id.is_some()
-                    || svg_fill_hide;
-                if is_hiding_rule {
-                    *has_any_hiding = true;
-                }
-                let layer_order = match current_layer {
-                    Some(ln) => register_layer_name(layer_names, ln),
-                    None => usize::MAX,
-                };
-                *source_counter += 1;
-                let src_ord = *source_counter;
-                let parts = parse_compound_selector_chain(sel_raw);
-                let spec = compute_chain_specificity(&parts);
-                if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 2048 {
-                    out_rules.push(CssStyleRule {
-                        parts,
-                        scope_root: scope_root.cloned(),
-                        scope_limit: scope_limit.cloned(),
-                        container_queries: container_queries.to_vec(),
-                        layer_order,
-                        specificity: spec,
-                        source_order: src_ord,
-                        decls,
-                        is_hiding_rule,
-                    });
-                }
-            }
-        }
-    }
+    // Record any remaining declarations belonging to `parent_sel` with full cascade metadata
+    flush_parsed_rule_decls(
+        &mut top_decls,
+        parent_sel,
+        scope_root,
+        scope_limit,
+        container_queries,
+        current_layer,
+        hiding_keyframes,
+        layer_names,
+        source_counter,
+        out_rules,
+        has_any_hiding,
+    );
 }
 
 /// Evaluates CSS `an+b` (`odd`, `even`, `2`, `2n+1`, `-n+3`, etc.) against a 1-based index (X529).
@@ -11659,7 +11784,11 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
             )
         })
     });
-    if !has_any_hiding && !has_any_unhiding {
+    let has_any_custom_prop = idx
+        .stylesheet_rules
+        .iter()
+        .any(|r| r.decls.iter().any(|d| d.prop.starts_with("--")));
+    if !has_any_hiding && !has_any_unhiding && !has_any_custom_prop {
         idx.stylesheet_rules.clear();
     }
     idx.rules_by_id.clear();
@@ -12170,19 +12299,29 @@ fn dom_elem_eval_hiding_ns(
                     .any(|(_, p, v)| !p.starts_with("--") && v.to_ascii_lowercase().contains("var("));
                 let mut owned_cp: Option<HashMap<String, String>> = None;
                 if has_self_cp {
-                    let mut eff_cp = elem_stack
+                    let mut raw_cp = elem_stack
                         .last()
                         .map(|e| (*e.custom_props).clone())
                         .unwrap_or_default();
+                    let mut touched: Vec<String> = Vec::new();
                     for (_, prop, val) in &resolved_decls {
                         if prop.starts_with("--") {
+                            touched.push(prop.clone());
                             if val.eq_ignore_ascii_case("initial") {
-                                eff_cp.remove(prop);
+                                raw_cp.remove(prop);
                             } else {
-                                let mut vis = vec![prop.clone()];
-                                if let Some(rv) = resolve_custom_prop_vars(val, &eff_cp, &mut vis, 0) {
-                                    eff_cp.insert(prop.clone(), rv);
-                                }
+                                raw_cp.insert(prop.clone(), val.clone());
+                            }
+                        }
+                    }
+                    let mut eff_cp = raw_cp.clone();
+                    for prop in touched {
+                        if let Some(raw_v) = raw_cp.get(&prop) {
+                            let mut vis = vec![prop.clone()];
+                            if let Some(rv) = resolve_custom_prop_vars(raw_v, &raw_cp, &mut vis, 0) {
+                                eff_cp.insert(prop, rv);
+                            } else {
+                                eff_cp.remove(&prop);
                             }
                         }
                     }
@@ -12202,20 +12341,25 @@ fn dom_elem_eval_hiding_ns(
                             match resolve_custom_prop_vars(val, eff_cp_ref, &mut vis, 0) {
                                 Some(rv) => std::borrow::Cow::Owned(rv),
                                 None => {
-                                    // Unresolved `var(--external)` with no local definition and no fallback:
-                                    // in offline HTML (Chrome 159), guaranteed-invalid `color`/`font-size`/`font` inherits parent (visible)
-                                    // rather than wiping an entire web page (`body { color: var(--fg); font: 16px var(--sans); }`).
-                                    if matches!(prop.as_str(), "color" | "-webkit-text-fill-color")
+                                    // CSS Custom Properties L1 §3 (Round 51 X1945/#9415): an unresolved/cyclic
+                                    // `display: var(--nope)` with no fallback is invalid at computed-value time (IACVT),
+                                    // so it STILL wins the cascade over earlier `display: none` and resets to `initial` (`inline`).
+                                    if prop == "display" {
+                                        std::borrow::Cow::Borrowed("initial")
+                                    } else if matches!(prop.as_str(), "color" | "-webkit-text-fill-color")
                                         && !saw_transparent_color
                                     {
+                                        // Unresolved `var(--external)` with no local definition and no fallback:
+                                        // in offline HTML (Chrome 159), guaranteed-invalid `color`/`font-size`/`font` inherits parent (visible)
+                                        // rather than wiping an entire web page (`body { color: var(--fg); font: 16px var(--sans); }`).
                                         continue;
-                                    }
-                                    if matches!(prop.as_str(), "font-size" | "font")
+                                    } else if matches!(prop.as_str(), "font-size" | "font")
                                         && !saw_hidden_fs
                                     {
                                         continue;
+                                    } else {
+                                        std::borrow::Cow::Borrowed(val.as_str())
                                     }
-                                    std::borrow::Cow::Borrowed(val.as_str())
                                 }
                             }
                         } else {
@@ -12879,14 +13023,24 @@ enum HostSelector {
     HostContext(String),
 }
 
-/// Per-property visibility declarations parsed from a shadow `<style>` rule block (`v0.6.15`:
-/// preserves intra-rule declaration order for `revert-layer` / `revert` and mixed `!important`).
+/// Static or `var(...)`-dependent value for `display`/`visibility` inside a shadow `<style>` rule
+/// (v0.6.17 — Round 51 X1937/X1939/X1941/#9401-#9414).
+#[derive(Clone, Debug)]
+enum ShadowPropVal {
+    Static(PropCascadeVal),
+    Dynamic(String),
+}
+
+/// Per-property visibility & custom-property declarations parsed from a shadow `<style>` rule block
+/// (`v0.6.15`: intra-rule order for `revert-layer`/`revert` & `!important`; `v0.6.17`: `--*` & `var()`).
 #[derive(Clone, Debug)]
 struct ShadowPropDecl {
     /// `(value, important, decl_idx)` entries for `display` (including `all:` resets).
-    display: Vec<(PropCascadeVal, bool, usize)>,
+    display: Vec<(ShadowPropVal, bool, usize)>,
     /// `(value, important, decl_idx)` entries for `visibility` (including `all:` resets).
-    visibility: Vec<(PropCascadeVal, bool, usize)>,
+    visibility: Vec<(ShadowPropVal, bool, usize)>,
+    /// `(prop_name, raw_val, important, decl_idx)` entries for `--*` custom properties.
+    custom_props: Vec<(String, String, bool, usize)>,
     /// Non-`display`/non-`visibility` hiding declaration (e.g. `opacity:0`, `font-size:0`, `clip-path`).
     other_hide: Option<(bool /* important */, Vec<String> /* hiding_props */)>,
 }
@@ -13009,23 +13163,141 @@ fn eval_other_shadow_hiding(entries: &[&CssDeclEntry]) -> Option<Vec<String>> {
     }
 }
 
+fn resolve_shadow_prop_val(
+    val: &ShadowPropVal,
+    eff_cp: &HashMap<String, String>,
+    is_visibility: bool,
+) -> Option<PropCascadeVal> {
+    match val {
+        ShadowPropVal::Static(v) => Some(*v),
+        ShadowPropVal::Dynamic(raw) => {
+            let mut vis = Vec::new();
+            match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
+                Some(resolved) => {
+                    if is_visibility {
+                        classify_visibility_cascade(&resolved)
+                    } else {
+                        classify_display_cascade(&resolved)
+                    }
+                }
+                None => {
+                    // CSS Custom Properties L1 §3 (IACVT — Round 51 #9409/#9410): unresolved/cyclic
+                    // `var()` with no fallback wins the cascade and becomes `unset` (`initial` = visible
+                    // for `display`, `inherit` for `visibility`).
+                    Some(if is_visibility {
+                        PropCascadeVal::Unset
+                    } else {
+                        PropCascadeVal::Show
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn classify_display_or_var(
+    raw: &str,
+    eff_cp: &HashMap<String, String>,
+) -> Option<PropCascadeVal> {
+    if raw.to_ascii_lowercase().contains("var(") {
+        let mut vis = Vec::new();
+        match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
+            Some(rv) => classify_display_cascade(&rv),
+            None => Some(PropCascadeVal::Show),
+        }
+    } else {
+        classify_display_cascade(raw)
+    }
+}
+
+fn classify_visibility_or_var(
+    raw: &str,
+    eff_cp: &HashMap<String, String>,
+) -> Option<PropCascadeVal> {
+    if raw.to_ascii_lowercase().contains("var(") {
+        let mut vis = Vec::new();
+        match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
+            Some(rv) => classify_visibility_cascade(&rv),
+            None => Some(PropCascadeVal::Unset),
+        }
+    } else {
+        classify_visibility_cascade(raw)
+    }
+}
+
+/// Resolves `--*` custom properties across inherited values and all 7 cascade tiers
+/// (respecting `@layer`, `!important`, `revert`, `revert-layer`, `initial`, `inherit`, `unset`,
+/// chained `var()` references, and cycle detection — Round 51 X1937/X1939/X1941/#9401-#9414).
+fn resolve_custom_props_cascade(
+    inherited: &HashMap<String, String>,
+    mut cands: Vec<(ShadowCascadeKey, u8 /* origin_scope */, usize /* orig_layer */, String, String)>,
+) -> HashMap<String, String> {
+    if cands.is_empty() {
+        return inherited.clone();
+    }
+    cands.sort_by_key(|(k, _, _, _, _)| *k);
+    let mut by_prop: HashMap<String, Vec<(u8, usize, String)>> = HashMap::new();
+    for (_, scope, orig_layer, prop, val) in cands {
+        let vlow = val.trim().to_ascii_lowercase();
+        if vlow == "revert-layer" {
+            if let Some(list) = by_prop.get_mut(&prop) {
+                list.retain(|(sc, ol, _)| !(*sc == scope && *ol == orig_layer));
+            }
+        } else if vlow == "revert" {
+            if let Some(list) = by_prop.get_mut(&prop) {
+                list.retain(|(sc, _, _)| *sc == 0);
+            }
+        } else {
+            by_prop.entry(prop).or_default().push((scope, orig_layer, val));
+        }
+    }
+    let mut raw_map = inherited.clone();
+    for (prop, list) in by_prop {
+        if let Some((_, _, val)) = list.last() {
+            let vlow = val.trim().to_ascii_lowercase();
+            if vlow == "initial" {
+                raw_map.remove(&prop);
+            } else if vlow != "inherit" && vlow != "unset" {
+                raw_map.insert(prop, val.clone());
+            }
+        }
+    }
+    // Substitute `var()` within custom properties on this element so inherited values are
+    // already resolved and cyclic/invalid declarations become guaranteed-invalid (removed).
+    let mut resolved = HashMap::with_capacity(raw_map.len());
+    for (k, raw_v) in &raw_map {
+        let mut vis = vec![k.clone()];
+        if let Some(rv) = resolve_custom_prop_vars(raw_v, &raw_map, &mut vis, 0) {
+            resolved.insert(k.clone(), rv);
+        }
+    }
+    resolved
+}
+
 fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
     let entries = parse_css_declarations_list(decls);
     if entries.is_empty() {
         return None;
     }
-    let mut display: Vec<(PropCascadeVal, bool, usize)> = Vec::new();
-    let mut visibility: Vec<(PropCascadeVal, bool, usize)> = Vec::new();
+    let mut display: Vec<(ShadowPropVal, bool, usize)> = Vec::new();
+    let mut visibility: Vec<(ShadowPropVal, bool, usize)> = Vec::new();
+    let mut custom_props: Vec<(String, String, bool, usize)> = Vec::new();
     let mut last_all_reset_imp: Option<usize> = None;
     let mut last_all_reset_norm: Option<usize> = None;
     for (di, d) in entries.iter().enumerate() {
-        if d.prop == "display" {
-            if let Some(val) = classify_display_cascade(&d.val) {
-                display.push((val, d.important, di));
+        if d.prop.starts_with("--") {
+            custom_props.push((d.prop.clone(), d.val.clone(), d.important, di));
+        } else if d.prop == "display" {
+            if d.val.to_ascii_lowercase().contains("var(") {
+                display.push((ShadowPropVal::Dynamic(d.val.clone()), d.important, di));
+            } else if let Some(val) = classify_display_cascade(&d.val) {
+                display.push((ShadowPropVal::Static(val), d.important, di));
             }
         } else if d.prop == "visibility" {
-            if let Some(val) = classify_visibility_cascade(&d.val) {
-                visibility.push((val, d.important, di));
+            if d.val.to_ascii_lowercase().contains("var(") {
+                visibility.push((ShadowPropVal::Dynamic(d.val.clone()), d.important, di));
+            } else if let Some(val) = classify_visibility_cascade(&d.val) {
+                visibility.push((ShadowPropVal::Static(val), d.important, di));
             }
         } else if d.prop == "all" {
             let vlow = d.val.trim().to_ascii_lowercase();
@@ -13040,7 +13312,7 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
                 _ => (None, None),
             };
             if let Some(dv) = dval {
-                display.push((dv, d.important, di));
+                display.push((ShadowPropVal::Static(dv), d.important, di));
                 if d.important {
                     last_all_reset_imp = Some(di);
                 } else {
@@ -13048,7 +13320,7 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
                 }
             }
             if let Some(vv) = vval {
-                visibility.push((vv, d.important, di));
+                visibility.push((ShadowPropVal::Static(vv), d.important, di));
             }
         }
     }
@@ -13058,6 +13330,7 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
         .enumerate()
         .filter(|&(di, d)| {
             d.important
+                && !d.prop.starts_with("--")
                 && !matches!(d.prop.as_str(), "display" | "visibility" | "all")
                 && last_all_reset_imp.is_none_or(|ri| di > ri)
         })
@@ -13071,6 +13344,7 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
             .enumerate()
             .filter(|&(di, d)| {
                 !d.important
+                    && !d.prop.starts_with("--")
                     && !matches!(d.prop.as_str(), "display" | "visibility" | "all")
                     && last_all_reset_imp.is_none()
                     && last_all_reset_norm.is_none_or(|ri| di > ri)
@@ -13081,12 +13355,13 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
         eval_other_shadow_hiding(&other_all).map(|props| (false, props))
     };
 
-    if display.is_empty() && visibility.is_empty() && other_hide.is_none() {
+    if display.is_empty() && visibility.is_empty() && custom_props.is_empty() && other_hide.is_none() {
         None
     } else {
         Some(ShadowPropDecl {
             display,
             visibility,
+            custom_props,
             other_hide,
         })
     }
@@ -13139,6 +13414,8 @@ struct SlottedCascadeContext {
     override_if_plain: ShadowCascadeOverride,
     /// Raw matched outer `::slotted(...)` rules `(decl, layer_order, specificity, source_order)`.
     matched_rules: Vec<(ShadowPropDecl, usize, (u32, u32, u32), usize)>,
+    /// Resolved custom properties inherited from the enclosing shadow host (Round 51 X1937/#9405-#9406).
+    inherited_cp: HashMap<String, String>,
 }
 
 /// Unified 7-tier CSS Cascade L4/L5 encapsulation resolver for `display`, `visibility`, and other
@@ -13162,9 +13439,16 @@ fn resolve_shadow_cascade_dom(
     has_ua_hidden: bool,
     outer_svg_idx: &SvgDocIndex,
     outer_elem_stack: &[ElemMatchInfo],
-) -> ShadowCascadeOverride {
-    if matched_host.is_empty() && matched_slotted.is_empty() {
-        return ShadowCascadeOverride::default();
+    extra_inherited_cp: Option<&HashMap<String, String>>,
+) -> (ShadowCascadeOverride, HashMap<String, String>) {
+    let mut base_cp: HashMap<String, String> = outer_elem_stack
+        .last()
+        .map(|e| (*e.custom_props).clone())
+        .unwrap_or_default();
+    if let Some(extra) = extra_inherited_cp {
+        for (k, v) in extra {
+            base_cp.insert(k.clone(), v.clone());
+        }
     }
     let shadow_sets_display = matched_host.iter().any(|(d, _, _, _)| !d.display.is_empty())
         || matched_slotted.iter().any(|(d, _, _, _)| !d.display.is_empty());
@@ -13177,74 +13461,37 @@ fn resolve_shadow_cascade_dom(
     let shadow_sets_other = matched_host.iter().any(|(d, _, _, _)| d.other_hide.is_some())
         || matched_slotted.iter().any(|(d, _, _, _)| d.other_hide.is_some());
 
-    let mut disp_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
-    let mut vis_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
-    let mut outer_declared_props: HashSet<String> = HashSet::new();
+    // First collect outer matched rules and inline declarations once so `--*` resolves BEFORE `var()`!
+    let mut outer_matched_decls: Vec<(ShadowCascadeKey, usize /* orig_layer */, &str, &str)> = Vec::new();
+    let mut cp_cands: Vec<(ShadowCascadeKey, u8, usize, String, String)> = Vec::new();
 
-    // Tier 1: UA stylesheet `[hidden] { display: none; }` (`scope = 0`)
-    if shadow_sets_display && has_ua_hidden {
-        disp_cands.push(((1, 0, 0, (0, 0, 0), 0), 0, 0, PropCascadeVal::Hide));
-    }
-
-    // Tier 2 (normal) & Tier 7 (`!important`): Inner shadow `:host` rules (`scope = 1`)
     for &(decl, layer_order, spec, order) in matched_host {
-        for &(val, imp, di) in &decl.display {
-            let tier = if imp { 7u8 } else { 2u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            disp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, val));
-        }
-        for &(val, imp, di) in &decl.visibility {
-            let tier = if imp { 7u8 } else { 2u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            vis_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, val));
+        for (pname, pval, imp, di) in &decl.custom_props {
+            let tier = if *imp { 7u8 } else { 2u8 };
+            let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+            let ord = order.saturating_mul(1024).saturating_add(*di);
+            cp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, pname.clone(), pval.clone()));
         }
     }
-
-    // Tier 3 (normal) & Tier 6 (`!important`): Outer shadow `::slotted(...)` rules (`scope = 2`)
     for &(decl, layer_order, spec, order) in matched_slotted {
-        for &(val, imp, di) in &decl.display {
-            let tier = if imp { 6u8 } else { 3u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            disp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, val));
-        }
-        for &(val, imp, di) in &decl.visibility {
-            let tier = if imp { 6u8 } else { 3u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            vis_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, val));
+        for (pname, pval, imp, di) in &decl.custom_props {
+            let tier = if *imp { 6u8 } else { 3u8 };
+            let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+            let ord = order.saturating_mul(1024).saturating_add(*di);
+            cp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, pname.clone(), pval.clone()));
         }
     }
-
-    // Tier 4 (normal) & Tier 5 (`!important`): Outer document stylesheet rules (`scope = 3`)
     if !outer_svg_idx.stylesheet_rules.is_empty() && !outer_elem_stack.is_empty() {
         let cur = outer_elem_stack.last().unwrap();
+        let mut seen_r: HashSet<usize> = HashSet::new();
         let mut collect_bucket = |indices: &[usize]| {
             for &r_idx in indices {
+                if !seen_r.insert(r_idx) {
+                    continue;
+                }
                 let rule = &outer_svg_idx.stylesheet_rules[r_idx];
                 if matches_css_rule(rule, outer_elem_stack, &outer_svg_idx.registered_properties) {
                     for (di, d) in rule.decls.iter().enumerate() {
-                        if !d.prop.starts_with("--") {
-                            outer_declared_props.insert(d.prop.clone());
-                        }
                         let tier = if d.important { 5u8 } else { 4u8 };
                         let layer_rank = if d.important {
                             usize::MAX - rule.layer_order
@@ -13253,36 +13500,10 @@ fn resolve_shadow_cascade_dom(
                         };
                         let ord = rule.source_order.saturating_mul(1024).saturating_add(di);
                         let key = (tier, 0u8, layer_rank, rule.specificity, ord);
-                        if shadow_sets_display && d.prop == "display" {
-                            if let Some(val) = classify_display_cascade(&d.val) {
-                                disp_cands.push((key, 3, rule.layer_order, val));
-                            }
-                        } else if shadow_sets_visibility && d.prop == "visibility" {
-                            if let Some(val) = classify_visibility_cascade(&d.val) {
-                                vis_cands.push((key, 3, rule.layer_order, val));
-                            }
-                        } else if d.prop == "all" {
-                            let vlow = d.val.trim().to_ascii_lowercase();
-                            let (dval, vval) = match vlow.as_str() {
-                                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
-                                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
-                                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
-                                "revert-layer" => (
-                                    Some(PropCascadeVal::RevertLayer),
-                                    Some(PropCascadeVal::RevertLayer),
-                                ),
-                                _ => (None, None),
-                            };
-                            if shadow_sets_display {
-                                if let Some(dv) = dval {
-                                    disp_cands.push((key, 3, rule.layer_order, dv));
-                                }
-                            }
-                            if shadow_sets_visibility {
-                                if let Some(vv) = vval {
-                                    vis_cands.push((key, 3, rule.layer_order, vv));
-                                }
-                            }
+                        if d.prop.starts_with("--") {
+                            cp_cands.push((key, 3, rule.layer_order, d.prop.clone(), d.val.clone()));
+                        } else {
+                            outer_matched_decls.push((key, rule.layer_order, d.prop.as_str(), d.val.as_str()));
                         }
                     }
                 }
@@ -13303,45 +13524,145 @@ fn resolve_shadow_cascade_dom(
             }
         }
     }
-
-    // Tier 4 (normal) & Tier 5 (`!important`): Element inline `style="..."` (`sub = 1`, `scope = 4`)
-    if let Some(st) = inline_style.filter(|s| !s.is_empty()) {
-        let dec = decode_html_entities(st);
-        for (di, d) in parse_css_declarations_list(&dec).into_iter().enumerate() {
-            if !d.prop.starts_with("--") {
-                outer_declared_props.insert(d.prop.clone());
-            }
+    let inline_parsed: Vec<CssDeclEntry> = inline_style
+        .filter(|s| !s.is_empty())
+        .map(|st| parse_css_declarations_list(&decode_html_entities(st)))
+        .unwrap_or_default();
+    for (di, d) in inline_parsed.iter().enumerate() {
+        if d.prop.starts_with("--") {
             let tier = if d.important { 5u8 } else { 4u8 };
             let key = (tier, 1u8, usize::MAX, (0, 0, 0), di);
-            if shadow_sets_display && d.prop == "display" {
-                if let Some(val) = classify_display_cascade(&d.val) {
-                    disp_cands.push((key, 4, usize::MAX, val));
+            cp_cands.push((key, 4, usize::MAX, d.prop.clone(), d.val.clone()));
+        }
+    }
+
+    let eff_cp = resolve_custom_props_cascade(&base_cp, cp_cands);
+
+    if !shadow_sets_display && !shadow_sets_visibility && !shadow_sets_other {
+        return (ShadowCascadeOverride::default(), eff_cp);
+    }
+
+    let mut disp_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
+    let mut vis_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
+    let mut outer_declared_props: HashSet<String> = HashSet::new();
+
+    // Tier 1: UA stylesheet `[hidden] { display: none; }` (`scope = 0`)
+    if shadow_sets_display && has_ua_hidden {
+        disp_cands.push(((1, 0, 0, (0, 0, 0), 0), 0, 0, PropCascadeVal::Hide));
+    }
+
+    // Tier 2 (normal) & Tier 7 (`!important`): Inner shadow `:host` rules (`scope = 1`)
+    for &(decl, layer_order, spec, order) in matched_host {
+        for (val, imp, di) in &decl.display {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+                let tier = if *imp { 7u8 } else { 2u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                disp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, resolved_v));
+            }
+        }
+        for (val, imp, di) in &decl.visibility {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+                let tier = if *imp { 7u8 } else { 2u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                vis_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, resolved_v));
+            }
+        }
+    }
+
+    // Tier 3 (normal) & Tier 6 (`!important`): Outer shadow `::slotted(...)` rules (`scope = 2`)
+    for &(decl, layer_order, spec, order) in matched_slotted {
+        for (val, imp, di) in &decl.display {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+                let tier = if *imp { 6u8 } else { 3u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                disp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, resolved_v));
+            }
+        }
+        for (val, imp, di) in &decl.visibility {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+                let tier = if *imp { 6u8 } else { 3u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                vis_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, resolved_v));
+            }
+        }
+    }
+
+    // Tier 4 (normal) & Tier 5 (`!important`): Outer document stylesheet rules (`scope = 3`)
+    for (key, orig_layer, prop, val) in outer_matched_decls {
+        outer_declared_props.insert(prop.to_owned());
+        if shadow_sets_display && prop == "display" {
+            if let Some(v) = classify_display_or_var(val, &eff_cp) {
+                disp_cands.push((key, 3, orig_layer, v));
+            }
+        } else if shadow_sets_visibility && prop == "visibility" {
+            if let Some(v) = classify_visibility_or_var(val, &eff_cp) {
+                vis_cands.push((key, 3, orig_layer, v));
+            }
+        } else if prop == "all" {
+            let vlow = val.trim().to_ascii_lowercase();
+            let (dval, vval) = match vlow.as_str() {
+                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
+                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
+                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
+                "revert-layer" => (
+                    Some(PropCascadeVal::RevertLayer),
+                    Some(PropCascadeVal::RevertLayer),
+                ),
+                _ => (None, None),
+            };
+            if shadow_sets_display {
+                if let Some(dv) = dval {
+                    disp_cands.push((key, 3, orig_layer, dv));
                 }
-            } else if shadow_sets_visibility && d.prop == "visibility" {
-                if let Some(val) = classify_visibility_cascade(&d.val) {
-                    vis_cands.push((key, 4, usize::MAX, val));
+            }
+            if shadow_sets_visibility {
+                if let Some(vv) = vval {
+                    vis_cands.push((key, 3, orig_layer, vv));
                 }
-            } else if d.prop == "all" {
-                let vlow = d.val.trim().to_ascii_lowercase();
-                let (dval, vval) = match vlow.as_str() {
-                    "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
-                    "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
-                    "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
-                    "revert-layer" => (
-                        Some(PropCascadeVal::RevertLayer),
-                        Some(PropCascadeVal::RevertLayer),
-                    ),
-                    _ => (None, None),
-                };
-                if shadow_sets_display {
-                    if let Some(dv) = dval {
-                        disp_cands.push((key, 4, usize::MAX, dv));
-                    }
+            }
+        }
+    }
+
+    // Tier 4 (normal) & Tier 5 (`!important`): Element inline `style="..."` (`sub = 1`, `scope = 4`)
+    for (di, d) in inline_parsed.iter().enumerate() {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        outer_declared_props.insert(d.prop.clone());
+        let tier = if d.important { 5u8 } else { 4u8 };
+        let key = (tier, 1u8, usize::MAX, (0, 0, 0), di);
+        if shadow_sets_display && d.prop == "display" {
+            if let Some(v) = classify_display_or_var(&d.val, &eff_cp) {
+                disp_cands.push((key, 4, usize::MAX, v));
+            }
+        } else if shadow_sets_visibility && d.prop == "visibility" {
+            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp) {
+                vis_cands.push((key, 4, usize::MAX, v));
+            }
+        } else if d.prop == "all" {
+            let vlow = d.val.trim().to_ascii_lowercase();
+            let (dval, vval) = match vlow.as_str() {
+                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
+                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
+                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
+                "revert-layer" => (
+                    Some(PropCascadeVal::RevertLayer),
+                    Some(PropCascadeVal::RevertLayer),
+                ),
+                _ => (None, None),
+            };
+            if shadow_sets_display {
+                if let Some(dv) = dval {
+                    disp_cands.push((key, 4, usize::MAX, dv));
                 }
-                if shadow_sets_visibility {
-                    if let Some(vv) = vval {
-                        vis_cands.push((key, 4, usize::MAX, vv));
-                    }
+            }
+            if shadow_sets_visibility {
+                if let Some(vv) = vval {
+                    vis_cands.push((key, 4, usize::MAX, vv));
                 }
             }
         }
@@ -13372,11 +13693,14 @@ fn resolve_shadow_cascade_dom(
             }
         }
     }
-    ShadowCascadeOverride {
-        display,
-        visibility,
-        other_hide,
-    }
+    (
+        ShadowCascadeOverride {
+            display,
+            visibility,
+            other_hide,
+        },
+        eff_cp,
+    )
 }
 
 /// Applies a resolved `ShadowCascadeOverride` to a DOM element's `eval` and `explicit_hide`
@@ -13434,6 +13758,7 @@ struct Pass1TagSummary {
     slot: Option<String>,
     name: Option<String>,
     hidden: Option<String>,
+    style: Option<String>,
     has_open: bool,
 }
 
@@ -13446,6 +13771,7 @@ impl Pass1TagSummary {
             slot: tag.first_slot.map(str::to_owned),
             name: tag.first_name.map(str::to_owned),
             hidden: tag.first_hidden.map(str::to_owned),
+            style: tag.first_style.map(str::to_owned),
             has_open: tag.has_open,
         }
     }
@@ -13455,7 +13781,7 @@ impl Pass1TagSummary {
             tag_name: &self.tag_name,
             is_end_tag: false,
             end: 0,
-            first_style: None,
+            first_style: self.style.as_deref(),
             first_hidden: self.hidden.as_deref(),
             first_slot: self.slot.as_deref(),
             first_name: self.name.as_deref(),
@@ -13507,19 +13833,159 @@ fn matches_host_context_pass1(
     false
 }
 
+fn collect_pass1_inherited_custom_props(
+    ancestors: &[Pass1TagSummary],
+    outer_svg_idx: Option<&SvgDocIndex>,
+    base_cp: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let has_oidx_cp = outer_svg_idx.is_some_and(|oidx| {
+        oidx.stylesheet_rules
+            .iter()
+            .any(|r| r.decls.iter().any(|d| d.prop.starts_with("--")))
+    });
+    let has_anc_style = ancestors.iter().any(|a| a.style.is_some());
+    if !has_oidx_cp && !has_anc_style {
+        return base_cp.clone();
+    }
+    let mut cur_cp = base_cp.clone();
+    let apply_for_tag = |tag: &ParsedHtmlTag<'_>,
+                         is_root: bool,
+                         cp: &mut HashMap<String, String>| {
+        let mut cands: Vec<(ShadowCascadeKey, u8, usize, String, String)> = Vec::new();
+        if let Some(oidx) = outer_svg_idx {
+            if has_oidx_cp {
+                let tlow = tag.tag_name.to_ascii_lowercase();
+                let id_dec = tag.first_id.map(decode_html_entities);
+                let cls_dec = tag.first_class.map(decode_html_entities);
+                let mut seen: HashSet<usize> = HashSet::new();
+                let mut collect_b = |indices: &[usize]| {
+                    for &r_idx in indices {
+                        if !seen.insert(r_idx) {
+                            continue;
+                        }
+                        let rule = &oidx.stylesheet_rules[r_idx];
+                        let matched = match rule.parts.as_slice() {
+                            [(_, s0)] => {
+                                (is_root && s0.trim().eq_ignore_ascii_case(":root"))
+                                    || matches_simple_compound_tag(s0, tag)
+                            }
+                            _ => false,
+                        };
+                        if matched {
+                            for (di, d) in rule.decls.iter().enumerate() {
+                                if d.prop.starts_with("--") {
+                                    let tier = if d.important { 5u8 } else { 4u8 };
+                                    let layer_rank = if d.important {
+                                        usize::MAX - rule.layer_order
+                                    } else {
+                                        rule.layer_order
+                                    };
+                                    let ord = rule.source_order.saturating_mul(1024).saturating_add(di);
+                                    cands.push((
+                                        (tier, 0u8, layer_rank, rule.specificity, ord),
+                                        3,
+                                        rule.layer_order,
+                                        d.prop.clone(),
+                                        d.val.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                };
+                collect_b(&oidx.rules_universal);
+                if let Some(tr) = oidx.rules_by_tag.get(&tlow) {
+                    collect_b(tr);
+                }
+                if let Some(ref c) = cls_dec {
+                    for w in c.split_ascii_whitespace() {
+                        if let Some(cr) = oidx.rules_by_class.get(w) {
+                            collect_b(cr);
+                        }
+                    }
+                }
+                if let Some(ref id) = id_dec {
+                    if let Some(ir) = oidx.rules_by_id.get(id.trim()) {
+                        collect_b(ir);
+                    }
+                }
+            }
+        }
+        if let Some(st) = tag.first_style.filter(|s| !s.is_empty()) {
+            let dec = decode_html_entities(st);
+            for (di, d) in parse_css_declarations_list(&dec).into_iter().enumerate() {
+                if d.prop.starts_with("--") {
+                    let tier = if d.important { 5u8 } else { 4u8 };
+                    cands.push((
+                        (tier, 1u8, usize::MAX, (0, 0, 0), di),
+                        4,
+                        usize::MAX,
+                        d.prop,
+                        d.val,
+                    ));
+                }
+            }
+        }
+        if !cands.is_empty() {
+            *cp = resolve_custom_props_cascade(cp, cands);
+        }
+    };
+    let has_html = ancestors.iter().any(|a| a.tag_name.eq_ignore_ascii_case("html"));
+    let has_body = ancestors.iter().any(|a| a.tag_name.eq_ignore_ascii_case("body"));
+    if !has_html {
+        let p = ParsedHtmlTag {
+            tag_name: "html",
+            is_end_tag: false,
+            end: 0,
+            first_style: None,
+            first_hidden: None,
+            first_slot: None,
+            first_name: None,
+            first_id: None,
+            first_class: None,
+            first_media: None,
+            first_type: None,
+            has_shadowrootmode: false,
+            has_open: false,
+        };
+        apply_for_tag(&p, true, &mut cur_cp);
+    }
+    if !has_body {
+        let p = ParsedHtmlTag {
+            tag_name: "body",
+            is_end_tag: false,
+            end: 0,
+            first_style: None,
+            first_hidden: None,
+            first_slot: None,
+            first_name: None,
+            first_id: None,
+            first_class: None,
+            first_media: None,
+            first_type: None,
+            has_shadowrootmode: false,
+            has_open: false,
+        };
+        apply_for_tag(&p, false, &mut cur_cp);
+    }
+    for anc in ancestors {
+        let p = anc.as_parsed();
+        apply_for_tag(&p, anc.tag_name.eq_ignore_ascii_case("html"), &mut cur_cp);
+    }
+    cur_cp
+}
+
 /// Pass-1 counterpart to `resolve_shadow_cascade_dom`: evaluates the exact 7-tier cascade for
 /// `tag` (with optional inner `:host`, outer `::slotted(...)`, document stylesheet, inline style,
-/// and UA `[hidden]`) so Pass 1 deletes ONLY genuinely hidden hosts/slotted elements.
+/// custom properties, and UA `[hidden]`) so Pass 1 deletes ONLY genuinely hidden hosts/slotted elements.
 fn resolve_shadow_cascade_pass1(
     matched_host: &[(&ShadowPropDecl, usize /* layer_order */, (u32, u32, u32), usize)],
     matched_slotted: &[(&ShadowPropDecl, usize /* layer_order */, (u32, u32, u32), usize)],
     tag: &ParsedHtmlTag<'_>,
     parent_tag: Option<&ParsedHtmlTag<'_>>,
     outer_svg_idx: Option<&SvgDocIndex>,
-) -> ShadowCascadeOverride {
-    if matched_host.is_empty() && matched_slotted.is_empty() {
-        return ShadowCascadeOverride::default();
-    }
+    inherited_cp: &HashMap<String, String>,
+) -> (ShadowCascadeOverride, HashMap<String, String>) {
     let shadow_sets_display = matched_host.iter().any(|(d, _, _, _)| !d.display.is_empty())
         || matched_slotted.iter().any(|(d, _, _, _)| !d.display.is_empty());
     let shadow_sets_visibility = matched_host
@@ -13528,58 +13994,27 @@ fn resolve_shadow_cascade_pass1(
         || matched_slotted
             .iter()
             .any(|(d, _, _, _)| !d.visibility.is_empty());
-    let has_ua_hidden = tag
-        .first_hidden
-        .is_some_and(|hv| !decode_html_entities(hv).eq_ignore_ascii_case("until-found"));
-    let mut disp_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
-    let mut vis_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
-    let mut outer_declared_props: HashSet<String> = HashSet::new();
+    let shadow_sets_other = matched_host.iter().any(|(d, _, _, _)| d.other_hide.is_some())
+        || matched_slotted.iter().any(|(d, _, _, _)| d.other_hide.is_some());
 
-    if shadow_sets_display && has_ua_hidden {
-        disp_cands.push(((1, 0, 0, (0, 0, 0), 0), 0, 0, PropCascadeVal::Hide));
-    }
+    let mut cp_cands: Vec<(ShadowCascadeKey, u8, usize, String, String)> = Vec::new();
+    let mut outer_entries: Vec<(ShadowCascadeKey, usize, bool /* matches_hide */, bool /* could_show */, &str, &str)> =
+        Vec::new();
+
     for &(decl, layer_order, spec, order) in matched_host {
-        for &(val, imp, di) in &decl.display {
-            let tier = if imp { 7u8 } else { 2u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            disp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, val));
-        }
-        for &(val, imp, di) in &decl.visibility {
-            let tier = if imp { 7u8 } else { 2u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            vis_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, val));
+        for (pname, pval, imp, di) in &decl.custom_props {
+            let tier = if *imp { 7u8 } else { 2u8 };
+            let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+            let ord = order.saturating_mul(1024).saturating_add(*di);
+            cp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, pname.clone(), pval.clone()));
         }
     }
     for &(decl, layer_order, spec, order) in matched_slotted {
-        for &(val, imp, di) in &decl.display {
-            let tier = if imp { 6u8 } else { 3u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            disp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, val));
-        }
-        for &(val, imp, di) in &decl.visibility {
-            let tier = if imp { 6u8 } else { 3u8 };
-            let layer_rank = if imp {
-                usize::MAX - layer_order
-            } else {
-                layer_order
-            };
-            let ord = order.saturating_mul(1024).saturating_add(di);
-            vis_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, val));
+        for (pname, pval, imp, di) in &decl.custom_props {
+            let tier = if *imp { 6u8 } else { 3u8 };
+            let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+            let ord = order.saturating_mul(1024).saturating_add(*di);
+            cp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, pname.clone(), pval.clone()));
         }
     }
     if let Some(oidx) = outer_svg_idx {
@@ -13616,47 +14051,19 @@ fn resolve_shadow_cascade_pass1(
                         };
                         let ord = rule.source_order.saturating_mul(1024).saturating_add(di);
                         let key = (tier, 0u8, layer_rank, rule.specificity, ord);
-                        if shadow_sets_display && d.prop == "display" {
-                            if let Some(val) = classify_display_cascade(&d.val) {
-                                if (val == PropCascadeVal::Hide && rule_matches_hide)
-                                    || (val != PropCascadeVal::Hide && rule_could_show)
-                                {
-                                    disp_cands.push((key, 3, rule.layer_order, val));
-                                }
+                        if d.prop.starts_with("--") {
+                            if rule_matches_hide {
+                                cp_cands.push((key, 3, rule.layer_order, d.prop.clone(), d.val.clone()));
                             }
-                        } else if shadow_sets_visibility && d.prop == "visibility" {
-                            if let Some(val) = classify_visibility_cascade(&d.val) {
-                                if (val == PropCascadeVal::Hide && rule_matches_hide)
-                                    || (val != PropCascadeVal::Hide && rule_could_show)
-                                {
-                                    vis_cands.push((key, 3, rule.layer_order, val));
-                                }
-                            }
-                        } else if d.prop == "all" && rule_could_show {
-                            let vlow = d.val.trim().to_ascii_lowercase();
-                            let (dval, vval) = match vlow.as_str() {
-                                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
-                                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
-                                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
-                                "revert-layer" => (
-                                    Some(PropCascadeVal::RevertLayer),
-                                    Some(PropCascadeVal::RevertLayer),
-                                ),
-                                _ => (None, None),
-                            };
-                            if shadow_sets_display {
-                                if let Some(dv) = dval {
-                                    disp_cands.push((key, 3, rule.layer_order, dv));
-                                }
-                            }
-                            if shadow_sets_visibility {
-                                if let Some(vv) = vval {
-                                    vis_cands.push((key, 3, rule.layer_order, vv));
-                                }
-                            }
-                        }
-                        if rule_could_show && !d.prop.starts_with("--") {
-                            outer_declared_props.insert(d.prop.clone());
+                        } else {
+                            outer_entries.push((
+                                key,
+                                rule.layer_order,
+                                rule_matches_hide,
+                                rule_could_show,
+                                d.prop.as_str(),
+                                d.val.as_str(),
+                            ));
                         }
                     }
                 }
@@ -13679,43 +14086,155 @@ fn resolve_shadow_cascade_pass1(
             }
         }
     }
-    if let Some(st) = tag.first_style.filter(|s| !s.is_empty()) {
-        let dec = decode_html_entities(st);
-        for (di, d) in parse_css_declarations_list(&dec).into_iter().enumerate() {
-            if !d.prop.starts_with("--") {
-                outer_declared_props.insert(d.prop.clone());
-            }
+    let inline_parsed: Vec<CssDeclEntry> = tag
+        .first_style
+        .filter(|s| !s.is_empty())
+        .map(|st| parse_css_declarations_list(&decode_html_entities(st)))
+        .unwrap_or_default();
+    for (di, d) in inline_parsed.iter().enumerate() {
+        if d.prop.starts_with("--") {
             let tier = if d.important { 5u8 } else { 4u8 };
-            let key = (tier, 1u8, usize::MAX, (0, 0, 0), di);
-            if shadow_sets_display && d.prop == "display" {
-                if let Some(val) = classify_display_cascade(&d.val) {
-                    disp_cands.push((key, 4, usize::MAX, val));
+            cp_cands.push((
+                (tier, 1u8, usize::MAX, (0, 0, 0), di),
+                4,
+                usize::MAX,
+                d.prop.clone(),
+                d.val.clone(),
+            ));
+        }
+    }
+
+    let eff_cp = resolve_custom_props_cascade(inherited_cp, cp_cands);
+
+    if !shadow_sets_display && !shadow_sets_visibility && !shadow_sets_other {
+        return (ShadowCascadeOverride::default(), eff_cp);
+    }
+
+    let has_ua_hidden = tag
+        .first_hidden
+        .is_some_and(|hv| !decode_html_entities(hv).eq_ignore_ascii_case("until-found"));
+    let mut disp_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
+    let mut vis_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
+    let mut outer_declared_props: HashSet<String> = HashSet::new();
+
+    if shadow_sets_display && has_ua_hidden {
+        disp_cands.push(((1, 0, 0, (0, 0, 0), 0), 0, 0, PropCascadeVal::Hide));
+    }
+    for &(decl, layer_order, spec, order) in matched_host {
+        for (val, imp, di) in &decl.display {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+                let tier = if *imp { 7u8 } else { 2u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                disp_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, resolved_v));
+            }
+        }
+        for (val, imp, di) in &decl.visibility {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+                let tier = if *imp { 7u8 } else { 2u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                vis_cands.push(((tier, 0, layer_rank, spec, ord), 1, layer_order, resolved_v));
+            }
+        }
+    }
+    for &(decl, layer_order, spec, order) in matched_slotted {
+        for (val, imp, di) in &decl.display {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+                let tier = if *imp { 6u8 } else { 3u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                disp_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, resolved_v));
+            }
+        }
+        for (val, imp, di) in &decl.visibility {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+                let tier = if *imp { 6u8 } else { 3u8 };
+                let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
+                let ord = order.saturating_mul(1024).saturating_add(*di);
+                vis_cands.push(((tier, 0, layer_rank, spec, ord), 2, layer_order, resolved_v));
+            }
+        }
+    }
+    for (key, orig_layer, rule_matches_hide, rule_could_show, prop, val) in outer_entries {
+        if shadow_sets_display && prop == "display" {
+            if let Some(v) = classify_display_or_var(val, &eff_cp) {
+                if (v == PropCascadeVal::Hide && rule_matches_hide)
+                    || (v != PropCascadeVal::Hide && rule_could_show)
+                {
+                    disp_cands.push((key, 3, orig_layer, v));
                 }
-            } else if shadow_sets_visibility && d.prop == "visibility" {
-                if let Some(val) = classify_visibility_cascade(&d.val) {
-                    vis_cands.push((key, 4, usize::MAX, val));
+            }
+        } else if shadow_sets_visibility && prop == "visibility" {
+            if let Some(v) = classify_visibility_or_var(val, &eff_cp) {
+                if (v == PropCascadeVal::Hide && rule_matches_hide)
+                    || (v != PropCascadeVal::Hide && rule_could_show)
+                {
+                    vis_cands.push((key, 3, orig_layer, v));
                 }
-            } else if d.prop == "all" {
-                let vlow = d.val.trim().to_ascii_lowercase();
-                let (dval, vval) = match vlow.as_str() {
-                    "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
-                    "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
-                    "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
-                    "revert-layer" => (
-                        Some(PropCascadeVal::RevertLayer),
-                        Some(PropCascadeVal::RevertLayer),
-                    ),
-                    _ => (None, None),
-                };
-                if shadow_sets_display {
-                    if let Some(dv) = dval {
-                        disp_cands.push((key, 4, usize::MAX, dv));
-                    }
+            }
+        } else if prop == "all" && rule_could_show {
+            let vlow = val.trim().to_ascii_lowercase();
+            let (dval, vval) = match vlow.as_str() {
+                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
+                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
+                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
+                "revert-layer" => (
+                    Some(PropCascadeVal::RevertLayer),
+                    Some(PropCascadeVal::RevertLayer),
+                ),
+                _ => (None, None),
+            };
+            if shadow_sets_display {
+                if let Some(dv) = dval {
+                    disp_cands.push((key, 3, orig_layer, dv));
                 }
-                if shadow_sets_visibility {
-                    if let Some(vv) = vval {
-                        vis_cands.push((key, 4, usize::MAX, vv));
-                    }
+            }
+            if shadow_sets_visibility {
+                if let Some(vv) = vval {
+                    vis_cands.push((key, 3, orig_layer, vv));
+                }
+            }
+        }
+        if rule_could_show {
+            outer_declared_props.insert(prop.to_owned());
+        }
+    }
+    for (di, d) in inline_parsed.iter().enumerate() {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        outer_declared_props.insert(d.prop.clone());
+        let tier = if d.important { 5u8 } else { 4u8 };
+        let key = (tier, 1u8, usize::MAX, (0, 0, 0), di);
+        if shadow_sets_display && d.prop == "display" {
+            if let Some(v) = classify_display_or_var(&d.val, &eff_cp) {
+                disp_cands.push((key, 4, usize::MAX, v));
+            }
+        } else if shadow_sets_visibility && d.prop == "visibility" {
+            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp) {
+                vis_cands.push((key, 4, usize::MAX, v));
+            }
+        } else if d.prop == "all" {
+            let vlow = d.val.trim().to_ascii_lowercase();
+            let (dval, vval) = match vlow.as_str() {
+                "initial" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Show)),
+                "unset" => (Some(PropCascadeVal::Show), Some(PropCascadeVal::Unset)),
+                "revert" => (Some(PropCascadeVal::Revert), Some(PropCascadeVal::Revert)),
+                "revert-layer" => (
+                    Some(PropCascadeVal::RevertLayer),
+                    Some(PropCascadeVal::RevertLayer),
+                ),
+                _ => (None, None),
+            };
+            if shadow_sets_display {
+                if let Some(dv) = dval {
+                    disp_cands.push((key, 4, usize::MAX, dv));
+                }
+            }
+            if shadow_sets_visibility {
+                if let Some(vv) = vval {
+                    vis_cands.push((key, 4, usize::MAX, vv));
                 }
             }
         }
@@ -13743,11 +14262,14 @@ fn resolve_shadow_cascade_pass1(
             }
         }
     }
-    ShadowCascadeOverride {
-        display,
-        visibility,
-        other_hide,
-    }
+    (
+        ShadowCascadeOverride {
+            display,
+            visibility,
+            other_hide,
+        },
+        eff_cp,
+    )
 }
 
 /// Returns true iff `inner` is a valid single compound selector (no combinators ` `, `>`, `+`, `~`
@@ -14302,8 +14824,10 @@ struct ShadowSlotInfo {
     default_slot_visible: Option<bool>,
     /// First `<slot name="k">` in tree order -> `true` if visible, `false` if hidden.
     named_slot_visible: HashMap<String, bool>,
-    /// Unified 5-tier cascade result for `:host` / `:host(...)` / `:host-context(...)`.
+    /// Unified 7-tier cascade result for `:host` / `:host(...)` / `:host-context(...)`.
     host_override: ShadowCascadeOverride,
+    /// Resolved custom properties on the shadow host (inherited by shadow tree & `::slotted()` children).
+    host_custom_props: HashMap<String, String>,
     /// `::slotted(<compound>)` rules from shadow `<style>` with layer, specificity, and source order.
     slotted_rules: Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
     /// Encapsulated `SvgDocIndex` built from `<style>` blocks inside this shadow root.
@@ -14320,6 +14844,7 @@ fn collect_slot_info_inner(
     shadow_idx: &SvgDocIndex,
     elem_stack: &mut Vec<ElemMatchInfo>,
     shadow_depth: usize,
+    root_inherited_cp: &HashMap<String, String>,
     info: &mut ShadowSlotInfo,
 ) {
     let mut next_state = state;
@@ -14336,7 +14861,11 @@ fn collect_slot_info_inner(
         let attrs_ref = attrs.borrow();
         if !shadow_idx.stylesheet_rules.is_empty() {
             let mut em = build_elem_match_info(node, parent_node, &local_low, &attrs_ref, (1, 1, 1, 1));
-            em.custom_props = inherit_custom_props(elem_stack.last(), &shadow_idx.registered_properties);
+            em.custom_props = if elem_stack.is_empty() && !root_inherited_cp.is_empty() {
+                std::rc::Rc::new(root_inherited_cp.clone())
+            } else {
+                inherit_custom_props(elem_stack.last(), &shadow_idx.registered_properties)
+            };
             elem_stack.push(em);
             pushed = true;
         }
@@ -14359,6 +14888,11 @@ fn collect_slot_info_inner(
                 shadow_idx,
                 elem_stack,
                 &slotted_ctx.matched_rules,
+                if slotted_ctx.inherited_cp.is_empty() {
+                    Some(root_inherited_cp)
+                } else {
+                    Some(&slotted_ctx.inherited_cp)
+                },
                 shadow_depth + 1,
             );
             if let Some((_, _, ref inner_sinfo)) = inner_shadow {
@@ -14444,6 +14978,7 @@ fn collect_slot_info_inner(
             shadow_idx,
             elem_stack,
             shadow_depth,
+            root_inherited_cp,
             info,
         );
     }
@@ -14462,6 +14997,7 @@ fn find_declarative_shadow_root(
     outer_svg_idx: &SvgDocIndex,
     outer_elem_stack: &[ElemMatchInfo],
     outer_slotted: &[(ShadowPropDecl, usize, (u32, u32, u32), usize)],
+    extra_inherited_cp: Option<&HashMap<String, String>>,
 ) -> Option<(Handle, Handle, ShadowSlotInfo)> {
     find_declarative_shadow_root_depth(
         node,
@@ -14470,6 +15006,7 @@ fn find_declarative_shadow_root(
         outer_svg_idx,
         outer_elem_stack,
         outer_slotted,
+        extra_inherited_cp,
         0,
     )
 }
@@ -14482,6 +15019,7 @@ fn find_declarative_shadow_root_depth(
     outer_svg_idx: &SvgDocIndex,
     outer_elem_stack: &[ElemMatchInfo],
     outer_slotted: &[(ShadowPropDecl, usize, (u32, u32, u32), usize)],
+    extra_inherited_cp: Option<&HashMap<String, String>>,
     shadow_depth: usize,
 ) -> Option<(Handle, Handle, ShadowSlotInfo)> {
     if shadow_depth > 8 {
@@ -14516,7 +15054,12 @@ fn find_declarative_shadow_root_depth(
                     collect_shadow_style_text_dom(tc, &mut css_buf);
                     let scoping = parse_shadow_scoping_css(&css_buf);
                     let mut host_override = ShadowCascadeOverride::default();
-                    if !scoping.host_rules.is_empty() || !outer_slotted.is_empty() {
+                    let mut host_custom_props = HashMap::new();
+                    if !scoping.host_rules.is_empty()
+                        || !outer_slotted.is_empty()
+                        || !scoping.slotted_rules.is_empty()
+                        || !shadow_idx.stylesheet_rules.is_empty()
+                    {
                         if let NodeData::Element {
                             name: hname,
                             attrs: hattrs,
@@ -14536,9 +15079,19 @@ fn find_declarative_shadow_root_depth(
                             let mut matched_host: Vec<(&ShadowPropDecl, usize, (u32, u32, u32), usize)> =
                                 Vec::new();
                             for (hsel, layer_order, spec, ord, decl) in &scoping.host_rules {
-                                let hides_hint = decl.display.iter().any(|&(v, _, _)| v == PropCascadeVal::Hide)
-                                    || decl.visibility.iter().any(|&(v, _, _)| v == PropCascadeVal::Hide)
-                                    || decl.other_hide.is_some();
+                                let hides_hint = decl.display.iter().any(|(v, _, _)| {
+                                    matches!(
+                                        v,
+                                        ShadowPropVal::Static(PropCascadeVal::Hide)
+                                            | ShadowPropVal::Dynamic(_)
+                                    )
+                                }) || decl.visibility.iter().any(|(v, _, _)| {
+                                    matches!(
+                                        v,
+                                        ShadowPropVal::Static(PropCascadeVal::Hide)
+                                            | ShadowPropVal::Dynamic(_)
+                                    )
+                                }) || decl.other_hide.is_some();
                                 let matched = match hsel {
                                     HostSelector::Any => true,
                                     HostSelector::Host(sel) => matches_compound_selector_in_stack(
@@ -14561,20 +15114,24 @@ fn find_declarative_shadow_root_depth(
                                 && dom_attr_value(&hattrs_ref, "hidden").is_some_and(|hv| {
                                     !decode_html_entities(hv).eq_ignore_ascii_case("until-found")
                                 });
-                            host_override = resolve_shadow_cascade_dom(
+                            let (ov, hcp) = resolve_shadow_cascade_dom(
                                 &matched_host,
                                 &matched_slotted_refs,
                                 dom_attr_value(&hattrs_ref, "style"),
                                 has_ua_hidden,
                                 outer_svg_idx,
                                 outer_elem_stack,
+                                extra_inherited_cp,
                             );
+                            host_override = ov;
+                            host_custom_props = hcp;
                         }
                     }
                     let mut info = ShadowSlotInfo {
                         default_slot_visible: None,
                         named_slot_visible: HashMap::new(),
                         host_override,
+                        host_custom_props: host_custom_props.clone(),
                         slotted_rules: scoping.slotted_rules,
                         shadow_idx: SvgDocIndex::default(),
                     };
@@ -14588,6 +15145,7 @@ fn find_declarative_shadow_root_depth(
                         &shadow_idx,
                         &mut sstack,
                         shadow_depth,
+                        &host_custom_props,
                         &mut info,
                     );
                     info.shadow_idx = shadow_idx;
@@ -14642,7 +15200,14 @@ fn eval_shadow_light_child(
             if slots.slotted_rules.is_empty()
                 || (elem_ns(name.ns.as_ref()) == DomNs::Html && clow == "slot")
             {
-                return (false, SlottedCascadeContext::default());
+                return (
+                    false,
+                    SlottedCascadeContext {
+                        override_if_plain: ShadowCascadeOverride::default(),
+                        matched_rules: Vec::new(),
+                        inherited_cp: slots.host_custom_props.clone(),
+                    },
+                );
             }
             let cinfo = build_elem_match_info(
                 child,
@@ -14657,9 +15222,17 @@ fn eval_shadow_light_child(
             let mut matched_slotted_owned: Vec<(ShadowPropDecl, usize, (u32, u32, u32), usize)> =
                 Vec::new();
             for (sel, layer_order, spec, ord, decl) in &slots.slotted_rules {
-                let hides_hint = decl.display.iter().any(|&(v, _, _)| v == PropCascadeVal::Hide)
-                    || decl.visibility.iter().any(|&(v, _, _)| v == PropCascadeVal::Hide)
-                    || decl.other_hide.is_some();
+                let hides_hint = decl.display.iter().any(|(v, _, _)| {
+                    matches!(
+                        v,
+                        ShadowPropVal::Static(PropCascadeVal::Hide) | ShadowPropVal::Dynamic(_)
+                    )
+                }) || decl.visibility.iter().any(|(v, _, _)| {
+                    matches!(
+                        v,
+                        ShadowPropVal::Static(PropCascadeVal::Hide) | ShadowPropVal::Dynamic(_)
+                    )
+                }) || decl.other_hide.is_some();
                 if matches_compound_selector_in_stack(
                     sel, &cstack, 0, None, None, hides_hint, 0,
                 ) {
@@ -14668,26 +15241,35 @@ fn eval_shadow_light_child(
                 }
             }
             if matched_slotted_refs.is_empty() {
-                return (false, SlottedCascadeContext::default());
+                return (
+                    false,
+                    SlottedCascadeContext {
+                        override_if_plain: ShadowCascadeOverride::default(),
+                        matched_rules: Vec::new(),
+                        inherited_cp: slots.host_custom_props.clone(),
+                    },
+                );
             }
             let mut full_stack = outer_elem_stack.to_vec();
             full_stack.push(cinfo);
             let has_ua_hidden = strip_hidden_attr
                 && dom_attr_value(&attrs_ref, "hidden")
                     .is_some_and(|hv| !decode_html_entities(hv).eq_ignore_ascii_case("until-found"));
-            let ov = resolve_shadow_cascade_dom(
+            let (ov, _) = resolve_shadow_cascade_dom(
                 &[],
                 &matched_slotted_refs,
                 dom_attr_value(&attrs_ref, "style"),
                 has_ua_hidden,
                 outer_svg_idx,
                 &full_stack,
+                Some(&slots.host_custom_props),
             );
             (
                 false,
                 SlottedCascadeContext {
                     override_if_plain: ov,
                     matched_rules: matched_slotted_owned,
+                    inherited_cp: slots.host_custom_props.clone(),
                 },
             )
         }
@@ -15050,6 +15632,11 @@ fn walk_dom_snapshot_ex(
                     svg_idx,
                     elem_stack,
                     &slotted_ctx.matched_rules,
+                    if slotted_ctx.inherited_cp.is_empty() {
+                        None
+                    } else {
+                        Some(&slotted_ctx.inherited_cp)
+                    },
                 )
             } else {
                 None
@@ -15494,6 +16081,11 @@ fn render_dom_node_markdown_inner(
                     svg_idx,
                     elem_stack,
                     &slotted_ctx.matched_rules,
+                    if slotted_ctx.inherited_cp.is_empty() {
+                        None
+                    } else {
+                        Some(&slotted_ctx.inherited_cp)
+                    },
                 )
             } else {
                 None
@@ -15914,6 +16506,11 @@ fn render_dom_node_plain_ex(
                     svg_idx,
                     elem_stack,
                     &slotted_ctx.matched_rules,
+                    if slotted_ctx.inherited_cp.is_empty() {
+                        None
+                    } else {
+                        Some(&slotted_ctx.inherited_cp)
+                    },
                 )
             } else {
                 None
@@ -16328,6 +16925,7 @@ struct Pass1ShadowAnalysis {
     default_slot_vis: Option<bool>,
     named_slot_vis: HashMap<String, bool>,
     host_hidden: bool,
+    host_custom_props: HashMap<String, String>,
     slotted_rules: Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
 }
 
@@ -16393,6 +16991,7 @@ fn analyze_shadow_template_pass1(
     outer_slotted: &[(&ShadowPropDecl, usize, (u32, u32, u32), usize)],
     tmpl_body: &str,
     outer_svg_idx: Option<&SvgDocIndex>,
+    base_inherited_cp: &HashMap<String, String>,
     shadow_depth: usize,
 ) -> Pass1ShadowAnalysis {
     if shadow_depth > 8 {
@@ -16400,6 +16999,7 @@ fn analyze_shadow_template_pass1(
             default_slot_vis: None,
             named_slot_vis: HashMap::new(),
             host_hidden: false,
+            host_custom_props: HashMap::new(),
             slotted_rules: Vec::new(),
         };
     }
@@ -16456,12 +17056,14 @@ fn analyze_shadow_template_pass1(
         }
     }
     let parent_summary = outer_ancestors.last().map(Pass1TagSummary::as_parsed);
-    let host_ov = resolve_shadow_cascade_pass1(
+    let anc_cp = collect_pass1_inherited_custom_props(outer_ancestors, outer_svg_idx, base_inherited_cp);
+    let (host_ov, host_custom_props) = resolve_shadow_cascade_pass1(
         &matched_host,
         outer_slotted,
         host_tag,
         parent_summary.as_ref(),
         outer_svg_idx,
+        &anc_cp,
     );
     let host_hidden = host_ov.hides_any();
 
@@ -16565,12 +17167,13 @@ fn analyze_shadow_template_pass1(
                         }
                     }
                     if !matched_inner.is_empty() {
-                        let inner_ov = resolve_shadow_cascade_pass1(
+                        let (inner_ov, _) = resolve_shadow_cascade_pass1(
                             &matched_inner,
                             &[],
                             &st,
                             None,
                             None,
+                            &host_custom_props,
                         );
                         self_hidden = inner_ov.hides_any();
                     }
@@ -16601,12 +17204,18 @@ fn analyze_shadow_template_pass1(
                                         .iter()
                                         .map(|(d, l, s, o)| (d, *l, *s, *o))
                                         .collect();
+                                let nested_base_cp = tstack
+                                    .last()
+                                    .and_then(|f| f.inner_shadow.as_ref())
+                                    .map(|s| &s.host_custom_props)
+                                    .unwrap_or(&host_custom_props);
                                 let ia = analyze_shadow_template_pass1(
                                     &st,
                                     &nested_anc,
                                     &psl_refs,
                                     &host_inner[bs..be],
                                     None,
+                                    nested_base_cp,
                                     shadow_depth + 1,
                                 );
                                 if ia.host_hidden {
@@ -16625,12 +17234,18 @@ fn analyze_shadow_template_pass1(
                             .map(|(d, l, s, o)| (d, *l, *s, *o))
                             .collect();
                     let p_tag = parent_tag_for_slotted.as_ref().map(Pass1TagSummary::as_parsed);
-                    let sl_ov = resolve_shadow_cascade_pass1(
+                    let sl_base_cp = tstack
+                        .last()
+                        .and_then(|f| f.inner_shadow.as_ref())
+                        .map(|s| &s.host_custom_props)
+                        .unwrap_or(&host_custom_props);
+                    let (sl_ov, _) = resolve_shadow_cascade_pass1(
                         &[],
                         &psl_refs,
                         &st,
                         p_tag.as_ref(),
                         None,
+                        sl_base_cp,
                     );
                     if sl_ov.hides_any() {
                         anc_hidden = true;
@@ -16672,6 +17287,7 @@ fn analyze_shadow_template_pass1(
         default_slot_vis,
         named_slot_vis,
         host_hidden,
+        host_custom_props,
         slotted_rules: scoping.slotted_rules,
     }
 }
@@ -16690,10 +17306,15 @@ fn strip_unslotted_shadow_light_dom(
     let mut changed = false;
     let mut outer_tags: Vec<(String, Option<usize>)> = Vec::new();
     let mut outer_ancestors: Vec<Pass1TagSummary> = Vec::new();
-    // Active enclosing shadow hosts' `::slotted(...)` rules keyed by direct-child `outer_tags.len()`
-    // so a kept slotted child that is ITSELF a shadow host resolves outer `::slotted` + inner `:host` together (Round 49).
-    let mut outer_slotted_stack: Vec<(usize, Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>)> =
-        Vec::new();
+    // Active enclosing shadow hosts' `::slotted(...)` rules + resolved custom properties keyed by
+    // direct-child `outer_tags.len()` so a kept slotted child that is ITSELF a shadow host resolves
+    // outer `::slotted` + inner `:host` and inherits host `--*` together (Round 49/51).
+    let mut outer_slotted_stack: Vec<(
+        usize,
+        Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
+        HashMap<String, String>,
+    )> = Vec::new();
+    let empty_cp: HashMap<String, String> = HashMap::new();
 
     while pos < bytes.len() {
         if let Some(code_end) = code_range_end_at(&block_cm.code_ranges, pos) {
@@ -16718,13 +17339,15 @@ fn strip_unslotted_shadow_light_dom(
                     {
                         outer_ancestors.truncate(idx);
                     }
-                    outer_slotted_stack.retain(|(d, _)| *d <= outer_tags.len());
+                    outer_slotted_stack.retain(|(d, _, _)| *d <= outer_tags.len());
                     out.push_str(&block[pos..tag.end]);
                     pos = tag.end;
                     continue;
                 }
-                let mut kept_host_slotted_rules: Option<Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>> =
-                    None;
+                let mut kept_host_slotted_entry: Option<(
+                    Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
+                    HashMap<String, String>,
+                )> = None;
                 if !is_html_void_element(tag.tag_name) && is_valid_shadow_host_tag(&tlow) {
                     if let Some(close_end) = find_matching_close_tag_end(
                         block,
@@ -16744,11 +17367,15 @@ fn strip_unslotted_shadow_light_dom(
                                 let cur_depth = outer_tags.len();
                                 let mut enclosing_slotted: Vec<(&ShadowPropDecl, usize, (u32, u32, u32), usize)> =
                                     Vec::new();
-                                if let Some((d, rules)) = outer_slotted_stack.last() {
-                                    if *d == cur_depth && !tag.tag_name.eq_ignore_ascii_case("slot") {
-                                        for (ssel, slayer, sspec, sord, sdecl) in rules {
-                                            if matches_simple_compound_tag(ssel, &tag) {
-                                                enclosing_slotted.push((sdecl, *slayer, *sspec, *sord));
+                                let mut enclosing_cp: &HashMap<String, String> = &empty_cp;
+                                if let Some((d, rules, hcp)) = outer_slotted_stack.last() {
+                                    if *d == cur_depth {
+                                        enclosing_cp = hcp;
+                                        if !tag.tag_name.eq_ignore_ascii_case("slot") {
+                                            for (ssel, slayer, sspec, sord, sdecl) in rules {
+                                                if matches_simple_compound_tag(ssel, &tag) {
+                                                    enclosing_slotted.push((sdecl, *slayer, *sspec, *sord));
+                                                }
                                             }
                                         }
                                     }
@@ -16759,6 +17386,7 @@ fn strip_unslotted_shadow_light_dom(
                                     &enclosing_slotted,
                                     &inner[bs..be],
                                     outer_svg_idx,
+                                    enclosing_cp,
                                     0,
                                 );
                                 if analysis.host_hidden {
@@ -16834,6 +17462,7 @@ fn strip_unslotted_shadow_light_dom(
                                                                     &matched_sl,
                                                                     &cinner[cbs..cbe],
                                                                     outer_svg_idx,
+                                                                    &analysis.host_custom_props,
                                                                     1,
                                                                 );
                                                                 hidden_by_slotted = ca.host_hidden;
@@ -16841,12 +17470,13 @@ fn strip_unslotted_shadow_light_dom(
                                                         }
                                                     }
                                                     if !child_is_host && !matched_sl.is_empty() {
-                                                        let sl_ov = resolve_shadow_cascade_pass1(
+                                                        let (sl_ov, _) = resolve_shadow_cascade_pass1(
                                                             &[],
                                                             &matched_sl,
                                                             &ct,
                                                             Some(&tag),
                                                             outer_svg_idx,
+                                                            &analysis.host_custom_props,
                                                         );
                                                         hidden_by_slotted = sl_ov.hides_any();
                                                     }
@@ -16888,8 +17518,13 @@ fn strip_unslotted_shadow_light_dom(
                                     pos = close_end;
                                     continue;
                                 }
-                                if !analysis.slotted_rules.is_empty() {
-                                    kept_host_slotted_rules = Some(analysis.slotted_rules);
+                                if !analysis.slotted_rules.is_empty()
+                                    || !analysis.host_custom_props.is_empty()
+                                {
+                                    kept_host_slotted_entry = Some((
+                                        analysis.slotted_rules,
+                                        analysis.host_custom_props,
+                                    ));
                                 }
                             }
                         }
@@ -16898,8 +17533,8 @@ fn strip_unslotted_shadow_light_dom(
                 if !tag.is_end_tag && !is_html_void_element(tag.tag_name) && outer_tags.len() < 128 {
                     outer_tags.push((tlow, None));
                     outer_ancestors.push(Pass1TagSummary::from_parsed(&tag));
-                    if let Some(sl_rules) = kept_host_slotted_rules {
-                        outer_slotted_stack.push((outer_tags.len(), sl_rules));
+                    if let Some((sl_rules, hcp)) = kept_host_slotted_entry {
+                        outer_slotted_stack.push((outer_tags.len(), sl_rules, hcp));
                     }
                 }
                 out.push_str(&block[pos..tag.end]);

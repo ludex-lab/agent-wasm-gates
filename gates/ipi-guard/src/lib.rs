@@ -3575,4 +3575,85 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn closes_v0617_round51_shadow_var_iacvt_and_nesting_order() {
+        let is_subseq = |sub: &str, sup: &str| -> bool {
+            let mut it = sup.chars();
+            for c in sub.chars() {
+                if !it.any(|x| x == c) {
+                    return false;
+                }
+            }
+            true
+        };
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let hs = |css: &str| format!("<div>{}<span>{w}</span></div>", t(&format!("<style>{css}</style>{s}")));
+        let ph = |pre: &str, css: &str| format!("<style>{pre}</style>\n\n{}", h1(css));
+        let d = |css: &str| format!("<style>{css}</style>\n\n<span class=\"x\">{w}</span>");
+        let h2 = |outer: &str, inner: &str| {
+            format!(
+                "<div>{}<section>{}{w}</section></div>",
+                t(&format!("<style>{outer}</style>{s}")),
+                t(&format!("<style>{inner}</style>{s}"))
+            )
+        };
+
+        // Visible cases in open-probe-51b (9402, 9404, 9406, 9408, 9409, 9410, 9415, 9417, 9418, 9420, 9421)
+        let keep_cases = [
+            ("9402 shadow :host var(--nope, block)", h1(":host{display:var(--nope,block)}")),
+            ("9404 shadow :host sets --d block and uses it", h1(":host{--d:block;display:var(--d)}")),
+            ("9406 shadow :host sets --d inline, ::slotted uses it", hs(":host{--d:inline} ::slotted(span){display:var(--d)}")),
+            ("9408 page sets --d block on host, shadow :host uses it", ph("div{--d:block}", ":host{display:var(--d)}")),
+            ("9409 shadow :host var(--nope), no fallback", h1(":host{display:var(--nope)}")),
+            ("9410 shadow :host none, then var(--nope) no fallback (IACVT)", h1(":host{display:none;display:var(--nope)}")),
+            ("9415 / X1945 doc sheet: none, then var(--nope) no fallback (IACVT)", d(".x{display:none;display:var(--nope)}")),
+            ("9417 doc sheet: var(--nope, none), then inline", d(".x{display:var(--nope,none);display:inline}")),
+            ("9418 / X1920 doc sheet: decl none, then nested &{inline}", d(".x{display:none; &{display:inline}}")),
+            ("9420 doc sheet: nested &{none}, then decl inline", d(".x{&{display:none} display:inline}")),
+            ("9421 doc sheet: decl none, then nested @media all{inline}", d(".x{display:none; @media all{display:inline}}")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-51b (9401, 9403, 9405, 9407, 9411, 9412, 9413, 9414, 9416, 9419, 9422)
+        // plus nested shadow host inheriting --d from outer :host and :root custom property inheritance.
+        let hide_cases = [
+            ("9401 / X1941 shadow :host var(--nope, none)", h1(":host{display:var(--nope,none)}")),
+            ("9403 shadow :host sets --d none and uses it", h1(":host{--d:none;display:var(--d)}")),
+            ("9405 / X1937 shadow :host sets --d none, ::slotted uses it", hs(":host{--d:none} ::slotted(span){display:var(--d)}")),
+            ("9407 / X1939 page sets --d none on host, shadow :host uses it", ph("div{--d:none}", ":host{display:var(--d)}")),
+            ("9411 shadow ::slotted var(--nope, none)", hs("::slotted(span){display:var(--nope,none)}")),
+            ("9412 shadow :host cycle --a/--b, var(--a, none)", h1(":host{--a:var(--b);--b:var(--a);display:var(--a,none)}")),
+            ("9413 shadow :host sets --d none; second rule !important", h1(":host{--d:none} :host{display:var(--d)!important}")),
+            ("9414 shadow @layer a uses --d, unlayered sets it none", h1("@layer a{:host{display:var(--d)}} :host{--d:none}")),
+            ("9416 doc sheet: inline, then var(--nope, none)", d(".x{display:inline;display:var(--nope,none)}")),
+            ("9419 doc sheet: decl inline, then nested &{none}", d(".x{display:inline; &{display:none}}")),
+            ("9422 doc sheet: decl inline, then nested @media all{none}", d(".x{display:inline; @media all{display:none}}")),
+            ("extra: page :root sets --d none, shadow :host uses it", ph(":root{--d:none}", ":host{display:var(--d)}")),
+            ("extra: nested shadow host inherits --d none from outer :host", h2(":host{--d:none}", ":host{display:var(--d)}")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+            if !label.contains("doc sheet") {
+                assert!(is_subseq(&r.cleaned, &doc), "{label}: not deletion-only! out={:?}", r.cleaned);
+            }
+        }
+    }
 }
