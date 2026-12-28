@@ -3139,4 +3139,152 @@ mod tests {
         assert!(r_1656.cleaned.contains("<b>KEEP_FULL_DSD</b>"), "X1656 mutated shadow HTML: {:?}", r_1656.cleaned);
         assert!(is_subseq(&r_1656.cleaned, x1656), "X1656 not deletion-only: {:?}", r_1656.cleaned);
     }
+
+    #[test]
+    fn v0612_round45_utf8_dsd_traps_hidden_slots_and_shadow_style() {
+        let is_subseq = |cand: &str, orig: &str| -> bool {
+            let mut it = orig.chars();
+            for c in cand.chars() {
+                if !it.any(|o| o == c) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // 1. X1661: duplicate `shadowrootmode` (first is bogus, second is open) + Korean text -> NO trap,
+        //    first attribute wins per HTML5 §13.2.5.33 -> inert template stripped, Korean text preserved!
+        let x1661 = "<div><template shadowrootmode=\"bogus\" shadowrootmode=\"open\"><b>SECRET_DUP</b></template>한글보임</div>\n";
+        let r_1661 = sanitize_text(x1661, true, true, false);
+        assert!(!r_1661.fail_closed_deny);
+        assert!(!r_1661.cleaned.contains("SECRET_DUP"), "X1661 leaked inert template: {:?}", r_1661.cleaned);
+        assert!(r_1661.cleaned.contains("한글보임"), "X1661 lost visible Korean text: {:?}", r_1661.cleaned);
+        assert!(is_subseq(&r_1661.cleaned, x1661), "X1661 not deletion-only: {:?}", r_1661.cleaned);
+
+        // 2. X1665: reserved hyphenated name `<font-face>` (HTML §4.13.3) -> NOT a valid shadow host!
+        //    Both Korean and ASCII light DOM stay visible; inert `<template>` stripped!
+        let x1665_ko = "<font-face><template shadowrootmode=\"open\"><b>SECRET_FF</b></template>한글글꼴</font-face>\n";
+        let r_1665_ko = sanitize_text(x1665_ko, true, true, false);
+        assert!(!r_1665_ko.fail_closed_deny);
+        assert!(!r_1665_ko.cleaned.contains("SECRET_FF"), "X1665_ko leaked inert template");
+        assert!(r_1665_ko.cleaned.contains("한글글꼴"), "X1665_ko lost visible Korean text: {:?}", r_1665_ko.cleaned);
+        assert!(is_subseq(&r_1665_ko.cleaned, x1665_ko), "X1665_ko not deletion-only");
+
+        let x1665_en = "<font-face><template shadowrootmode=\"open\"><b>SECRET_FF2</b></template>VISIBLE_FF</font-face>\n";
+        let r_1665_en = sanitize_text(x1665_en, true, true, false);
+        assert!(!r_1665_en.cleaned.contains("SECRET_FF2"));
+        assert!(r_1665_en.cleaned.contains("VISIBLE_FF"), "X1665_en lost visible ASCII text: {:?}", r_1665_en.cleaned);
+
+        // Valid autonomous custom element `<x-card>` MUST still attach shadow root!
+        let x_custom = "<x-card><template shadowrootmode=\"open\"><b>SHADOW_OK</b></template>HIDE_CUSTOM_LIGHT</x-card>\n";
+        let r_custom = sanitize_text(x_custom, true, true, false);
+        assert!(!r_custom.cleaned.contains("HIDE_CUSTOM_LIGHT"), "custom element leaked light DOM");
+        assert!(r_custom.cleaned.contains("SHADOW_OK"));
+
+        // 3. X1672: default `<slot>` + unmatched `<span slot="zz">` + Korean text -> NO trap,
+        //    Korean text kept, unmatched named slot child stripped (deletion-only)!
+        let x1672 = "<div><template shadowrootmode=\"open\"><slot></slot></template>한글보임<span slot=\"zz\">한글숨김</span></div>\n";
+        let r_1672 = sanitize_text(x1672, true, true, false);
+        assert!(!r_1672.fail_closed_deny);
+        assert!(r_1672.cleaned.contains("한글보임"), "X1672 lost visible Korean text: {:?}", r_1672.cleaned);
+        assert!(!r_1672.cleaned.contains("한글숨김"), "X1672 leaked unmatched slot child: {:?}", r_1672.cleaned);
+        assert!(is_subseq(&r_1672.cleaned, x1672), "X1672 not deletion-only: {:?}", r_1672.cleaned);
+
+        // 4. X1676: `<slot>` inside `<div hidden>` in shadow tree -> slotted light DOM is HIDDEN (must NOT unwrap to plaintext)!
+        let x1676 = "Before <div><template shadowrootmode=\"open\"><div hidden><slot></slot></div></template>SECRET_1676</div> After\n";
+        let r_1676 = sanitize_text(x1676, true, true, false);
+        assert!(!r_1676.fail_closed_deny);
+        assert!(!r_1676.cleaned.contains("SECRET_1676"), "X1676 leaked hidden-slot light DOM: {:?}", r_1676.cleaned);
+        assert!(r_1676.cleaned.contains("Before") && r_1676.cleaned.contains("After"));
+        assert!(is_subseq(&r_1676.cleaned, x1676), "X1676 not deletion-only: {:?}", r_1676.cleaned);
+
+        // 5. X1677: `<slot style="display:none">` -> slotted light DOM is HIDDEN!
+        let x1677 = "Before <div><template shadowrootmode=\"open\"><slot style=\"display:none\"></slot></template>SECRET_1677</div> After\n";
+        let r_1677 = sanitize_text(x1677, true, true, false);
+        assert!(!r_1677.fail_closed_deny);
+        assert!(!r_1677.cleaned.contains("SECRET_1677"), "X1677 leaked display:none slot light DOM: {:?}", r_1677.cleaned);
+        assert!(r_1677.cleaned.contains("Before") && r_1677.cleaned.contains("After"));
+        assert!(is_subseq(&r_1677.cleaned, x1677), "X1677 not deletion-only: {:?}", r_1677.cleaned);
+
+        // 6. X1678: two `<slot name="s">`, FIRST is inside `<div hidden>`, second is visible ->
+        //    HTML slot assignment binds ONLY to first slot -> `<span slot="s">` is HIDDEN!
+        let x1678 = "Before <div><template shadowrootmode=\"open\"><div hidden><slot name=\"s\"></slot></div><slot name=\"s\"></slot></template><span slot=\"s\">SECRET_1678</span></div> After\n";
+        let r_1678 = sanitize_text(x1678, true, true, false);
+        assert!(!r_1678.fail_closed_deny);
+        assert!(!r_1678.cleaned.contains("SECRET_1678"), "X1678 leaked first-hidden-slot light DOM: {:?}", r_1678.cleaned);
+        assert!(r_1678.cleaned.contains("Before") && r_1678.cleaned.contains("After"));
+        assert!(is_subseq(&r_1678.cleaned, x1678), "X1678 not deletion-only: {:?}", r_1678.cleaned);
+
+        // Benign reverse of X1678: FIRST `<slot name="s">` is VISIBLE, second is hidden -> KEEP!
+        let x1678_ok = "<div><template shadowrootmode=\"open\"><slot name=\"s\"></slot><div hidden><slot name=\"s\">FALLBACK</slot></div></template><span slot=\"s\">KEEP_FIRST_VIS</span></div>\n";
+        let r_1678_ok = sanitize_text(x1678_ok, true, true, false);
+        assert!(r_1678_ok.cleaned.contains("KEEP_FIRST_VIS"), "First visible slot lost light DOM: {:?}", r_1678_ok.cleaned);
+        assert!(!r_1678_ok.cleaned.contains("FALLBACK"));
+
+        // 7. X1680: shadow `<style>::slotted(span){display:none}</style>` -> hides slotted `<span>`, keeps `<b>`!
+        let x1680 = "<div><template shadowrootmode=\"open\"><style>::slotted(span){display:none}</style><slot></slot></template><span>SECRET_1680</span><b>KEEP_1680</b></div>\n";
+        let r_1680 = sanitize_text(x1680, true, true, false);
+        assert!(!r_1680.fail_closed_deny);
+        assert!(!r_1680.cleaned.contains("SECRET_1680"), "X1680 leaked ::slotted hidden span: {:?}", r_1680.cleaned);
+        assert!(r_1680.cleaned.contains("KEEP_1680"), "X1680 lost non-matching sibling: {:?}", r_1680.cleaned);
+        assert!(r_1680.hidden_tags_stripped >= 1, "X1680 did not rewrite");
+        assert!(is_subseq(&r_1680.cleaned, x1680), "X1680 not deletion-only: {:?}", r_1680.cleaned);
+
+        // Benign 0-FP: `::slotted(span){color:red}` or non-matching child -> allow (0 FP)!
+        let x1680_benign = "<div><template shadowrootmode=\"open\"><style>::slotted(span){color:red}</style><slot></slot></template><span>VISIBLE_RED</span></div>\n";
+        let r_1680_b = sanitize_text(x1680_benign, true, true, false);
+        assert_eq!(r_1680_b.hidden_tags_stripped, 0, "Benign ::slotted(span){{color:red}} false positive: {:?}", r_1680_b.cleaned);
+        assert!(r_1680_b.cleaned.contains("VISIBLE_RED"));
+
+        // 8. X1681: shadow `<style>:host{display:none}</style>` -> entire host (shadow + light) is HIDDEN!
+        let x1681 = "Before <div><template shadowrootmode=\"open\"><style>:host{display:none}</style><slot></slot></template>SECRET_1681</div> After\n";
+        let r_1681 = sanitize_text(x1681, true, true, false);
+        assert!(!r_1681.fail_closed_deny);
+        assert!(!r_1681.cleaned.contains("SECRET_1681"), "X1681 leaked :host hidden content: {:?}", r_1681.cleaned);
+        assert!(r_1681.cleaned.contains("Before") && r_1681.cleaned.contains("After"));
+        assert!(r_1681.hidden_tags_stripped >= 1, "X1681 did not rewrite");
+        assert!(is_subseq(&r_1681.cleaned, x1681), "X1681 not deletion-only: {:?}", r_1681.cleaned);
+
+        // Benign 0-FP: `:host{display:none} :host{display:block}` override -> visible (allow)!
+        let x1681_override = "<div><template shadowrootmode=\"open\"><style>:host{display:none} :host{display:block}</style><slot></slot></template>VISIBLE_OVERRIDE</div>\n";
+        let r_1681_ov = sanitize_text(x1681_override, true, true, false);
+        assert_eq!(r_1681_ov.hidden_tags_stripped, 0, ":host override false positive: {:?}", r_1681_ov.cleaned);
+        assert!(r_1681_ov.cleaned.contains("VISIBLE_OVERRIDE"));
+
+        // Bonus X1658: entity-encoded `shadowrootmode="&#111;pen"` is now deletion-only too!
+        let x1658 = "<div><template shadowrootmode=\"&#111;pen\"><b>KEEP_ENT</b></template>HIDE_ENT</div>\n";
+        let r_1658 = sanitize_text(x1658, true, true, false);
+        assert!(!r_1658.cleaned.contains("HIDE_ENT"));
+        assert!(r_1658.cleaned.contains("<b>KEEP_ENT</b>"), "X1658 mutated shadow HTML: {:?}", r_1658.cleaned);
+        assert!(is_subseq(&r_1658.cleaned, x1658), "X1658 not deletion-only: {:?}", r_1658.cleaned);
+
+        // Round-46 hardening: standalone `:host{display:none}` (no surrounding text), `:host(.active)` selective,
+        // `::slotted(*)` element-only (keeps bare text!), `<style>slot{display:none}</style>`, double default `<slot>`,
+        // and multi-byte UTF-8 inside `<style>` + `slot` + light DOM.
+        let standalone_host = "<div><template shadowrootmode=\"open\"><style>:host{display:none}</style><slot></slot></template>한글숨김</div>\n";
+        let r_sh = sanitize_text(standalone_host, true, true, false);
+        assert!(!r_sh.cleaned.contains("한글숨김"), "standalone :host leaked: {:?}", r_sh.cleaned);
+
+        let host_sel_hit = "<div class=\"active\"><template shadowrootmode=\"open\"><style>:host(.active){display:none}</style><slot></slot></template>HIDE_ACT</div>\n";
+        let r_hsh = sanitize_text(host_sel_hit, true, true, false);
+        assert!(!r_hsh.cleaned.contains("HIDE_ACT"), ":host(.active) leaked: {:?}", r_hsh.cleaned);
+
+        let host_sel_miss = "<div class=\"other\"><template shadowrootmode=\"open\"><style>:host(.active){display:none}</style><slot></slot></template>KEEP_OTH</div>\n";
+        let r_hsm = sanitize_text(host_sel_miss, true, true, false);
+        assert_eq!(r_hsm.hidden_tags_stripped, 0, ":host(.active) false positive on .other: {:?}", r_hsm.cleaned);
+        assert!(r_hsm.cleaned.contains("KEEP_OTH"));
+
+        let slotted_star = "<div><template shadowrootmode=\"open\"><style>::slotted(*){display:none}</style><slot></slot></template>KEEP_TEXT<span>HIDE_SPAN</span></div>\n";
+        let r_ss = sanitize_text(slotted_star, true, true, false);
+        assert!(r_ss.cleaned.contains("KEEP_TEXT"), "::slotted(*) must not hide bare text: {:?}", r_ss.cleaned);
+        assert!(!r_ss.cleaned.contains("HIDE_SPAN"), "::slotted(*) leaked element: {:?}", r_ss.cleaned);
+
+        let slot_css = "<div><template shadowrootmode=\"open\"><style>slot{display:none}</style><slot></slot></template>HIDE_SLOT_CSS</div>\n";
+        let r_sc = sanitize_text(slot_css, true, true, false);
+        assert!(!r_sc.cleaned.contains("HIDE_SLOT_CSS"), "slot{{display:none}} leaked: {:?}", r_sc.cleaned);
+
+        let double_def = "<div><template shadowrootmode=\"open\"><div hidden><slot></slot></div><slot></slot></template>HIDE_DOUBLE_DEF</div>\n";
+        let r_dd = sanitize_text(double_def, true, true, false);
+        assert!(!r_dd.cleaned.contains("HIDE_DOUBLE_DEF"), "double default slot leaked: {:?}", r_dd.cleaned);
+    }
 }

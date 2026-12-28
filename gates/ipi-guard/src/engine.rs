@@ -416,7 +416,9 @@ fn is_valid_shadowrootmode(val: &str) -> bool {
     val.eq_ignore_ascii_case("open") || val.eq_ignore_ascii_case("closed")
 }
 
-/// WHATWG DOM §4.8 `attachShadow` safe-listed host elements + valid custom element names (X1651).
+/// WHATWG DOM §4.8 `attachShadow` safe-listed host elements + valid autonomous custom element
+/// names (X1651, X1665): excludes the 8 WHATWG HTML §4.13.3 reserved hyphenated names
+/// (`annotation-xml`, `color-profile`, `font-face*`, `missing-glyph`).
 fn is_valid_shadow_host_tag(tag_low: &str) -> bool {
     matches!(
         tag_low,
@@ -438,7 +440,19 @@ fn is_valid_shadow_host_tag(tag_low: &str) -> bool {
             | "p"
             | "section"
             | "span"
-    ) || (tag_low.contains('-') && tag_low.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+    ) || (tag_low.contains('-')
+        && tag_low.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && !matches!(
+            tag_low,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        ))
 }
 
 struct ParsedHtmlTag<'a> {
@@ -449,6 +463,8 @@ struct ParsedHtmlTag<'a> {
     first_hidden: Option<&'a str>,
     first_slot: Option<&'a str>,
     first_name: Option<&'a str>,
+    first_id: Option<&'a str>,
+    first_class: Option<&'a str>,
     has_shadowrootmode: bool,
 }
 
@@ -487,7 +503,9 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
     let mut first_hidden: Option<&str> = None;
     let mut first_slot: Option<&str> = None;
     let mut first_name: Option<&str> = None;
-    let mut has_shadowrootmode = false;
+    let mut first_id: Option<&str> = None;
+    let mut first_class: Option<&str> = None;
+    let mut first_shadowrootmode: Option<&str> = None;
 
     // Attribute loop (WHATWG BeforeAttributeName -> AttributeName -> AfterAttributeName -> Value)
     while i < bytes.len() {
@@ -498,6 +516,8 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
             return None;
         }
         if bytes[i] == b'>' {
+            let has_shadowrootmode = first_shadowrootmode
+                .is_some_and(|v| is_valid_shadowrootmode(&decode_html_entities(v)));
             return Some(ParsedHtmlTag {
                 tag_name,
                 is_end_tag,
@@ -506,6 +526,8 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
                 first_hidden,
                 first_slot,
                 first_name,
+                first_id,
+                first_class,
                 has_shadowrootmode,
             });
         }
@@ -571,11 +593,18 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
         if !is_end_tag && first_name.is_none() && attr_name.eq_ignore_ascii_case("name") {
             first_name = Some(attr_val);
         }
+        if !is_end_tag && first_id.is_none() && attr_name.eq_ignore_ascii_case("id") {
+            first_id = Some(attr_val);
+        }
+        if !is_end_tag && first_class.is_none() && attr_name.eq_ignore_ascii_case("class") {
+            first_class = Some(attr_val);
+        }
+        // WHATWG HTML5 §13.2.5.33: ONLY the FIRST `shadowrootmode` attribute counts (X1661)!
         if !is_end_tag
+            && first_shadowrootmode.is_none()
             && attr_name.eq_ignore_ascii_case("shadowrootmode")
-            && is_valid_shadowrootmode(attr_val)
         {
-            has_shadowrootmode = true;
+            first_shadowrootmode = Some(attr_val);
         }
     }
 
@@ -12709,32 +12738,459 @@ fn subtree_has_non_ws_text(node: &Handle) -> bool {
     }
 }
 
-/// Slot inventory collected from a declarative shadow root's `template_contents` (v0.6.11 — X1652).
-struct ShadowSlotInfo {
-    has_default_slot: bool,
-    named_slots: HashSet<String>,
+/// Parsed CSS Scoping rules (`:host`, `:host(...)`, `::slotted(...)`, and inner shadow element
+/// selectors) extracted from `<style>` blocks inside a declarative shadow root (v0.6.12 — X1676..X1681).
+struct ShadowScopingRules {
+    /// `(optional compound selector inside :host(...), hides_host)` in source order.
+    host_rules: Vec<(Option<String>, bool)>,
+    /// `(compound selector inside ::slotted(...), hides_slotted)` in source order.
+    slotted_rules: Vec<(String, bool)>,
+    /// `(simple compound selector for shadow-internal elements like `slot` or `.h`, hides)` in source order.
+    inner_rules: Vec<(String, bool)>,
 }
 
-fn collect_slot_info_inner(node: &Handle, info: &mut ShadowSlotInfo) {
+fn shadow_decl_changes_visibility(decls: &str) -> Option<bool> {
+    if eval_element_hiding("div", Some(decls), None, false).hides_self() {
+        return Some(true);
+    }
+    let low = decls.to_ascii_lowercase();
+    for part in low.split(';') {
+        if let Some((prop, val)) = part.split_once(':') {
+            let p = prop.trim();
+            let v = val.split('!').next().unwrap_or("").trim();
+            if (p == "display" && !v.is_empty() && v != "none")
+                || (p == "visibility" && v == "visible")
+                || (p == "opacity" && v != "0" && v != "0.0" && v != "0%")
+            {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Returns true iff `inner` is a valid single compound selector (no combinators ` `, `>`, `+`, `~`
+/// outside `[...]`/`(...)`), matching CSS Scoping Level 1 for `::slotted(<compound-selector>)` (X1064).
+fn is_valid_simple_compound_selector(inner: &str) -> bool {
+    let s = inner.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let mut bracket = 0usize;
+    let mut paren = 0usize;
+    let mut quote: Option<u8> = None;
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~' | b',' if bracket == 0 && paren == 0 => {
+                return false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bracket == 0 && paren == 0 && quote.is_none()
+}
+
+fn parse_shadow_scoping_css_inner(css: &str, out: &mut ShadowScopingRules, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let b = css.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut paren = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'{' | b';' if paren == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let prelude = css[start..i].trim();
+        let body_start = i + 1;
+        let mut brace = 1usize;
+        i = body_start;
+        quote = None;
+        while i < b.len() && brace > 0 {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'{' => brace += 1,
+                b'}' => brace -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let body_end = if brace == 0 { i - 1 } else { i };
+        let body = &css[body_start..body_end];
+        if prelude.starts_with('@') {
+            let plow = prelude.to_ascii_lowercase();
+            if plow.starts_with("@layer") || plow.starts_with("@media") || plow.starts_with("@supports") {
+                parse_shadow_scoping_css_inner(body, out, depth + 1);
+            }
+            continue;
+        }
+        let Some(hides) = shadow_decl_changes_visibility(body) else {
+            continue;
+        };
+        // Split prelude selector list by top-level commas
+        let mut sels: Vec<&str> = Vec::new();
+        let pb = prelude.as_bytes();
+        let mut ss = 0usize;
+        let mut pd = 0usize;
+        let mut bd = 0usize;
+        let mut sq: Option<u8> = None;
+        let mut j = 0usize;
+        while j < pb.len() {
+            let c = pb[j];
+            if let Some(q) = sq {
+                if c == b'\\' && j + 1 < pb.len() {
+                    j += 2;
+                    continue;
+                }
+                if c == q {
+                    sq = None;
+                }
+                j += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => sq = Some(c),
+                b'(' => pd += 1,
+                b')' => pd = pd.saturating_sub(1),
+                b'[' => bd += 1,
+                b']' => bd = bd.saturating_sub(1),
+                b',' if pd == 0 && bd == 0 => {
+                    sels.push(prelude[ss..j].trim());
+                    ss = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        sels.push(prelude[ss..].trim());
+
+        for sel in sels {
+            if sel.is_empty() {
+                continue;
+            }
+            let slow = sel.to_ascii_lowercase();
+            if slow == ":host" {
+                out.host_rules.push((None, hides));
+            } else if slow.starts_with(":host(") && sel.ends_with(')') {
+                let inner = sel[6..sel.len() - 1].trim();
+                if is_valid_simple_compound_selector(inner) {
+                    out.host_rules.push((Some(inner.to_owned()), hides));
+                }
+            } else if slow.starts_with("::slotted(") && sel.ends_with(')') {
+                // Reject trailing pseudo-classes (`::slotted(p):hover`, X1138) because `ends_with(')')`
+                // and balanced-paren check guarantees `)` is the closing paren of `::slotted(`.
+                let inner = sel[10..sel.len() - 1].trim();
+                if is_valid_simple_compound_selector(inner) {
+                    out.slotted_rules.push((inner.to_owned(), hides));
+                }
+            } else if is_valid_simple_compound_selector(sel) && !slow.contains(':') {
+                out.inner_rules.push((sel.to_owned(), hides));
+            }
+        }
+    }
+}
+
+fn parse_shadow_scoping_css(css: &str) -> ShadowScopingRules {
+    let mut out = ShadowScopingRules {
+        host_rules: Vec::new(),
+        slotted_rules: Vec::new(),
+        inner_rules: Vec::new(),
+    };
+    if css.trim().is_empty() {
+        return out;
+    }
+    let clean = strip_css_comments(css);
+    parse_shadow_scoping_css_inner(&clean, &mut out, 0);
+    out
+}
+
+/// Lightweight compound selector matcher for Pass-1 scanned HTML tags (`*`, tag, `.class`, `#id`,
+/// `[attr]`, `[attr=val]`) used to evaluate `:host(...)`, `::slotted(...)`, and shadow `<style>`
+/// rules without requiring a full DOM `Handle` (v0.6.12 — X1676..X1681).
+fn matches_simple_compound_tag(sel: &str, tag: &ParsedHtmlTag<'_>) -> bool {
+    let s = sel.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s == "*" {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut matched_any = false;
+    let id_dec = tag.first_id.map(decode_html_entities);
+    let cls_dec = tag.first_class.map(decode_html_entities);
+    let slot_dec = tag.first_slot.map(decode_html_entities);
+    let name_dec = tag.first_name.map(decode_html_entities);
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' => {
+                matched_any = true;
+                i += 1;
+            }
+            b'.' => {
+                i += 1;
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+                let want = &s[st..i];
+                if want.is_empty()
+                    || !cls_dec
+                        .as_deref()
+                        .is_some_and(|c| c.split_ascii_whitespace().any(|w| w == want))
+                {
+                    return false;
+                }
+                matched_any = true;
+            }
+            b'#' => {
+                i += 1;
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+                let want = &s[st..i];
+                if want.is_empty() || id_dec.as_deref() != Some(want) {
+                    return false;
+                }
+                matched_any = true;
+            }
+            b'[' => {
+                let Some(rel) = s[i + 1..].find(']') else {
+                    return false;
+                };
+                let inside = s[i + 1..i + 1 + rel].trim();
+                i = i + 1 + rel + 1;
+                let lookup = |an: &str| -> Option<&str> {
+                    if an.eq_ignore_ascii_case("slot") {
+                        slot_dec.as_deref()
+                    } else if an.eq_ignore_ascii_case("name") {
+                        name_dec.as_deref()
+                    } else if an.eq_ignore_ascii_case("id") {
+                        id_dec.as_deref()
+                    } else if an.eq_ignore_ascii_case("class") {
+                        cls_dec.as_deref()
+                    } else if an.eq_ignore_ascii_case("hidden") {
+                        tag.first_hidden
+                    } else {
+                        None
+                    }
+                };
+                if let Some((an, av)) = inside.split_once('=') {
+                    let an_clean = an.trim();
+                    let av_clean = av.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if lookup(an_clean) != Some(av_clean) {
+                        return false;
+                    }
+                } else if lookup(inside).is_none() {
+                    return false;
+                }
+                matched_any = true;
+            }
+            b':' => return false,
+            _ => {
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+                let want = &s[st..i];
+                if !tag.tag_name.eq_ignore_ascii_case(want) {
+                    return false;
+                }
+                matched_any = true;
+            }
+        }
+    }
+    matched_any
+}
+
+fn collect_shadow_style_text_dom(node: &Handle, out: &mut String) {
+    if let NodeData::Element { name, .. } = &node.data {
+        if elem_ns(name.ns.as_ref()) == DomNs::Html && (&*name.local).eq_ignore_ascii_case("style")
+        {
+            for ch in node.children.borrow().iter() {
+                if let NodeData::Text { contents } = &ch.data {
+                    out.push_str(&contents.borrow());
+                    out.push('\n');
+                }
+            }
+            return;
+        }
+        if elem_ns(name.ns.as_ref()) == DomNs::Html
+            && (&*name.local).eq_ignore_ascii_case("template")
+        {
+            return;
+        }
+    }
+    for ch in node.children.borrow().iter() {
+        collect_shadow_style_text_dom(ch, out);
+    }
+}
+
+/// Slot inventory & shadow CSS scoping state collected from a declarative shadow root's
+/// `template_contents` (v0.6.11 — X1652; v0.6.12 — X1676/X1677/X1678/X1680/X1681).
+struct ShadowSlotInfo {
+    /// First default `<slot>` in tree order: `None` = absent, `Some(true)` = visible, `Some(false)` = hidden.
+    default_slot_visible: Option<bool>,
+    /// First `<slot name="k">` in tree order -> `true` if visible, `false` if hidden.
+    named_slot_visible: HashMap<String, bool>,
+    /// True when shadow `<style>` hides `:host` (`X1681`) -> entire host (shadow + light) is hidden.
+    host_hidden: bool,
+    /// `::slotted(<compound>)` rules from shadow `<style>` (`X1680`).
+    slotted_rules: Vec<(String, bool)>,
+    /// Encapsulated `SvgDocIndex` built from `<style>` blocks inside this shadow root.
+    shadow_idx: SvgDocIndex,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_slot_info_inner(
+    node: &Handle,
+    parent_node: Option<&Handle>,
+    state: DomHideState,
+    strip_hidden_attr: bool,
+    shadow_idx: &SvgDocIndex,
+    elem_stack: &mut Vec<ElemMatchInfo>,
+    info: &mut ShadowSlotInfo,
+) {
+    let mut next_state = state;
+    let mut pushed = false;
     if let NodeData::Element { name, attrs, .. } = &node.data {
-        if elem_ns(name.ns.as_ref()) == DomNs::Html && (&*name.local).eq_ignore_ascii_case("slot") {
-            let sname = dom_attr_value(&attrs.borrow(), "name").unwrap_or("").to_owned();
+        let ns = elem_ns(name.ns.as_ref());
+        let local: &str = name.local.as_ref();
+        let local_low = local.to_ascii_lowercase();
+        if ns == DomNs::Html && local_low == "template" {
+            return;
+        }
+        let attrs_ref = attrs.borrow();
+        if !shadow_idx.stylesheet_rules.is_empty() {
+            let mut em = build_elem_match_info(node, parent_node, &local_low, &attrs_ref, (1, 1, 1, 1));
+            em.custom_props = inherit_custom_props(elem_stack.last(), &shadow_idx.registered_properties);
+            elem_stack.push(em);
+            pushed = true;
+        }
+        let (eval, _) = dom_elem_eval_hiding_ns(
+            ns,
+            local,
+            &attrs_ref,
+            strip_hidden_attr,
+            state.parent_blockifies_children,
+            shadow_idx,
+            elem_stack,
+        );
+        if pushed {
+            stamp_elem_container_and_custom_props(
+                elem_stack,
+                &local_low,
+                &eval,
+                &shadow_idx.registered_properties,
+            );
+        }
+        next_state = state.step(ns, local, &attrs_ref, &eval, shadow_idx);
+        if ns == DomNs::Html && local_low == "slot" {
+            // WHATWG DOM §4.2.2.3: light-DOM children bind ONLY to the FIRST `<slot>` in tree
+            // order for that slot name; if that first slot (or an ancestor) is hidden, slotted
+            // children are hidden even if a later visible `<slot>` shares the same name (X1676..X1678).
+            let slot_visible = !next_state.is_hidden();
+            let sname = dom_attr_value(&attrs_ref, "name").unwrap_or("").to_owned();
             if sname.is_empty() {
-                info.has_default_slot = true;
+                info.default_slot_visible.get_or_insert(slot_visible);
             } else {
-                info.named_slots.insert(sname);
+                info.named_slot_visible.entry(sname).or_insert(slot_visible);
             }
         }
     }
     for ch in node.children.borrow().iter() {
-        collect_slot_info_inner(ch, info);
+        collect_slot_info_inner(
+            ch,
+            Some(node),
+            next_state,
+            strip_hidden_attr,
+            shadow_idx,
+            elem_stack,
+            info,
+        );
+    }
+    if pushed {
+        elem_stack.pop();
     }
 }
 
 /// Inspects a valid WHATWG shadow host element's direct children for its FIRST declarative shadow
-/// root (`<template shadowrootmode="open|closed">`, X1648/X1650/X1651/X1652/X1654).
+/// root (`<template shadowrootmode="open|closed">`, X1648/X1650/X1651/X1652/X1654/X1676..X1681).
 /// Returns `Some((tmpl_child_handle, template_contents_handle, slot_info))` if attached.
-fn find_declarative_shadow_root(node: &Handle) -> Option<(Handle, Handle, ShadowSlotInfo)> {
+fn find_declarative_shadow_root(
+    node: &Handle,
+    parent_node: Option<&Handle>,
+    strip_hidden_attr: bool,
+) -> Option<(Handle, Handle, ShadowSlotInfo)> {
     let host_ok = if let NodeData::Element { name, .. } = &node.data {
         elem_ns(name.ns.as_ref()) == DomNs::Html
             && is_valid_shadow_host_tag(&(&*name.local).to_ascii_lowercase())
@@ -12758,11 +13214,59 @@ fn find_declarative_shadow_root(node: &Handle) -> Option<(Handle, Handle, Shadow
                     .is_some_and(is_valid_shadowrootmode)
             {
                 if let Some(ref tc) = *template_contents.borrow() {
+                    let mut shadow_idx = SvgDocIndex::default();
+                    collect_svg_doc_index(tc, &mut shadow_idx);
+                    let mut css_buf = String::new();
+                    collect_shadow_style_text_dom(tc, &mut css_buf);
+                    let scoping = parse_shadow_scoping_css(&css_buf);
+                    let mut host_hidden = false;
+                    if !scoping.host_rules.is_empty() {
+                        if let NodeData::Element {
+                            name: hname,
+                            attrs: hattrs,
+                            ..
+                        } = &node.data
+                        {
+                            let hlow = (&*hname.local).to_ascii_lowercase();
+                            let hinfo = build_elem_match_info(
+                                node,
+                                parent_node,
+                                &hlow,
+                                &hattrs.borrow(),
+                                (1, 1, 1, 1),
+                            );
+                            let hstack = [hinfo];
+                            for (sel_opt, hides) in &scoping.host_rules {
+                                let matched = match sel_opt {
+                                    None => true,
+                                    Some(sel) => matches_compound_selector_in_stack(
+                                        sel, &hstack, 0, None, None, *hides, 0,
+                                    ),
+                                };
+                                if matched {
+                                    host_hidden = *hides;
+                                }
+                            }
+                        }
+                    }
                     let mut info = ShadowSlotInfo {
-                        has_default_slot: false,
-                        named_slots: HashSet::new(),
+                        default_slot_visible: None,
+                        named_slot_visible: HashMap::new(),
+                        host_hidden,
+                        slotted_rules: scoping.slotted_rules,
+                        shadow_idx: SvgDocIndex::default(),
                     };
-                    collect_slot_info_inner(tc, &mut info);
+                    let mut sstack: Vec<ElemMatchInfo> = Vec::new();
+                    collect_slot_info_inner(
+                        tc,
+                        Some(node),
+                        DomHideState::default(),
+                        strip_hidden_attr,
+                        &shadow_idx,
+                        &mut sstack,
+                        &mut info,
+                    );
+                    info.shadow_idx = shadow_idx;
                     return Some((child.clone(), tc.clone(), info));
                 }
             }
@@ -12771,17 +13275,22 @@ fn find_declarative_shadow_root(node: &Handle) -> Option<(Handle, Handle, Shadow
     None
 }
 
-/// True when a direct light-DOM child of a shadow host is NOT assigned to any `<slot>` in the
-/// host's declarative shadow root (and is therefore hidden by Chrome, X1652).
+/// True when a direct light-DOM child of a shadow host is NOT assigned to a visible `<slot>` in
+/// the host's declarative shadow root, OR is hidden by a shadow `<style>` `:host` / `::slotted(...)`
+/// rule (X1652, X1676, X1677, X1678, X1680, X1681).
 fn shadow_hides_light_child(
     shadow: Option<&(Handle, Handle, ShadowSlotInfo)>,
+    host_node: &Handle,
     child: &Handle,
 ) -> bool {
     let Some((_, _, slots)) = shadow else {
         return false;
     };
+    if slots.host_hidden {
+        return true;
+    }
     match &child.data {
-        NodeData::Text { .. } => !slots.has_default_slot,
+        NodeData::Text { .. } => slots.default_slot_visible != Some(true),
         NodeData::Element { name, attrs, .. } => {
             if elem_ns(name.ns.as_ref()) == DomNs::Html
                 && (&*name.local).eq_ignore_ascii_case("template")
@@ -12791,11 +13300,35 @@ fn shadow_hides_light_child(
             }
             let attrs_ref = attrs.borrow();
             let sname = dom_attr_value(&attrs_ref, "slot").unwrap_or("");
-            if sname.is_empty() {
-                !slots.has_default_slot
+            let slot_vis = if sname.is_empty() {
+                slots.default_slot_visible == Some(true)
             } else {
-                !slots.named_slots.contains(sname)
+                slots.named_slot_visible.get(sname) == Some(&true)
+            };
+            if !slot_vis {
+                return true;
             }
+            if !slots.slotted_rules.is_empty() {
+                let clow = (&*name.local).to_ascii_lowercase();
+                let cinfo = build_elem_match_info(
+                    child,
+                    Some(host_node),
+                    &clow,
+                    &attrs_ref,
+                    (1, 1, 1, 1),
+                );
+                let cstack = [cinfo];
+                let mut hidden_by_slotted = false;
+                for (sel, hides) in &slots.slotted_rules {
+                    if matches_compound_selector_in_stack(sel, &cstack, 0, None, None, *hides, 0) {
+                        hidden_by_slotted = *hides;
+                    }
+                }
+                if hidden_by_slotted {
+                    return true;
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -13147,21 +13680,29 @@ fn walk_dom_snapshot(
             }
 
             let shadow = if ns == DomNs::Html {
-                find_declarative_shadow_root(node)
+                find_declarative_shadow_root(node, parent_node, strip_hidden_attr)
             } else {
                 None
             };
-            if let Some((_, ref tc, _)) = shadow {
+            let host_hidden_by_shadow =
+                shadow.as_ref().is_some_and(|(_, _, info)| info.host_hidden);
+            let effective_state = if host_hidden_by_shadow {
+                next_state.with_display_none()
+            } else {
+                next_state
+            };
+            if let Some((_, ref tc, ref sinfo)) = shadow {
+                let mut shadow_stack: Vec<ElemMatchInfo> = Vec::new();
                 walk_dom_snapshot(
                     tc,
                     Some(node),
-                    next_state,
+                    effective_state,
                     next_non_rendered,
                     full_html_doc,
                     strip_hidden_attr,
                     strict_strip_all_joiners,
-                    svg_idx,
-                    elem_stack,
+                    &sinfo.shadow_idx,
+                    &mut shadow_stack,
                     (1, 1, 1, 1),
                     snap,
                 );
@@ -13182,11 +13723,11 @@ fn walk_dom_snapshot(
                 {
                     continue;
                 }
-                let child_hidden_by_shadow = shadow_hides_light_child(shadow.as_ref(), child);
+                let child_hidden_by_shadow = shadow_hides_light_child(shadow.as_ref(), node, child);
                 let cstate = child_state_for_parent(
                     ns,
                     &local_low,
-                    next_state,
+                    effective_state,
                     child,
                     elem_child_idx,
                     child_hidden_by_shadow,
@@ -13520,7 +14061,7 @@ fn render_dom_node_markdown_inner(
                         target_state,
                         child,
                         elem_child_idx,
-                        shadow_hides_light_child(shadow_opt, child),
+                        shadow_hides_light_child(shadow_opt, node, child),
                     );
                     let mut cm = (1, 1, 1, 1);
                     if let NodeData::Element { name: cname, .. } = &child.data {
@@ -13725,19 +14266,23 @@ fn render_dom_node_markdown_inner(
                 out.push('\n');
             }
             let shadow = if ns == DomNs::Html {
-                find_declarative_shadow_root(node)
+                find_declarative_shadow_root(node, parent_node, strip_hidden_attr)
             } else {
                 None
             };
-            if let Some((_, ref tc, _)) = shadow {
+            if shadow.as_ref().is_some_and(|(_, _, info)| info.host_hidden) {
+                return;
+            }
+            if let Some((_, ref tc, ref sinfo)) = shadow {
+                let mut shadow_stack: Vec<ElemMatchInfo> = Vec::new();
                 render_dom_node_markdown(
                     tc,
                     Some(node),
                     next_state,
                     strip_hidden_attr,
                     strip_script_style_comments,
-                    svg_idx,
-                    elem_stack,
+                    &sinfo.shadow_idx,
+                    &mut shadow_stack,
                     (1, 1, 1, 1),
                     out,
                 );
@@ -13860,12 +14405,17 @@ fn render_dom_node_plain(
                 out.push('\n');
             }
             let shadow = if ns == DomNs::Html {
-                find_declarative_shadow_root(node)
+                find_declarative_shadow_root(node, parent_node, strip_hidden_attr)
             } else {
                 None
             };
-            if let Some((_, ref tc, _)) = shadow {
-                render_dom_node_plain(tc, Some(node), next_state, strip_hidden_attr, svg_idx, elem_stack, (1, 1, 1, 1), out);
+            if shadow.as_ref().is_some_and(|(_, _, info)| info.host_hidden) {
+                elem_stack.truncate(prev_len);
+                return;
+            }
+            if let Some((_, ref tc, ref sinfo)) = shadow {
+                let mut shadow_stack: Vec<ElemMatchInfo> = Vec::new();
+                render_dom_node_plain(tc, Some(node), next_state, strip_hidden_attr, &sinfo.shadow_idx, &mut shadow_stack, (1, 1, 1, 1), out);
             }
             let need_child_stats = pushed_stack && svg_idx.has_any_structural_pseudo;
             let (total_c, type_totals) = if need_child_stats {
@@ -13888,7 +14438,7 @@ fn render_dom_node_plain(
                     next_state,
                     child,
                     elem_child_idx,
-                    shadow_hides_light_child(shadow.as_ref(), child),
+                    shadow_hides_light_child(shadow.as_ref(), node, child),
                 );
                 let mut cm = (1, 1, 1, 1);
                 if let NodeData::Element { name: cname, .. } = &child.data {
@@ -14259,9 +14809,18 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                             let close_start = tag.end + rel_close;
                             let inner = &block[tag.end..close_start];
                             // 1. Locate FIRST direct `<template shadowrootmode="open|closed">` child
+                            //    and evaluate first-slot-in-tree-order visibility + shadow `<style>`
+                            //    `:host` / `::slotted(...)` / inner hiding rules (v0.6.12 — X1676..X1681).
                             let mut scan = 0usize;
                             let mut depth = 0usize;
-                            let mut tmpl_info: Option<(usize, usize, bool, HashSet<String>)> = None;
+                            let mut tmpl_info: Option<(
+                                usize,
+                                usize,
+                                Option<bool>,
+                                HashMap<String, bool>,
+                                bool,
+                                Vec<(String, bool)>,
+                            )> = None;
                             while scan < inner.len() {
                                 if inner.as_bytes()[scan] == b'<' {
                                     if let Some(ct) = scan_html_tag(inner, scan) {
@@ -14282,22 +14841,94 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                                                     .rfind("</")
                                                     .map_or(tend, |r| ct.end + r);
                                                 let tmpl_body = &inner[ct.end..tmpl_body_end];
-                                                // Scan `<slot>` tags inside template body
-                                                let mut has_default = false;
-                                                let mut named_slots: HashSet<String> = HashSet::new();
+                                                // 1a. Collect `<style>` text inside shadow template
+                                                let mut css_buf = String::new();
+                                                let mut cp = 0usize;
+                                                while cp < tmpl_body.len() {
+                                                    if tmpl_body.as_bytes()[cp] == b'<' {
+                                                        if let Some(st) = scan_html_tag(tmpl_body, cp) {
+                                                            if !st.is_end_tag
+                                                                && st.tag_name.eq_ignore_ascii_case("style")
+                                                            {
+                                                                if let Some(se) = find_rawtext_close_end(tmpl_body, st.end, "style") {
+                                                                    let sb_end = tmpl_body[st.end..se]
+                                                                        .rfind("</")
+                                                                        .map_or(se, |r| st.end + r);
+                                                                    css_buf.push_str(&tmpl_body[st.end..sb_end]);
+                                                                    css_buf.push('\n');
+                                                                    cp = se;
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            cp = st.end;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    cp += tmpl_body[cp..].chars().next().unwrap().len_utf8();
+                                                }
+                                                let scoping = parse_shadow_scoping_css(&css_buf);
+                                                let mut host_hidden = false;
+                                                for (sel_opt, hides) in &scoping.host_rules {
+                                                    let m = match sel_opt {
+                                                        None => true,
+                                                        Some(sel) => matches_simple_compound_tag(sel, &tag),
+                                                    };
+                                                    if m {
+                                                        host_hidden = *hides;
+                                                    }
+                                                }
+                                                // 1b. Scan `<slot>` tags in tree order, tracking ancestor + self hidden state
+                                                let mut default_slot_vis: Option<bool> = None;
+                                                let mut named_slot_vis: HashMap<String, bool> = HashMap::new();
+                                                let mut tstack: Vec<(String, bool)> = Vec::new();
                                                 let mut sp = 0usize;
                                                 while sp < tmpl_body.len() {
                                                     if tmpl_body.as_bytes()[sp] == b'<' {
                                                         if let Some(st) = scan_html_tag(tmpl_body, sp) {
-                                                            if !st.is_end_tag
-                                                                && st.tag_name.eq_ignore_ascii_case("slot")
-                                                            {
-                                                                let sn = st.first_name.unwrap_or("");
-                                                                if sn.is_empty() {
-                                                                    has_default = true;
-                                                                } else {
-                                                                    named_slots.insert(decode_html_entities(sn));
+                                                            let st_low = st.tag_name.to_ascii_lowercase();
+                                                            if st.is_end_tag {
+                                                                if let Some(idx) = tstack.iter().rposition(|(n, _)| n == &st_low) {
+                                                                    tstack.truncate(idx);
                                                                 }
+                                                                sp = st.end;
+                                                                continue;
+                                                            }
+                                                            if st_low == "style" {
+                                                                if let Some(se) = find_rawtext_close_end(tmpl_body, st.end, "style") {
+                                                                    sp = se;
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            let anc_hidden = tstack.last().is_some_and(|&(_, h)| h);
+                                                            let mut self_hidden = is_element_hidden(
+                                                                st.tag_name,
+                                                                st.first_style,
+                                                                st.first_hidden,
+                                                                true,
+                                                            );
+                                                            if !self_hidden && !scoping.inner_rules.is_empty() {
+                                                                let mut by_css = false;
+                                                                for (isel, ihides) in &scoping.inner_rules {
+                                                                    if matches_simple_compound_tag(isel, &st) {
+                                                                        by_css = *ihides;
+                                                                    }
+                                                                }
+                                                                self_hidden = by_css;
+                                                            }
+                                                            let eff_hidden = anc_hidden || self_hidden;
+                                                            if st_low == "slot" {
+                                                                let sn = st
+                                                                    .first_name
+                                                                    .map(decode_html_entities)
+                                                                    .unwrap_or_default();
+                                                                if sn.is_empty() {
+                                                                    default_slot_vis.get_or_insert(!eff_hidden);
+                                                                } else {
+                                                                    named_slot_vis.entry(sn).or_insert(!eff_hidden);
+                                                                }
+                                                            }
+                                                            if !is_html_void_element(st.tag_name) && tstack.len() < 128 {
+                                                                tstack.push((st_low, eff_hidden));
                                                             }
                                                             sp = st.end;
                                                             continue;
@@ -14305,7 +14936,14 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                                                     }
                                                     sp += tmpl_body[sp..].chars().next().unwrap().len_utf8();
                                                 }
-                                                tmpl_info = Some((scan, tend, has_default, named_slots));
+                                                tmpl_info = Some((
+                                                    scan,
+                                                    tend,
+                                                    default_slot_vis,
+                                                    named_slot_vis,
+                                                    host_hidden,
+                                                    scoping.slotted_rules,
+                                                ));
                                             }
                                             break;
                                         }
@@ -14321,9 +14959,25 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                                 scan += inner[scan..].chars().next().unwrap().len_utf8();
                             }
 
-                            // 2. Filter direct children of `inner`: keep active `<template>` and
-                            //    only slotted light-DOM children; delete unslotted light-DOM!
-                            if let Some((ts, te, has_default, named_slots)) = tmpl_info {
+                            // 2. If shadow `<style>` hides `:host` (X1681), delete the entire host element!
+                            //    Otherwise filter direct children of `inner`: keep active `<template>`
+                            //    and only light-DOM children bound to a VISIBLE slot and NOT hidden by
+                            //    `::slotted(...)` (X1622/X1652/X1676/X1677/X1678/X1680)!
+                            if let Some((
+                                ts,
+                                te,
+                                default_slot_vis,
+                                named_slot_vis,
+                                host_hidden,
+                                slotted_rules,
+                            )) = tmpl_info
+                            {
+                                if host_hidden {
+                                    changed = true;
+                                    pos = close_end;
+                                    continue;
+                                }
+                                let has_default = default_slot_vis == Some(true);
                                 let mut kept_inner = String::with_capacity(inner.len());
                                 let mut p = 0usize;
                                 let empty_cm = CommonMarkIndex::default();
@@ -14355,12 +15009,22 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                                                     .first_slot
                                                     .map(decode_html_entities)
                                                     .unwrap_or_default();
+                                                let slot_vis = if sname.is_empty() {
+                                                    has_default
+                                                } else {
+                                                    named_slot_vis.get(&sname) == Some(&true)
+                                                };
+                                                let mut hidden_by_slotted = false;
+                                                if slot_vis && !slotted_rules.is_empty() {
+                                                    for (ssel, shides) in &slotted_rules {
+                                                        if matches_simple_compound_tag(ssel, &ct) {
+                                                            hidden_by_slotted = *shides;
+                                                        }
+                                                    }
+                                                }
                                                 let keep_elem = !is_other_tmpl
-                                                    && if sname.is_empty() {
-                                                        has_default
-                                                    } else {
-                                                        named_slots.contains(&sname)
-                                                    };
+                                                    && slot_vis
+                                                    && !hidden_by_slotted;
                                                 if keep_elem {
                                                     kept_inner.push_str(&inner[p..cend]);
                                                 }
@@ -14375,10 +15039,11 @@ fn strip_unslotted_shadow_light_dom(block: &str, block_cm: &CommonMarkIndex) -> 
                                             continue;
                                         }
                                     }
-                                    // Direct text run up to next `<` or `ts`
-                                    let next_lt = inner[p + 1..]
+                                    // Direct text run up to next `<` or `ts` (v0.6.12: UTF-8 char-boundary safe! Fixes X1661/X1665/X1672 traps)
+                                    let step = inner[p..].chars().next().unwrap().len_utf8();
+                                    let next_lt = inner[p + step..]
                                         .find('<')
-                                        .map_or(inner.len(), |r| p + 1 + r);
+                                        .map_or(inner.len(), |r| p + step + r);
                                     let run_end = if p < ts { next_lt.min(ts) } else { next_lt };
                                     let txt = &inner[p..run_end];
                                     if has_default || txt.trim().is_empty() {
