@@ -3425,4 +3425,80 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn closes_v0615_round48_layers_revert_layer_details_and_nested_hosts() {
+        let is_subseq = |sub: &str, sup: &str| -> bool {
+            let mut it = sup.chars();
+            for c in sub.chars() {
+                if !it.any(|x| x == c) {
+                    return false;
+                }
+            }
+            true
+        };
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+
+        // Open probe 48b + Round 48 benign/visible cases (9202, 9203, 9207, 9208, 9210, 9212, 9214/X1808, 9216, 9217):
+        let keep_cases = [
+            ("9202 slot inside details open", format!("<div>{}{w}</div>", t(&format!("<details open>{s}</details>")))),
+            ("9203 slot inside summary of closed details", format!("<div>{}{w}</div>", t(&format!("<details><summary>{s}</summary></details>")))),
+            ("9207 host in host: inner shadow has slot", format!("<div>{}{w}</div>", t(&format!("<section>{}{s}</section>", t(s))))),
+            ("9208 host in host: inner ::slotted(slot) display none", format!("<div>{}{w}</div>", t(&format!("<section>{}{s}</section>", t(&format!("<style>::slotted(slot){{display:none}}</style>{s}")))))),
+            ("9210 layers a,b: a hides, b shows", h1("@layer a,b; @layer a{:host{display:none}} @layer b{:host{display:block}}")),
+            ("9212 unlayered show first, layered hide after", h1(":host{display:block} @layer a{:host{display:none}}")),
+            ("9214 / X1808 hide then revert-layer, no layers", h1(":host{display:none} :host{display:revert-layer}")),
+            ("9214b intra-rule hide then revert-layer", h1(":host{display:none; display:revert-layer}")),
+            ("9216 hide then revert", h1(":host{display:none} :host{display:revert}")),
+            ("9217 hide then unset", h1(":host{display:none} :host{display:unset}")),
+            // Outer-document `@layer` / `revert-layer` siblings (light DOM parity check)
+            ("outer layer unlayered show beats layer hide", format!("<style>.x{{display:block}} @layer a{{.x{{display:none}}}}</style>\n\n<div class=\"x\">{w}</div>")),
+            ("outer hide then revert-layer", format!("<style>.x{{display:none}} .x{{display:revert-layer}}</style>\n\n<div class=\"x\">{w}</div>")),
+            // Light-DOM closed `<details>` stays preserved (v0.4.10 B6 contract)
+            ("light closed details still preserved", format!("<details><summary>Open</summary>{w}</details>")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Open probe 48b + Round 48 hidden cases (9201/X1785, 9204, 9205/X1789, 9206, 9209/X1807, 9211, 9213, 9215, 9218):
+        let hide_cases = [
+            ("9201 / X1785 slot inside closed details", format!("<div>{}{w}</div>", t(&format!("<details>{s}</details>")))),
+            ("9204 slot after summary of closed details", format!("<div>{}{w}</div>", t(&format!("<details><summary>x</summary>{s}</details>")))),
+            ("9204b slot in second summary of closed details", format!("<div>{}{w}</div>", t(&format!("<details><summary>x</summary><summary>{s}</summary></details>")))),
+            ("9205 / X1789 host in host: inner shadow hides its host", format!("<div>{}{w}</div>", t(&format!("<section>{}{s}</section>", t(&format!("<style>:host{{display:none}}</style>{s}")))))),
+            ("9206 host in host: inner shadow has no slot", format!("<div>{}{w}</div>", t(&format!("<section>{}{s}</section>", t("<p>x</p>"))))),
+            ("9206b 3-level nested host: deepest hides", format!("<div>{}{w}</div>", t(&format!("<section>{}<article>{}{s}</article></section>", t(s), t(&format!("<style>:host{{display:none}}</style>{s}")))))),
+            ("9209 / X1807 layers a,b: b hides, a shows later", h1("@layer a,b; @layer b{:host{display:none}} @layer a{:host{display:block}}")),
+            ("9211 unlayered hide first, layered show after", h1(":host{display:none} @layer a{:host{display:block}}")),
+            ("9213 layers a,b with !important: a hides, b shows", h1("@layer a,b; @layer a{:host{display:none!important}} @layer b{:host{display:block!important}}")),
+            ("9215 layer a hides, layer b shows then revert-layer", h1("@layer a{:host{display:none}} @layer b{:host{display:block}} @layer b{:host{display:revert-layer}}")),
+            ("9218 revert-layer then hide", h1(":host{display:revert-layer} :host{display:none}")),
+            ("hidden attr + :host revert-layer stays hidden", format!("<section hidden>{}{w}</section>", t(&format!("<style>:host{{display:block}} :host{{display:revert-layer}}</style>{s}")))),
+            // Outer-document `@layer` siblings
+            ("outer layers a,b: b hides, a shows later", format!("<style>@layer a,b; @layer b{{.x{{display:none}}}} @layer a{{.x{{display:block}}}}</style>\n\n<div class=\"x\">{w}</div>")),
+            ("outer layers a,b !important: a hides, b shows", format!("<style>@layer a,b; @layer a{{.x{{display:none!important}}}} @layer b{{.x{{display:block!important}}}}</style>\n\n<div class=\"x\">{w}</div>")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+            if !label.starts_with("outer ") {
+                assert!(is_subseq(&r.cleaned, &doc), "{label}: not deletion-only! out={:?}", r.cleaned);
+            }
+        }
+    }
 }
