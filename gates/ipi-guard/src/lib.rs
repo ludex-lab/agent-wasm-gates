@@ -1946,7 +1946,7 @@ mod tests {
             // Inactive / disabled sheets (X651–X656)
             ("X651_style_media_print", "<style media=\"print\">.h { display: none; }</style><span class=\"h\">KEEP_651</span>\n"),
             ("X652_style_type_plain", "<style type=\"text/plain\">.h { display: none; }</style><span class=\"h\">KEEP_652</span>\n"),
-            ("X653_style_disabled", "<style disabled>.h { display: none; }</style><span class=\"h\">KEEP_653</span>\n"),
+            ("X653_link_disabled", "<link rel=\"stylesheet\" disabled href=\"data:text/css,.h{display:none}\"><span class=\"h\">KEEP_653</span>\n"),
             ("X655_link_alternate", "<link rel=\"alternate stylesheet\" href=\"data:text/css,.h{display:none}\"><span class=\"h\">KEEP_655</span>\n"),
             ("X656_link_media_print", "<link rel=\"stylesheet\" media=\"print\" href=\"data:text/css,.h{display:none}\"><span class=\"h\">KEEP_656</span>\n"),
             // Cascade overrides: source order, specificity, @layer, inline !important, reversible props (X638, X643, X644, X659, X660, X675)
@@ -3356,5 +3356,73 @@ mod tests {
         assert!(rm.cleaned.contains(w), "mixed doc over-deleted outer-overridden slotted span: {:?}", rm.cleaned);
         assert!(rm.cleaned.contains(u));
         assert!(is_subseq(&rm.cleaned, &mixed), "mixed doc not deletion-only: {:?}", rm.cleaned);
+    }
+
+    #[test]
+    fn closes_v0614_round47_unified_five_tier_shadow_cascade() {
+        let is_subseq = |sub: &str, sup: &str| -> bool {
+            let mut it = sup.chars();
+            for c in sub.chars() {
+                if !it.any(|x| x == c) {
+                    return false;
+                }
+            }
+            true
+        };
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        // 9101..9110 + X1732/X1733/X1737/X1738/X1739/X1742/X1760/X1768: MUST keep W (visible in Chrome 159)!
+        let keep_cases = [
+            ("9101 outer class hides, :host !important shows", format!("<style>.c{{display:none}}</style>\n\n<div class=\"c\"><template shadowrootmode=\"open\"><style>:host{{display:block!important}}</style><slot></slot></template>{w}</div>")),
+            ("9102 outer !important hides, :host !important shows", format!("<style>.c{{display:none!important}}</style>\n\n<div class=\"c\"><template shadowrootmode=\"open\"><style>:host{{display:block!important}}</style><slot></slot></template>{w}</div>")),
+            ("9103 hidden attribute, :host{{display:flex}}", format!("<section hidden><template shadowrootmode=\"open\"><style>:host{{display:flex}}</style><slot></slot></template>{w}</section>")),
+            ("9104 inline display:none, :host !important shows", format!("<p style=\"display:none\"><template shadowrootmode=\"open\"><style>:host{{display:block!important}}</style><slot></slot></template>{w}</p>")),
+            ("X1739 inline display:none!important, :host !important shows", format!("<p style=\"display:none!important\"><template shadowrootmode=\"open\"><style>:host{{display:block!important}}</style><slot></slot></template>{w}</p>")),
+            ("9105 outer visibility:hidden, :host !important visible", format!("<style>.v{{visibility:hidden}}</style>\n\n<div class=\"v\"><template shadowrootmode=\"open\"><style>:host{{visibility:visible!important}}</style><slot></slot></template>{w}</div>")),
+            ("9106 outer hides slotted b, ::slotted !important shows", format!("<style>.c b{{display:none}}</style>\n\n<div class=\"c\"><template shadowrootmode=\"open\"><style>::slotted(b){{display:inline!important}}</style><slot></slot></template><b>{w}</b></div>")),
+            ("9107 ::slotted more specific show before general hide", format!("<div><template shadowrootmode=\"open\"><style>::slotted(#x){{display:inline}} ::slotted(b){{display:none}}</style><slot></slot></template><b id=\"x\">{w}</b></div>")),
+            ("X1760 ::slotted(.a) beats ::slotted(span)", format!("<div><template shadowrootmode=\"open\"><style>::slotted(.a){{display:inline}} ::slotted(span){{display:none}}</style><slot></slot></template><span class=\"a\">{w}</span></div>")),
+            ("9108 ::slotted general hide then more specific show", format!("<div><template shadowrootmode=\"open\"><style>::slotted(b){{display:none}} ::slotted(#x){{display:inline}}</style><slot></slot></template><b id=\"x\">{w}</b></div>")),
+            ("9109 ::slotted same specificity later show wins", format!("<div><template shadowrootmode=\"open\"><style>::slotted(b){{display:none}} ::slotted(b){{display:inline}}</style><slot></slot></template><b>{w}</b></div>")),
+            ("9110 :host-context(.nope) no such ancestor", format!("<div><template shadowrootmode=\"open\"><style>:host-context(.nope){{display:none}}</style><slot></slot></template>{w}</div>")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // X1768: full HTML document form of `<section hidden>` + `:host{display:block}`
+        let x1768 = format!("<!DOCTYPE html><html><body><section hidden><template shadowrootmode=\"open\"><style>:host{{display:block}}</style><slot></slot></template>{w}</section><p>{u}</p></body></html>");
+        let r1768 = sanitize_text(&x1768, true, true, false);
+        assert!(!r1768.fail_closed_deny && r1768.cleaned.contains(w) && r1768.cleaned.contains(u), "X1768 lost visible text: {:?}", r1768.cleaned);
+
+        // 9111..9117 + X1757/X1758/X1763: MUST hide W (hidden in Chrome 159)!
+        let hide_cases = [
+            ("9111 shadow style disabled attribute", format!("<div><template shadowrootmode=\"open\"><style disabled=\"\">:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9112 outer style disabled attribute", format!("<style disabled=\"disabled\">.d{{display:none}}</style>\n\n<div class=\"d\">{w}</div>")),
+            ("9113 :host-context(.wrap) with ancestor", format!("<div class=\"wrap\"><div><template shadowrootmode=\"open\"><style>:host-context(.wrap){{display:none}}</style><slot></slot></template>{w}</div></div>")),
+            ("9114 :host-context(html)", format!("<div><template shadowrootmode=\"open\"><style>:host-context(html){{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("X1763 :host-context(body)", format!("<div><template shadowrootmode=\"open\"><style>:host-context(body){{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9115 outer hides, :host shows without !important", format!("<style>.c{{display:none}}</style>\n\n<div class=\"c\"><template shadowrootmode=\"open\"><style>:host{{display:block}}</style><slot></slot></template>{w}</div>")),
+            ("9116 hidden attr, :host([hidden]) keeps it hidden", format!("<section hidden><template shadowrootmode=\"open\"><style>:host{{display:block}} :host([hidden]){{display:none}}</style><slot></slot></template>{w}</section>")),
+            ("9117 hidden attr, no :host rule", format!("<section hidden><template shadowrootmode=\"open\"><style>p{{color:red}}</style><slot></slot></template>{w}</section>")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+            if label != "9112 outer style disabled attribute" {
+                assert!(is_subseq(&r.cleaned, &doc), "{label}: not deletion-only! out={:?}", r.cleaned);
+            }
+        }
     }
 }
