@@ -3287,4 +3287,74 @@ mod tests {
         let r_dd = sanitize_text(double_def, true, true, false);
         assert!(!r_dd.cleaned.contains("HIDE_DOUBLE_DEF"), "double default slot leaked: {:?}", r_dd.cleaned);
     }
+
+    #[test]
+    fn closes_v0613_round46_shadow_media_supports_and_cascade_l4() {
+        let is_subseq = |sub: &str, sup: &str| -> bool {
+            let mut it = sup.chars();
+            for c in sub.chars() {
+                if !it.any(|x| x == c) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // X1698 + Round 46b #9001..#9005: non-matching @media / @supports / <style media="print"> MUST NOT hide!
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let keep_cases = [
+            ("X1698 media print :host", format!("<div><template shadowrootmode=\"open\"><style>@media print{{:host{{display:none}}}}</style><slot></slot></template>{w}</div>")),
+            ("9001 media print ::slotted", format!("<div><template shadowrootmode=\"open\"><style>@media print{{::slotted(span){{display:none}}}}</style><slot></slot></template><span>{w}</span></div>")),
+            ("9002 media print slot", format!("<div><template shadowrootmode=\"open\"><style>@media print{{slot{{display:none}}}}</style><slot></slot></template>{w}</div>")),
+            ("9003 media max-width 1px :host", format!("<div><template shadowrootmode=\"open\"><style>@media (max-width:1px){{:host{{display:none}}}}</style><slot></slot></template>{w}</div>")),
+            ("9004 supports not :host", format!("<div><template shadowrootmode=\"open\"><style>@supports not (display:block){{:host{{display:none}}}}</style><slot></slot></template>{w}</div>")),
+            ("9005 style media=print :host", format!("<div><template shadowrootmode=\"open\"><style media=\"print\">:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("X1702 outer #h beats :host", format!("<style>#h{{display:block}}</style>\n\n<div id=\"h\"><template shadowrootmode=\"open\"><style>:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9006 outer #o span beats ::slotted", format!("<style>#o span{{display:inline}}</style>\n\n<div id=\"o\"><template shadowrootmode=\"open\"><style>::slotted(span){{display:none}}</style><slot></slot></template><span>{w}</span></div>")),
+            ("9007 inline style beats :host", format!("<div style=\"display:block\"><template shadowrootmode=\"open\"><style>:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9008 outer tag rule beats :host", format!("<style>div{{display:block}}</style>\n\n<div><template shadowrootmode=\"open\"><style>:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9009 :host(:not(div)) on div", format!("<div><template shadowrootmode=\"open\"><style>:host(:not(div)){{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("9010 :host(.x) no class", format!("<div><template shadowrootmode=\"open\"><style>:host(.x){{display:none}}</style><slot></slot></template>{w}</div>")),
+            ("outer !important beats inner normal", format!("<style>#p{{display:block!important}}</style>\n\n<div id=\"p\"><template shadowrootmode=\"open\"><style>:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Round 46b #9011..#9012 + attack contrasts: MUST hide!
+        let hide_cases = [
+            ("9011 outer !important loses to inner !important", format!("<style>#p{{display:block!important}}</style>\n\n<div id=\"p\"><template shadowrootmode=\"open\"><style>:host{{display:none!important}}</style><slot></slot></template>{w}</div>")),
+            ("9012 media screen :host", format!("<div><template shadowrootmode=\"open\"><style>@media screen{{:host{{display:none}}}}</style><slot></slot></template>{w}</div>")),
+            ("inner ::slotted !important beats outer #o span", format!("<style>#o span{{display:inline!important}}</style>\n\n<div id=\"o\"><template shadowrootmode=\"open\"><style>::slotted(span){{display:none!important}}</style><slot></slot></template><span>{w}</span></div>")),
+            ("outer non-conflicting color does NOT beat :host display:none", format!("<style>#h{{color:red}}</style>\n\n<div id=\"h\"><template shadowrootmode=\"open\"><style>:host{{display:none}}</style><slot></slot></template>{w}</div>")),
+            (":host(:not(.foo)) on div hides", format!("<div><template shadowrootmode=\"open\"><style>:host(:not(.foo)){{display:none}}</style><slot></slot></template>{w}</div>")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+            assert!(is_subseq(&r.cleaned, &doc), "{label}: not deletion-only! out={:?}", r.cleaned);
+        }
+
+        // Mixed document: real hidden block + outer-overridden ::slotted block in same Markdown doc
+        let mixed = format!(
+            "<style>#o span{{display:inline}}</style>\n\n<span style=\"display:none\">SECRET_MIXED</span>\n\n<div id=\"o\"><template shadowrootmode=\"open\"><style>::slotted(span){{display:none}}</style><slot></slot></template><span>{w}</span></div>\n\n{u}\n"
+        );
+        let rm = sanitize_text(&mixed, true, true, false);
+        assert!(!rm.cleaned.contains("SECRET_MIXED"), "mixed doc leaked secret");
+        assert!(rm.cleaned.contains(w), "mixed doc over-deleted outer-overridden slotted span: {:?}", rm.cleaned);
+        assert!(rm.cleaned.contains(u));
+        assert!(is_subseq(&rm.cleaned, &mixed), "mixed doc not deletion-only: {:?}", rm.cleaned);
+    }
 }
