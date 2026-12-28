@@ -3501,4 +3501,78 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn closes_v0616_round49_nested_layers_and_slotted_host() {
+        let is_subseq = |sub: &str, sup: &str| -> bool {
+            let mut it = sup.chars();
+            for c in sub.chars() {
+                if !it.any(|x| x == c) {
+                    return false;
+                }
+            }
+            true
+        };
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let h2 = |outer: &str, inner: &str| {
+            format!(
+                "<div>{}<section>{}{w}</section></div>",
+                t(&format!("<style>{outer}</style>{s}")),
+                t(&format!("<style>{inner}</style>{s}"))
+            )
+        };
+        let d = |css: &str| format!("<style>{css}</style>\n\n<span class=\"x\">{w}</span>");
+
+        // All 10 visible cases in open-probe-49b (9302, 9303, 9305, 9308, 9310, 9312, 9314, 9315, 9320)
+        let keep_cases = [
+            ("9302 / X1828 outer ::slotted block, inner :host none", h2("::slotted(section){display:block}", ":host{display:none}")),
+            ("9303 both !important: outer ::slotted none, inner :host block", h2("::slotted(section){display:none!important}", ":host{display:block!important}")),
+            ("9305 outer ::slotted none, inner :host block !important", h2("::slotted(section){display:none}", ":host{display:block!important}")),
+            ("9308 outer ::slotted block !important, inner :host none", h2("::slotted(section){display:block!important}", ":host{display:none}")),
+            ("9310 / X1837 doc sheet: a{ b{hide} show }", d("@layer a{@layer b{.x{display:none}} .x{display:inline}}")),
+            ("9312 doc sheet: a{ b{ c{hide} show } }", d("@layer a{@layer b{@layer c{.x{display:none}} .x{display:inline}}}")),
+            ("9314 doc sheet !important: a{ b{show} hide }", d("@layer a{@layer b{.x{display:inline!important}} .x{display:none!important}}")),
+            ("9315 doc sheet: a{ b{hide} } then c{show}", d("@layer a{@layer b{.x{display:none}}} @layer c{.x{display:inline}}")),
+            ("9320 shadow sheet: a{ b{hide} show } on :host", h1("@layer a{@layer b{:host{display:none}} :host{display:block}}")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // All 11 hidden cases in open-probe-49b (9301, 9304, 9306, 9307, 9309, 9311, 9313, 9316, 9317, 9318, 9319)
+        let hide_cases = [
+            ("9301 / X1827 outer ::slotted none, inner :host block", h2("::slotted(section){display:none}", ":host{display:block}")),
+            ("9304 both !important: outer ::slotted block, inner :host none", h2("::slotted(section){display:block!important}", ":host{display:none!important}")),
+            ("9306 outer ::slotted none !important, inner :host block", h2("::slotted(section){display:none!important}", ":host{display:block}")),
+            ("9307 outer ::slotted block, inner :host none !important", h2("::slotted(section){display:block}", ":host{display:none!important}")),
+            ("9309 / X1836 doc sheet: a{ b{show} hide }", d("@layer a{@layer b{.x{display:inline}} .x{display:none}}")),
+            ("9311 doc sheet: a{ b{ c{show} hide } }", d("@layer a{@layer b{@layer c{.x{display:inline}} .x{display:none}}}")),
+            ("9313 doc sheet !important: a{ b{hide} show }", d("@layer a{@layer b{.x{display:none!important}} .x{display:inline!important}}")),
+            ("9316 doc sheet: c{show} then a{ b{hide} }", d("@layer c{.x{display:inline}} @layer a{@layer b{.x{display:none}}}")),
+            ("9317 doc sheet: order a.b, a.c; a{ c{hide} b{show} }", d("@layer a.b, a.c; @layer a{@layer c{.x{display:none}} @layer b{.x{display:inline}}}")),
+            ("9318 doc sheet: a{ unnamed{show} hide }", d("@layer a{@layer{.x{display:inline}} .x{display:none}}")),
+            ("9319 shadow sheet: a{ b{show} hide } on :host", h1("@layer a{@layer b{:host{display:block}} :host{display:none}}")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+            if !label.contains("doc sheet") {
+                assert!(is_subseq(&r.cleaned, &doc), "{label}: not deletion-only! out={:?}", r.cleaned);
+            }
+        }
+    }
 }
