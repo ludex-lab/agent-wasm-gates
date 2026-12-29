@@ -12,9 +12,13 @@
     ".": {
       "types": "./naia-wasm-gate.d.ts",
       "import": "./naia-wasm-gate.mjs"
+    },
+    "./tool-executor-guard": {
+      "types": "./naia-tool-executor-guard.d.ts",
+      "import": "./naia-tool-executor-guard.mjs"
     }
   },
   "scripts": {
-    "test": "node --test ./naia-wasm-gate.test.mjs"
+    "test": "node --test ./naia-wasm-gate.test.mjs ./wasm-guarded-tool-executor.test.mjs"
   }
 }
