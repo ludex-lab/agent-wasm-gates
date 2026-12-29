@@ -3930,4 +3930,71 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round56_shadow_host_scope_multi_slot_and_visibility() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let tr = |css: &str| format!("<div>{}</div>", t(&format!("<style>{css}</style><div class=\"r\"><span class=\"y\">{w}</span></div>")));
+        let sl = |inner: &str, light: &str| format!("<div>{}{light}</div>", t(inner));
+        let y = "<span>y</span>";
+        let ya = "<span slot=\"a\">y</span>";
+
+        // Visible cases in open-probe-56b (9905..9907, 9910..9922, 9924, 9927..9932)
+        let keep_cases = [
+            ("9905 tree @scope (:host){:scope .y{none}} span.y.y{inline}", tr("@scope (:host){:scope .y{display:none}} span.y.y{display:inline}")),
+            ("9906 tree @scope (:host){:scope .y{inline}} .y.y{none}", tr("@scope (:host){:scope .y{display:inline}} .y.y{display:none}")),
+            ("9907 tree @scope (:host){:scope .y{inline}} .y{none}", tr("@scope (:host){:scope .y{display:inline}} .y{display:none}")),
+            ("9910 tree @scope (:host){.y{inline}} .y{none}", tr("@scope (:host){.y{display:inline}} .y{display:none}")),
+            ("9911 tree @scope (:host) to (.r){:scope .y{none}}", tr("@scope (:host) to (.r){:scope .y{display:none}}")),
+            ("9912 tree :host .y{none} .y.y{inline}", tr(":host .y{display:none} .y.y{display:inline}")),
+            ("9913 tree :host .y{none} span.y.y{inline}", tr(":host .y{display:none} span.y.y{display:inline}")),
+            ("9914 / X2150 two default slots, fallback in second, span assigned", sl(&format!("<slot>x</slot><slot>{w}</slot>"), y)),
+            ("9915 two default slots, fallback in second, nothing assigned", sl(&format!("<slot>x</slot><slot>{w}</slot>"), "")),
+            ("9916 three default slots, fallback in third, span assigned", sl(&format!("<slot>x</slot><slot>z</slot><slot>{w}</slot>"), y)),
+            ("9917 / X2152 two slots a, fallback in second, span slot=a", sl(&format!("<slot name=\"a\">x</slot><slot name=\"a\">{w}</slot>"), ya)),
+            ("9918 slot a then default slot fallback, span slot=a", sl(&format!("<slot name=\"a\">x</slot><slot>{w}</slot>"), ya)),
+            ("9919 default slot then slot a fallback, unnamed span", sl(&format!("<slot>x</slot><slot name=\"a\">{w}</slot>"), y)),
+            ("9920 two default slots, second holds span with W", sl(&format!("<slot>x</slot><slot><span>{w}</span></slot>"), y)),
+            ("9921 two default slots, first in display:none div, fallback in second", sl(&format!("<div style=\"display:none\"><slot>x</slot></div><slot>{w}</slot>"), y)),
+            ("9922 two default slots, W assigned light", sl("<slot>x</slot><slot>z</slot>", &format!("<span>{w}</span>"))),
+            ("9924 / X2165 slot{vis:hidden}, light span vis:visible", sl("<style>slot{visibility:hidden}</style><slot></slot>", &format!("<span style=\"visibility:visible\">{w}</span>"))),
+            ("9927 slot{vis:hidden}, ::slotted(span){vis:visible}", sl("<style>slot{visibility:hidden} ::slotted(span){visibility:visible}</style><slot></slot>", &format!("<span>{w}</span>"))),
+            ("9928 div wrapper vis:hidden around slot, light span vis:visible", sl("<div style=\"visibility:hidden\"><slot></slot></div>", &format!("<span style=\"visibility:visible\">{w}</span>"))),
+            ("9929 slot{vis:hidden}, fallback span vis:visible", sl(&format!("<style>slot{{visibility:hidden}}</style><slot><span style=\"visibility:visible\">{w}</span></slot>"), "")),
+            ("9930 slot{vis:collapse}, light span vis:visible", sl("<style>slot{visibility:collapse}</style><slot></slot>", &format!("<span style=\"visibility:visible\">{w}</span>"))),
+            ("9931 :host{vis:hidden}, slot{vis:visible}, light text", sl("<style>:host{visibility:hidden} slot{visibility:visible}</style><slot></slot>", w)),
+            ("9932 :host{vis:hidden}, doc rule .v{vis:visible} on light span", format!("<style>.v{{visibility:visible}}</style>\n\n{}", sl("<style>:host{visibility:hidden}</style><slot></slot>", &format!("<span class=\"v\">{w}</span>")))),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-56b (9901/X2148, 9902..9904, 9908, 9909, 9923, 9925, 9926)
+        let hide_cases = [
+            ("9901 / X2148 tree @scope (:host){:scope .y{none}} .y.y{inline}", tr("@scope (:host){:scope .y{display:none}} .y.y{display:inline}")),
+            ("9902 tree @scope (:host){:scope .y{none}}", tr("@scope (:host){:scope .y{display:none}}")),
+            ("9903 tree @scope (:host){.y{none}}", tr("@scope (:host){.y{display:none}}")),
+            ("9904 tree @scope (:host){:scope .y{none}} .y{inline}", tr("@scope (:host){:scope .y{display:none}} .y{display:inline}")),
+            ("9908 tree @scope (:host){:scope > .r > .y{none}} .y.y{inline}", tr("@scope (:host){:scope > .r > .y{display:none}} .y.y{display:inline}")),
+            ("9909 tree @scope (:host){.y{none}} .y{inline}", tr("@scope (:host){.y{display:none}} .y{display:inline}")),
+            ("9923 two default slots, fallback in first, span assigned", sl(&format!("<slot>{w}</slot><slot>x</slot>"), y)),
+            ("9925 slot{vis:hidden}, light span plain", sl("<style>slot{visibility:hidden}</style><slot></slot>", &format!("<span>{w}</span>"))),
+            ("9926 slot{vis:hidden}, light text", sl("<style>slot{visibility:hidden}</style><slot></slot>", w)),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }

@@ -6570,6 +6570,9 @@ enum ScopeRoot {
     Selector(Vec<(Option<SelCombinator>, String)>),
     /// Prelude-less `@scope { ... }` scoped implicitly to the parent element of `<style>` (X533)
     ImplicitParent(usize),
+    /// `@scope (:host...)` inside a shadow sheet reaching into the shadow tree (Round 56 X2148/#9901-#9911).
+    /// Conceptually sits 1 step above `stack[0]` (distance `last + 1`).
+    ShadowHost,
 }
 
 #[derive(Clone, Debug)]
@@ -11377,6 +11380,31 @@ fn matches_css_rule(
         }
     }
     if let Some(ref sroot) = rule.scope_root {
+        if matches!(sroot, ScopeRoot::ShadowHost) {
+            // Round 56 (X2148/#9901-#9911): `@scope (:host)` in a shadow sheet scopes shadow-tree
+            // descendants at distance `last + 1` (host sits 1 step above `stack[0]`), honoring `scope_limit`.
+            let blocked_by_limit = rule.scope_limit.as_ref().is_some_and(|lim| {
+                (0..=last).any(|k| {
+                    matches_selector_chain_at(lim, stack, k, None, None, false, 0)
+                })
+            });
+            if blocked_by_limit {
+                return None;
+            }
+            return if matches_selector_chain_at(
+                &rule.parts,
+                stack,
+                last,
+                None,
+                None,
+                rule.is_hiding_rule,
+                0,
+            ) {
+                Some(last + 1)
+            } else {
+                None
+            };
+        }
         // CSS Cascading 6 §2.5.3 (X1163, X1164, Round 54 X2063/#9701-#9710): without explicit
         // `:scope` (or `&`, rewritten to `:scope`), a scoped rule only matches STRICT descendants
         // of the scope root (`r < last`). Return the nearest matching scope distance `last - r`.
@@ -11396,6 +11424,7 @@ fn matches_css_rule(
                 ScopeRoot::Selector(chain) => {
                     matches_selector_chain_at(chain, stack, r, None, None, rule.is_hiding_rule, 0)
                 }
+                ScopeRoot::ShadowHost => false,
             };
             if is_root {
                 let blocked_by_limit = rule.scope_limit.as_ref().is_some_and(|lim| {
@@ -11695,9 +11724,11 @@ struct SvgDocIndex {
     /// Active `::part(...)` rules matched on the enclosing shadow host, available for nested hosts'
     /// `exportparts` forwarding (Round 53 X2025/#9613-#9616).
     forwarded_part_rules: Vec<(Vec<String>, CssStyleRule)>,
-    /// Slot names (`""` for default slot) that have at least one assigned light-DOM node
-    /// (Element or Text, including whitespace-only text — Round 54 X2076/#9717-#9723).
-    assigned_slots: HashSet<String>,
+    /// Element pointer (`Rc::as_ptr as usize`) of each FIRST `<slot>` in shadow-tree order that
+    /// has at least one assigned light-DOM node (Elements or Text incl. whitespace; Comments ignored).
+    /// Subsequent duplicate-name `<slot>` elements are NOT assigned and show their fallback
+    /// (Round 54 X2076/#9717-#9723; Round 56 X2150/X2152/#9914-#9923).
+    assigned_slot_ptrs: HashSet<usize>,
     /// Outer ancestor stack (including host) propagated into a shadow root so shadow-tree
     /// `@container` rules can match outer document/host containers (Round 54 #9729/#9730).
     outer_containers: Vec<ElemMatchInfo>,
@@ -15893,10 +15924,12 @@ fn collect_shadow_style_text_dom(node: &Handle, out: &mut String) {
 /// Slot inventory & shadow CSS scoping state collected from a declarative shadow root's
 /// `template_contents` (v0.6.11..v0.6.15 — unified 5-tier Cascade L4/L5 + nested shadow/details).
 struct ShadowSlotInfo {
-    /// First default `<slot>` in tree order: `None` = absent, `Some(true)` = visible, `Some(false)` = hidden.
-    default_slot_visible: Option<bool>,
-    /// First `<slot name="k">` in tree order -> `true` if visible, `false` if hidden.
-    named_slot_visible: HashMap<String, bool>,
+    /// Flat-tree `DomHideState` of the FIRST default `<slot>` in tree order (`None` = absent).
+    /// Preserves reversible `visibility: hidden/collapse` vs irreversible `display: none`
+    /// (Round 56 X2165/#9924-#9932).
+    default_slot_state: Option<DomHideState>,
+    /// Flat-tree `DomHideState` of the FIRST `<slot name="k">` in tree order.
+    named_slot_state: HashMap<String, DomHideState>,
     /// Unified 7-tier cascade result for `:host` / `:host(...)` / `:host-context(...)`.
     host_override: ShadowCascadeOverride,
     /// Resolved custom properties on the shadow host (inherited by shadow tree & `::slotted()` children).
@@ -15905,6 +15938,27 @@ struct ShadowSlotInfo {
     slotted_rules: Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
     /// Encapsulated `SvgDocIndex` built from `<style>` blocks inside this shadow root.
     shadow_idx: SvgDocIndex,
+}
+
+fn collect_first_slot_ptrs(node: &Handle, first_by_name: &mut HashMap<String, usize>) {
+    if let NodeData::Element { name, attrs, .. } = &node.data {
+        let ns = elem_ns(name.ns.as_ref());
+        let local_low = (&*name.local).to_ascii_lowercase();
+        if ns == DomNs::Html && local_low == "template" {
+            return;
+        }
+        if ns == DomNs::Html && local_low == "slot" {
+            let sname = dom_attr_value(&attrs.borrow(), "name")
+                .unwrap_or("")
+                .to_owned();
+            first_by_name
+                .entry(sname)
+                .or_insert(std::rc::Rc::as_ptr(node) as usize);
+        }
+    }
+    for ch in node.children.borrow().iter() {
+        collect_first_slot_ptrs(ch, first_by_name);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15966,6 +16020,7 @@ fn collect_slot_info_inner(
                 } else {
                     Some(&slotted_ctx.inherited_cp)
                 },
+                eval.vis_hidden.unwrap_or(state.vis_hidden),
                 shadow_depth + 1,
             );
             if let Some((_, _, ref inner_sinfo)) = inner_shadow {
@@ -15994,14 +16049,14 @@ fn collect_slot_info_inner(
         next_state = state.step(ns, local, &attrs_ref, &eval, shadow_idx);
         if ns == DomNs::Html && local_low == "slot" {
             // WHATWG DOM §4.2.2.3: light-DOM children bind ONLY to the FIRST `<slot>` in tree
-            // order for that slot name; if that first slot (or an ancestor) is hidden, slotted
-            // children are hidden even if a later visible `<slot>` shares the same name (X1676..X1678).
-            let slot_visible = !next_state.is_hidden();
+            // order for that slot name (even if inside `display:none`); record its full
+            // `DomHideState` so reversible `visibility: hidden/collapse` vs irreversible
+            // `display: none` propagate faithfully (X1676..X1678, Round 56 X2165/#9924-#9932).
             let sname = dom_attr_value(&attrs_ref, "name").unwrap_or("").to_owned();
             if sname.is_empty() {
-                info.default_slot_visible.get_or_insert(slot_visible);
+                info.default_slot_state.get_or_insert(next_state);
             } else {
-                info.named_slot_visible.entry(sname).or_insert(slot_visible);
+                info.named_slot_state.entry(sname).or_insert(next_state);
             }
         }
     }
@@ -16026,7 +16081,7 @@ fn collect_slot_info_inner(
             }
         }
         let ch_slotted_ctx = if inner_shadow.is_some() {
-            let (unslotted_or_hidden, sctx) = eval_shadow_light_child(
+            let (slot_state_opt, sctx) = eval_shadow_light_child(
                 inner_shadow.as_ref(),
                 node,
                 ch,
@@ -16035,8 +16090,8 @@ fn collect_slot_info_inner(
                 elem_stack,
                 (1, 1, 1, 1),
             );
-            if unslotted_or_hidden {
-                ch_state = ch_state.with_display_none();
+            if let Some(ss) = slot_state_opt {
+                ch_state = merge_shadow_slot_state(ch_state, ss);
             }
             sctx
         } else {
@@ -16063,6 +16118,7 @@ fn collect_slot_info_inner(
 /// Inspects a valid WHATWG shadow host element's direct children for its FIRST declarative shadow
 /// root (`<template shadowrootmode="open|closed">`, X1648/X1650/X1651/X1652/X1654/X1676..X1681).
 /// Returns `Some((tmpl_child_handle, template_contents_handle, slot_info))` if attached.
+#[allow(clippy::too_many_arguments)]
 fn find_declarative_shadow_root(
     node: &Handle,
     parent_node: Option<&Handle>,
@@ -16071,6 +16127,7 @@ fn find_declarative_shadow_root(
     outer_elem_stack: &[ElemMatchInfo],
     outer_slotted: &[(ShadowPropDecl, usize, (u32, u32, u32), usize)],
     extra_inherited_cp: Option<&HashMap<String, String>>,
+    host_vis_hidden: bool,
 ) -> Option<(Handle, Handle, ShadowSlotInfo)> {
     find_declarative_shadow_root_depth(
         node,
@@ -16080,6 +16137,7 @@ fn find_declarative_shadow_root(
         outer_elem_stack,
         outer_slotted,
         extra_inherited_cp,
+        host_vis_hidden,
         0,
     )
 }
@@ -16093,6 +16151,7 @@ fn find_declarative_shadow_root_depth(
     outer_elem_stack: &[ElemMatchInfo],
     outer_slotted: &[(ShadowPropDecl, usize, (u32, u32, u32), usize)],
     extra_inherited_cp: Option<&HashMap<String, String>>,
+    host_vis_hidden: bool,
     shadow_depth: usize,
 ) -> Option<(Handle, Handle, ShadowSlotInfo)> {
     if shadow_depth > 8 {
@@ -16282,9 +16341,11 @@ fn find_declarative_shadow_root_depth(
                                 }
                             }
 
-                            // Round 52 (#9521/#9522) & Round 53 (#9618/#9627): normalize shadow
-                            // rules referencing `:host` (`@scope (:host)`, `:host::part(...)`,
-                            // `:host .y`, `:host > .y`) in-place so bucket indices stay valid.
+                            // Round 52 (#9521/#9522), Round 53 (#9618/#9627), & Round 56 (X2148/#9901-#9911):
+                            // normalize shadow rules referencing `:host` (`@scope (:host)`,
+                            // `:host::part(...)`, `:host .y`, `:host > .y`) in-place so bucket
+                            // indices stay valid while preserving `@scope (:host)` specificity,
+                            // proximity (`ScopeRoot::ShadowHost`), and `scope_limit`.
                             if !shadow_idx.stylesheet_rules.is_empty() {
                                 for rule in &mut shadow_idx.stylesheet_rules {
                                     if let Some(ScopeRoot::Selector(ref chain)) = rule.scope_root {
@@ -16315,12 +16376,45 @@ fn find_declarative_shadow_root_depth(
                                                             }
                                                         },
                                                     );
-                                                let mentions_scope = rule.parts.iter().any(|(_, seg)| {
+                                                if !host_scope_ok || rule.parts.is_empty() {
+                                                    rule.parts.clear();
+                                                    continue;
+                                                }
+                                                let first_low = rule.parts[0].1.trim().to_ascii_lowercase();
+                                                let first_is_scope = matches!(
+                                                    first_low.as_str(),
+                                                    ":scope" | ":where(:scope)" | ":is(:scope)"
+                                                );
+                                                let any_scope = rule.parts.iter().any(|(_, seg)| {
                                                     seg.to_ascii_lowercase().contains(":scope")
                                                 });
-                                                if host_scope_ok && !mentions_scope {
-                                                    rule.scope_root = None;
+                                                if !any_scope {
+                                                    rule.scope_root = Some(ScopeRoot::ShadowHost);
+                                                } else if first_is_scope && rule.parts.len() >= 2 {
+                                                    let tail_has_scope = rule.parts[1..].iter().any(|(_, seg)| {
+                                                        seg.to_ascii_lowercase().contains(":scope")
+                                                    });
+                                                    if tail_has_scope {
+                                                        rule.parts.clear();
+                                                        continue;
+                                                    }
+                                                    match rule.parts[1].0 {
+                                                        Some(SelCombinator::Descendant) => {
+                                                            rule.parts.remove(0);
+                                                            rule.parts[0].0 = None;
+                                                            rule.scope_root = Some(ScopeRoot::ShadowHost);
+                                                        }
+                                                        Some(SelCombinator::Child) => {
+                                                            rule.parts[0].1 = SHADOW_HOST_SENTINEL.to_owned();
+                                                            rule.scope_root = Some(ScopeRoot::ShadowHost);
+                                                        }
+                                                        _ => {
+                                                            rule.parts.clear();
+                                                            continue;
+                                                        }
+                                                    }
                                                 } else {
+                                                    // `:scope` alone targets host (handled by `host_rules`)
                                                     rule.parts.clear();
                                                     continue;
                                                 }
@@ -16498,9 +16592,18 @@ fn find_declarative_shadow_root_depth(
                             }
                         }
                     }
+                    let eff_host_vis_hidden = match host_override.visibility {
+                        Some(PropVisOutcome::Hide) => true,
+                        Some(PropVisOutcome::Show) => false,
+                        None | Some(PropVisOutcome::Inherit) => host_vis_hidden,
+                    };
+                    let slot_init_state = DomHideState {
+                        vis_hidden: eff_host_vis_hidden,
+                        ..DomHideState::default()
+                    };
                     let mut info = ShadowSlotInfo {
-                        default_slot_visible: None,
-                        named_slot_visible: HashMap::new(),
+                        default_slot_state: None,
+                        named_slot_state: HashMap::new(),
                         host_override,
                         host_custom_props: host_custom_props.clone(),
                         slotted_rules: filtered_slotted,
@@ -16510,7 +16613,7 @@ fn find_declarative_shadow_root_depth(
                     collect_slot_info_inner(
                         tc,
                         Some(node),
-                        DomHideState::default(),
+                        slot_init_state,
                         SlottedCascadeContext::default(),
                         strip_hidden_attr,
                         &shadow_idx,
@@ -16519,23 +16622,29 @@ fn find_declarative_shadow_root_depth(
                         &host_custom_props,
                         &mut info,
                     );
-                    // Round 54 (X2076/#9717-#9723): record which slot names have assigned light-DOM
-                    // nodes (Elements or any Text node including whitespace; Comments ignored) AFTER
-                    // `collect_slot_info_inner` so `<slot>` fallback content is hidden only when
-                    // the slot actually receives an assigned node.
+                    // Round 54 (X2076/#9717-#9723) & Round 56 (X2150/X2152/#9914-#9923): record
+                    // the exact element pointer of ONLY the FIRST `<slot>` in tree order for each
+                    // slot name that receives an assigned light-DOM node (Elements or any Text
+                    // incl. whitespace; Comments ignored). Subsequent duplicate-name `<slot>`
+                    // elements receive nothing and continue rendering their fallback content.
+                    let mut first_slot_by_name: HashMap<String, usize> = HashMap::new();
+                    collect_first_slot_ptrs(tc, &mut first_slot_by_name);
                     for lc in node.children.borrow().iter() {
                         if std::rc::Rc::ptr_eq(lc, child) {
                             continue;
                         }
                         match &lc.data {
                             NodeData::Text { .. } => {
-                                shadow_idx.assigned_slots.insert(String::new());
+                                if let Some(&ptr) = first_slot_by_name.get("") {
+                                    shadow_idx.assigned_slot_ptrs.insert(ptr);
+                                }
                             }
                             NodeData::Element { attrs: lattrs, .. } => {
-                                let sname = dom_attr_value(&lattrs.borrow(), "slot")
-                                    .unwrap_or("")
-                                    .to_owned();
-                                shadow_idx.assigned_slots.insert(sname);
+                                let lattrs_ref = lattrs.borrow();
+                                let sname = dom_attr_value(&lattrs_ref, "slot").unwrap_or("");
+                                if let Some(&ptr) = first_slot_by_name.get(sname) {
+                                    shadow_idx.assigned_slot_ptrs.insert(ptr);
+                                }
                             }
                             _ => {}
                         }
@@ -16549,8 +16658,27 @@ fn find_declarative_shadow_root_depth(
     None
 }
 
+/// Merges the assigned `<slot>`'s flat-tree `DomHideState` into the host's `parent_state` for a
+/// slotted light-DOM child (Round 56 X2165/#9924-#9932): `visibility` comes from the `<slot>`
+/// (so `slot{vis:visible}` rescues light text under `:host{vis:hidden}` in #9931, and
+/// `slot{vis:hidden}` lets `<span style="vis:visible">` re-show in #9924/#9927/#9928/#9930),
+/// while irreversible hiding (`display:none`, `font-size:0`, `zoom`, transparent color, etc.) on
+/// either host or slot still hides.
+fn merge_shadow_slot_state(parent_state: DomHideState, slot_state: DomHideState) -> DomHideState {
+    let mut merged = parent_state;
+    merged.display_none = parent_state.display_none || slot_state.display_none;
+    merged.vis_hidden = slot_state.vis_hidden;
+    merged.html_color_transparent =
+        parent_state.html_color_transparent || slot_state.html_color_transparent;
+    merged.current_px = parent_state.current_px.min(slot_state.current_px);
+    merged.zoom = parent_state.zoom.min(slot_state.zoom);
+    merged.self_transform_hidden =
+        parent_state.self_transform_hidden || slot_state.self_transform_hidden;
+    merged
+}
+
 /// Evaluates slotting and unified 7-tier `::slotted(...)` cascade for a direct light-DOM child
-/// of a shadow host. Returns `(unslotted_or_slot_hidden, slotted_cascade_context)`.
+/// of a shadow host. Returns `(Option<slot_dom_state>, slotted_cascade_context)`.
 fn eval_shadow_light_child(
     shadow: Option<&(Handle, Handle, ShadowSlotInfo)>,
     host_node: &Handle,
@@ -16559,13 +16687,17 @@ fn eval_shadow_light_child(
     outer_svg_idx: &SvgDocIndex,
     outer_elem_stack: &[ElemMatchInfo],
     child_meta: (usize, usize, usize, usize),
-) -> (bool, SlottedCascadeContext) {
+) -> (Option<DomHideState>, SlottedCascadeContext) {
     let Some((_, _, slots)) = shadow else {
-        return (false, SlottedCascadeContext::default());
+        return (None, SlottedCascadeContext::default());
     };
     match &child.data {
         NodeData::Text { .. } => (
-            slots.default_slot_visible != Some(true),
+            Some(
+                slots
+                    .default_slot_state
+                    .unwrap_or_else(|| DomHideState::default().with_display_none()),
+            ),
             SlottedCascadeContext::default(),
         ),
         NodeData::Element { name, attrs, .. } => {
@@ -16573,17 +16705,23 @@ fn eval_shadow_light_child(
                 && (&*name.local).eq_ignore_ascii_case("template")
             {
                 // Non-active `<template>` children are handled by the inert `<template>` rule.
-                return (false, SlottedCascadeContext::default());
+                return (None, SlottedCascadeContext::default());
             }
             let attrs_ref = attrs.borrow();
             let sname = dom_attr_value(&attrs_ref, "slot").unwrap_or("");
-            let slot_vis = if sname.is_empty() {
-                slots.default_slot_visible == Some(true)
+            let slot_state_opt = if sname.is_empty() {
+                slots.default_slot_state
             } else {
-                slots.named_slot_visible.get(sname) == Some(&true)
+                slots.named_slot_state.get(sname).copied()
             };
-            if !slot_vis {
-                return (true, SlottedCascadeContext::default());
+            let Some(slot_state) = slot_state_opt else {
+                return (
+                    Some(DomHideState::default().with_display_none()),
+                    SlottedCascadeContext::default(),
+                );
+            };
+            if slot_state.display_none {
+                return (Some(slot_state), SlottedCascadeContext::default());
             }
             let clow = (&*name.local).to_ascii_lowercase();
             // CSS Scoping §3.2.2 (Round 48 #9208): `::slotted()` represents elements assigned
@@ -16593,7 +16731,7 @@ fn eval_shadow_light_child(
                 || (elem_ns(name.ns.as_ref()) == DomNs::Html && clow == "slot")
             {
                 return (
-                    false,
+                    Some(slot_state),
                     SlottedCascadeContext {
                         override_if_plain: ShadowCascadeOverride::default(),
                         matched_rules: Vec::new(),
@@ -16634,7 +16772,7 @@ fn eval_shadow_light_child(
             }
             if matched_slotted_refs.is_empty() {
                 return (
-                    false,
+                    Some(slot_state),
                     SlottedCascadeContext {
                         override_if_plain: ShadowCascadeOverride::default(),
                         matched_rules: Vec::new(),
@@ -16657,7 +16795,7 @@ fn eval_shadow_light_child(
                 Some(&slots.host_custom_props),
             );
             (
-                false,
+                Some(slot_state),
                 SlottedCascadeContext {
                     override_if_plain: ov,
                     matched_rules: matched_slotted_owned,
@@ -16665,7 +16803,7 @@ fn eval_shadow_light_child(
                 },
             )
         }
-        _ => (false, SlottedCascadeContext::default()),
+        _ => (None, SlottedCascadeContext::default()),
     }
 }
 
@@ -16678,11 +16816,13 @@ fn child_state_for_parent(
     parent_state: DomHideState,
     child: &Handle,
     elem_child_idx: usize,
-    shadow_hides_light: bool,
+    shadow_slot_state: Option<DomHideState>,
 ) -> DomHideState {
-    if shadow_hides_light {
-        return parent_state.with_display_none();
-    }
+    let parent_state = if let Some(ss) = shadow_slot_state {
+        merge_shadow_slot_state(parent_state, ss)
+    } else {
+        parent_state
+    };
     // HTML `<select>` (and `<optgroup>`) only renders `<option>` / `<optgroup>` descendants in
     // standard Chrome 159 rendering; html5ever 0.40 (customizable `<select>`) allows `<p>`, `<div>`,
     // `<span>`, etc. inside `<select>`, which Chrome hides by default (closes X1495!).
@@ -17030,6 +17170,7 @@ fn walk_dom_snapshot_ex(
                     } else {
                         Some(&slotted_ctx.inherited_cp)
                     },
+                    eval.vis_hidden.unwrap_or(state.vis_hidden),
                 )
             } else {
                 None
@@ -17056,10 +17197,10 @@ fn walk_dom_snapshot_ex(
             let mut next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if ns == DomNs::Html
                 && local_low == "slot"
-                && !svg_idx.assigned_slots.is_empty()
+                && !svg_idx.assigned_slot_ptrs.is_empty()
                 && svg_idx
-                    .assigned_slots
-                    .contains(dom_attr_value(&attrs_ref, "name").unwrap_or(""))
+                    .assigned_slot_ptrs
+                    .contains(&(std::rc::Rc::as_ptr(node) as usize))
             {
                 next_state.display_none = true;
                 if subtree_has_non_ws_text(node) {
@@ -17492,6 +17633,7 @@ fn render_dom_node_markdown_inner(
                     } else {
                         Some(&slotted_ctx.inherited_cp)
                     },
+                    eval.vis_hidden.unwrap_or(state.vis_hidden),
                 )
             } else {
                 None
@@ -17515,10 +17657,10 @@ fn render_dom_node_markdown_inner(
             let mut next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if ns == DomNs::Html
                 && local_low == "slot"
-                && !svg_idx.assigned_slots.is_empty()
+                && !svg_idx.assigned_slot_ptrs.is_empty()
                 && svg_idx
-                    .assigned_slots
-                    .contains(dom_attr_value(&attrs_ref, "name").unwrap_or(""))
+                    .assigned_slot_ptrs
+                    .contains(&(std::rc::Rc::as_ptr(node) as usize))
             {
                 next_state.display_none = true;
             }
@@ -17927,6 +18069,7 @@ fn render_dom_node_plain_ex(
                     } else {
                         Some(&slotted_ctx.inherited_cp)
                     },
+                    eval.vis_hidden.unwrap_or(state.vis_hidden),
                 )
             } else {
                 None
@@ -17950,10 +18093,10 @@ fn render_dom_node_plain_ex(
             let mut next_state = state.step(ns, local, &attrs_ref, &eval, svg_idx);
             if ns == DomNs::Html
                 && local_low == "slot"
-                && !svg_idx.assigned_slots.is_empty()
+                && !svg_idx.assigned_slot_ptrs.is_empty()
                 && svg_idx
-                    .assigned_slots
-                    .contains(dom_attr_value(&attrs_ref, "name").unwrap_or(""))
+                    .assigned_slot_ptrs
+                    .contains(&(std::rc::Rc::as_ptr(node) as usize))
             {
                 next_state.display_none = true;
             }
@@ -18509,7 +18652,10 @@ fn analyze_shadow_template_pass1(
         outer_svg_idx,
         &anc_cp,
     );
-    let host_hidden = host_ov.hides_any();
+    // Round 56 (X2165/#9931-#9932): only irreversible host hiding (`display:none` / `other_hide`)
+    // deletes the entire host in Pass 1; reversible `visibility:hidden` hosts defer to Pass 2 so
+    // `slot{visibility:visible}` or `<span style="visibility:visible">` descendants survive cleanly.
+    let host_hidden = host_ov.display == Some(PropVisOutcome::Hide) || host_ov.other_hide;
     let (host_caxis, host_cnames) =
         resolve_host_container_props(&matched_host, host_tag.first_style);
     let mut pass1_host_anc = pass1_outer_ancs;
@@ -18640,12 +18786,23 @@ fn analyze_shadow_template_pass1(
                     }
                 }
 
-                let mut self_hidden = is_element_hidden(
-                    st.tag_name,
-                    st.first_style,
-                    st.first_hidden,
-                    true,
-                );
+                // Round 56 (X2165/#9924-#9930): in Pass 1, treat only irreversible hiding
+                // (`display:none`, `hidden` attr, `other_hide`, etc.) as hiding a `<slot>` so
+                // reversible `visibility: hidden|collapse` defers to Pass 2's flat-tree DOM check.
+                let mut self_hidden = if let Some(st_css) = st.first_style {
+                    let dec = decode_html_entities(st_css);
+                    let (ev, _) = eval_style_closed_grammar(&dec);
+                    let mut ev_no_vis = ev;
+                    ev_no_vis.vis_hidden = None;
+                    ev_no_vis.hides_self()
+                        || (st.first_hidden.is_some_and(|hv| {
+                            !decode_html_entities(hv).eq_ignore_ascii_case("until-found")
+                        }) && !ev_no_vis.has_style_display)
+                } else {
+                    st.first_hidden.is_some_and(|hv| {
+                        !decode_html_entities(hv).eq_ignore_ascii_case("until-found")
+                    })
+                };
                 if !self_hidden && !scoping.inner_rules.is_empty() {
                     let mut matched_inner: Vec<(
                         &ShadowPropDecl,
@@ -18690,7 +18847,8 @@ fn analyze_shadow_template_pass1(
                             None,
                             &host_custom_props,
                         );
-                        self_hidden = inner_ov.hides_any();
+                        self_hidden =
+                            inner_ov.display == Some(PropVisOutcome::Hide) || inner_ov.other_hide;
                     }
                 }
 
