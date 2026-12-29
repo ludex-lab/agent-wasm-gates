@@ -1,0 +1,20 @@
+{
+  "name": "@ludex/agent-wasm-gates-naia-bridge",
+  "version": "0.7.0",
+  "private": true,
+  "description": "Zero-dependency NAIA (naia-bridge / naia-mcp / naia-adk) WASI middleware adapter for agent-wasm-gates",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./naia-wasm-gate.d.ts",
+      "import": "./naia-wasm-gate.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test ./naia-wasm-gate.test.mjs"
+  }
+}

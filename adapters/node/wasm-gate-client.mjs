@@ -410,7 +410,10 @@ export class WasmGateClient {
   inspectToolBefore(toolName, toolInput, opts = {}) {
     return this.runEnvelope(
       "tool.before_execute",
-      { tool_name: toolName, tool_input: { ...toolInput } },
+      {
+        tool_name: toolName,
+        tool_input: typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput),
+      },
       { toolName, ...opts },
     );
   }
@@ -423,7 +426,10 @@ export class WasmGateClient {
   inspectToolBeforeSync(toolName, toolInput, opts = {}) {
     return this.runEnvelopeSync(
       "tool.before_execute",
-      { tool_name: toolName, tool_input: { ...toolInput } },
+      {
+        tool_name: toolName,
+        tool_input: typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput),
+      },
       { toolName, ...opts },
     );
   }
@@ -437,7 +443,8 @@ export class WasmGateClient {
     /** @type {Record<string, unknown>} */
     const payload = { tool_name: toolName, tool_result: toolResult };
     if (opts.toolInput !== undefined) {
-      payload.tool_input = { ...opts.toolInput };
+      payload.tool_input =
+        typeof opts.toolInput === "string" ? opts.toolInput : JSON.stringify(opts.toolInput);
     }
     return this.runEnvelope("tool.after_execute", payload, {
       toolName,
@@ -455,7 +462,8 @@ export class WasmGateClient {
     /** @type {Record<string, unknown>} */
     const payload = { tool_name: toolName, tool_result: toolResult };
     if (opts.toolInput !== undefined) {
-      payload.tool_input = { ...opts.toolInput };
+      payload.tool_input =
+        typeof opts.toolInput === "string" ? opts.toolInput : JSON.stringify(opts.toolInput);
     }
     return this.runEnvelopeSync("tool.after_execute", payload, {
       toolName,
