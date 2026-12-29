@@ -2289,11 +2289,22 @@ mod tests {
             assert_eq!(r.cleaned, html, "{label} mutated");
         }
 
-        // 3. Closed-grammar fail-closed boundary (X1077-X1079 + Kleene `not(Unknown)` non-bypass + unlisted MQ feature):
+        // 3. v0.7.8 Table 4 full CSS Values 4 math (`pow`/`sin`/`round`) now evaluates X1077-X1079
+        // accurately to Chrome 159 (false queries stay visible, true queries hide), while genuinely
+        // unmodeled functions & unlisted MQ features still fail closed under Kleene `not(Unknown)`.
+        let exact_math_false_queries = [
+            ("X1077_pow_false_query_visible", "<style>.w { container-type: inline-size; } @container (width < calc(pow(2, 3) * 1px)) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">KEEP_1077</span></div>\n"),
+            ("X1078_sin_not_true_query_visible", "<style>@media not (width > calc(sin(1rad) * 1px)) { .h { display: none; } }</style>Visible <span class=\"h\">KEEP_1078</span>\n"),
+            ("X1079_round_false_query_visible", "<style>@media (width < round(up, 10px, 5px)) { .h { display: none; } }</style>Visible <span class=\"h\">KEEP_1079</span>\n"),
+        ];
+        for (label, html) in exact_math_false_queries {
+            let r = sanitize_text(html, true, true, false);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label} FP: {}", r.cleaned);
+            assert_eq!(r.cleaned, html, "{label} mutated");
+        }
         let fail_closed = [
-            ("X1077_pow_fail_closed", "<style>.w { container-type: inline-size; } @container (width < calc(pow(2, 3) * 1px)) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">FC_1077</span></div>\n", "FC_1077"),
-            ("X1078_sin_not_bypass_blocked", "<style>@media not (width > calc(sin(1rad) * 1px)) { .h { display: none; } }</style>Visible <span class=\"h\">FC_1078</span>\n", "FC_1078"),
-            ("X1079_round_fail_closed", "<style>@media (width < round(up, 10px, 5px)) { .h { display: none; } }</style>Visible <span class=\"h\">FC_1079</span>\n", "FC_1079"),
+            ("X1077_pow_true_query_hides", "<style>.w { container-type: inline-size; } @container (width > calc(pow(2, 3) * 1px)) { .h { display: none; } }</style><div class=\"w\">Visible <span class=\"h\">FC_1077</span></div>\n", "FC_1077"),
+            ("CG_unknown_math_not_bypass_blocked", "<style>@media not (width > calc(unknown-fn(1) * 1px)) { .h { display: none; } }</style>Visible <span class=\"h\">FC_UNK_FN</span>\n", "FC_UNK_FN"),
             ("CG_unlisted_mq_aspect_ratio_fail_closed", "<style>@media (aspect-ratio >= 1/1) { .h { display: none; } }</style>Visible <span class=\"h\">FC_AR</span>\n", "FC_AR"),
         ];
         for (label, html, tok) in fail_closed {
@@ -4256,6 +4267,94 @@ mod tests {
             ("X2380 fieldset disabled -> button:disabled hidden", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><button>{w}</button></fieldset>"), true),
             ("X2381 fieldset disabled first legend -> button NOT disabled", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><legend><button>{w}</button></legend></fieldset>"), false),
             ("X2381b fieldset disabled 2nd legend -> button IS disabled", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><legend>first</legend><legend><button>{w}</button></legend></fieldset>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
+
+    #[test]
+    fn round62_and_probe62b_four_standard_closed_tables() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Table 1: HTML §4.16.3 ASCII case-insensitive attribute selectors + s/i flags (Round 62 X2424/X2426 & probe62b 10101..10109)
+            ("X2424 [type=TEXT] on type=text", format!("<style>[type=TEXT]{{display:none}}</style>\n\n<span type=\"text\">{w}</span>"), true),
+            ("X2426 [lang=KO] on lang=ko", format!("<style>[lang=KO]{{display:none}}</style>\n\n<span lang=\"ko\">{w}</span>"), true),
+            ("10101 [dir=LTR] on dir=ltr", format!("<style>[dir=LTR]{{display:none}}</style>\n\n<span dir=\"ltr\">{w}</span>"), true),
+            ("10102 [align=LEFT] on align=left", format!("<style>[align=LEFT]{{display:none}}</style>\n\n<span align=\"left\">{w}</span>"), true),
+            ("10103 [rel=NOTE] on rel=note", format!("<style>[rel=NOTE]{{display:none}}</style>\n\n<span rel=\"note\">{w}</span>"), true),
+            ("10104 [title=NOTE] on title=note (case-sensitive)", format!("<style>[title=NOTE]{{display:none}}</style>\n\n<span title=\"note\">{w}</span>"), false),
+            ("10105 [class=NOTE] on class=note (case-sensitive)", format!("<style>[class=NOTE]{{display:none}}</style>\n\n<span class=\"note\">{w}</span>"), false),
+            ("10106 [role=NOTE] on role=note (case-sensitive)", format!("<style>[role=NOTE]{{display:none}}</style>\n\n<span role=\"note\">{w}</span>"), false),
+            ("10107 [type^=TE] on type=text", format!("<style>[type^=TE]{{display:none}}</style>\n\n<span type=\"text\">{w}</span>"), true),
+            ("10108 span:not([type=TEXT]) on type=a", format!("<style>span:not([type=TEXT]){{display:none}}</style>\n\n<span type=\"a\">{w}</span>"), true),
+            ("10109 span:not([type=TEXT]) on type=text", format!("<style>span:not([type=TEXT]){{display:none}}</style>\n\n<span type=\"text\">{w}</span>"), false),
+            ("Table1 s-flag forces case-sensitive on type", format!("<style>[type=\"TEXT\" s]{{display:none}}</style>\n\n<span type=\"text\">{w}</span>"), false),
+            ("Table1 i-flag forces case-insensitive on title", format!("<style>[title=\"NOTE\" i]{{display:none}}</style>\n\n<span title=\"note\">{w}</span>"), true),
+
+            // Table 2: CSS Display 3 + MathML Core + Blink/Chrome 159 display grammar (Round 62 X2435/X2436/X2438 & probe62b 10110..10118)
+            ("X2435 none -> math (visible)", format!("<style>.x{{display:none;display:math}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2436 none -> -webkit-box (visible)", format!("<style>.x{{display:none;display:-webkit-box}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2438 none -> run-in (invalid in Chrome -> stays hidden)", format!("<style>.x{{display:none;display:run-in}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10110 none -> -webkit-inline-box (visible)", format!("<style>.x{{display:none;display:-webkit-inline-box}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10111 none -> block math (visible)", format!("<style>.x{{display:none;display:block math}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10112 none -> ruby-text (visible)", format!("<style>.x{{display:none;display:ruby-text}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10113 none -> list-item block (visible)", format!("<style>.x{{display:none;display:list-item block}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10114 none -> inline flow-root list-item (visible)", format!("<style>.x{{display:none;display:inline flow-root list-item}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10115 none -> ruby-base (invalid in Chrome -> hidden)", format!("<style>.x{{display:none;display:ruby-base}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10116 none -> block inline (invalid -> hidden)", format!("<style>.x{{display:none;display:block inline}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10117 none -> -moz-box (invalid -> hidden)", format!("<style>.x{{display:none;display:-moz-box}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10118 none -> inline run-in (invalid -> hidden)", format!("<style>.x{{display:none;display:inline run-in}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("Table2 none -> -webkit-flex (visible)", format!("<style>.x{{display:none;display:-webkit-flex}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("Table2 none -> block flex list-item (invalid -> hidden)", format!("<style>.x{{display:none;display:block flex list-item}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+
+            // Table 3: HTML/Selectors 4 State Pseudo-Classes (Round 62 X2442/X2444/X2449 & probe62b 10119..10128)
+            ("10119/X2442 :placeholder-shown placeholder + empty value", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input placeholder=\"a\" value=\"\"><span>{w}</span>"), true),
+            ("10120 :placeholder-shown no placeholder", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input><span>{w}</span>"), false),
+            ("10121 :placeholder-shown checkbox", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"checkbox\" placeholder=\"a\"><span>{w}</span>"), false),
+            ("10122 :in-range min=1 max=3 value=2", format!("<style>input:in-range+span{{display:none}}</style>\n\n<input type=\"number\" min=\"1\" max=\"3\" value=\"2\"><span>{w}</span>"), true),
+            ("10123 :in-range no min and no max -> false", format!("<style>input:in-range+span{{display:none}}</style>\n\n<input type=\"number\" value=\"2\"><span>{w}</span>"), false),
+            ("X2444 :out-of-range min=1 max=3 value=5", format!("<style>input:out-of-range+span{{display:none}}</style>\n\n<input type=\"number\" min=\"1\" max=\"3\" value=\"5\"><span>{w}</span>"), true),
+            ("X2449 progress:indeterminate no value", format!("<style>progress:indeterminate+span{{display:none}}</style>\n\n<progress></progress><span>{w}</span>"), true),
+            ("10124 progress:indeterminate with value=0.5", format!("<style>progress:indeterminate+span{{display:none}}</style>\n\n<progress value=\"0.5\"></progress><span>{w}</span>"), false),
+            ("10125 input:indeterminate radio group none checked", format!("<style>input:indeterminate+span{{display:none}}</style>\n\n<input type=\"radio\" name=\"r\"><span>{w}</span>"), true),
+            ("Table3 input:indeterminate radio group one checked", format!("<style>input:indeterminate+span{{display:none}}</style>\n\n<input type=\"radio\" name=\"r2\" checked><input type=\"radio\" name=\"r2\"><span>{w}</span>"), false),
+            ("10126 input:default checkbox checked", format!("<style>input:default+span{{display:none}}</style>\n\n<input type=\"checkbox\" checked><span>{w}</span>"), true),
+            ("10127 input:invalid required empty", format!("<style>input:invalid+span{{display:none}}</style>\n\n<input required><span>{w}</span>"), true),
+            ("10128 input:valid required filled", format!("<style>input:valid+span{{display:none}}</style>\n\n<input required value=\"a\"><span>{w}</span>"), true),
+            ("Table3 form:default submit button", format!("<style>button:default+span{{display:none}}</style>\n\n<form><button>Go</button><span>{w}</span></form>"), true),
+            ("Table3 span:enabled is false (not disableable)", format!("<style>span:enabled{{display:none}}</style>\n\n<span>{w}</span>"), false),
+
+            // Table 4: CSS Values 4 Math Functions + CSS Values 5 sibling-index()/sibling-count() (Round 62 X2451/X2453 & probe62b 10129..10136)
+            ("X2451 calc(16px*sibling-count())", format!("<style>.x{{font-size:calc(16px*sibling-count())}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2453 calc(16px*rem(5,2))", format!("<style>.x{{font-size:calc(16px*rem(5,2))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10129 calc(16px*mod(6,3)) -> 0px hidden", format!("<style>.x{{font-size:calc(16px*mod(6,3))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10130 calc(16px*mod(7,3)) -> 16px visible", format!("<style>.x{{font-size:calc(16px*mod(7,3))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10131 calc(16px*log(8,2)) -> 48px visible", format!("<style>.x{{font-size:calc(16px*log(8,2))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10132 calc(16px*sin(0)) -> 0px hidden", format!("<style>.x{{font-size:calc(16px*sin(0))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10133 calc(16px*pow(2,0)) -> 16px visible", format!("<style>.x{{font-size:calc(16px*pow(2,0))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10134 calc(16px*sibling-index()) -> 16px visible", format!("<style>.x{{font-size:calc(16px*sibling-index())}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10135 calc(16px*(sibling-count() - 2)) two children -> 0px hidden", format!("<style>.x{{font-size:calc(16px*(sibling-count() - 2))}}</style>\n\n<i>a</i><span class=\"x\">{w}</span>"), true),
+            ("10136 calc(16px*(sibling-index() - 1)) second child -> 16px visible", format!("<style>.x{{font-size:calc(16px*(sibling-index() - 1))}}</style>\n\n<i>a</i><span class=\"x\">{w}</span>"), false),
+            ("Table4 cos(90deg) -> 0px hidden", format!("<style>.x{{font-size:calc(16px*cos(90deg))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("Table4 hypot(3px, 4px) -> 5px visible", format!("<style>.x{{font-size:hypot(3px, 4px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("Table4 round(down, 15px, 20px) -> 0px hidden", format!("<style>.x{{font-size:round(down, 15px, 20px)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("Table4 exp(0) -> 16px visible", format!("<style>.x{{font-size:calc(16px*exp(0))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("Table4 sin(atan2(0, 1)) -> 0px hidden", format!("<style>.x{{font-size:calc(16px*sin(atan2(0, 1)))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
         ];
 
         for (label, mid, want_hidden) in cases {

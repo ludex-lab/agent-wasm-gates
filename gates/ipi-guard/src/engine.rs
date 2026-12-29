@@ -2525,48 +2525,92 @@ impl CssElementEval {
 
 /// Strict closed allowlist of valid visible CSS `display` values (single-keyword or valid CSS
 /// Display 3 `(outer, inner)` two-keyword pairs — rejects invalid pairs like `inline block` X246).
+/// Closed Chrome 159 / Blink CSS Display Level 3 + MathML Core visible `display` grammar
+/// (Table 2 in `docs/STANDARD_CLOSED_TABLES.md`; Round 60/62 X2435/X2436/X2438 & probe62b #10110-#10118).
+/// Explicitly excludes hiding values (`none`, `table-column`, `table-column-group`, handled earlier)
+/// and Chrome-unsupported keywords (`run-in`, `ruby-base`, `ruby-base-container`, `ruby-text-container`,
+/// `-moz-box`, `block inline`, invalid `list-item` pairings).
 fn is_valid_visible_css_display(val: &str) -> bool {
     let parts: Vec<&str> = val.split_whitespace().collect();
     if parts.len() == 1 {
         return matches!(
             parts[0],
-            "block"
-                | "inline"
-                | "inline-block"
-                | "flex"
-                | "inline-flex"
-                | "grid"
-                | "inline-grid"
-                | "table"
-                | "inline-table"
-                | "table-row"
-                | "table-cell"
-                | "table-row-group"
-                | "table-header-group"
-                | "table-footer-group"
-                | "table-caption"
-                | "list-item"
-                | "flow-root"
-                | "contents"
-                | "ruby"
-                | "ruby-base"
-                | "ruby-text"
-                | "ruby-base-container"
-                | "ruby-text-container"
-                | "run-in"
-                | "flow"
-                | "initial"
+            // CSS-wide keywords
+            "initial"
                 | "inherit"
                 | "unset"
                 | "revert"
                 | "revert-layer"
+                // <display-outside> (Blink omits `run-in`)
+                | "block"
+                | "inline"
+                // <display-inside> (CSS Display 3 + MathML Core)
+                | "flow"
+                | "flow-root"
+                | "table"
+                | "flex"
+                | "grid"
+                | "ruby"
+                | "math"
+                // <display-listitem>
+                | "list-item"
+                // <display-box> (visible)
+                | "contents"
+                // <display-legacy> (incl. Blink -webkit- aliases; excludes -moz-box)
+                | "inline-block"
+                | "inline-table"
+                | "inline-flex"
+                | "inline-grid"
+                | "-webkit-box"
+                | "-webkit-inline-box"
+                | "-webkit-flex"
+                | "-webkit-inline-flex"
+                // <display-internal> visible in Blink (excludes table-column[-group] which hide,
+                // and ruby-base / ruby-base-container / ruby-text-container which Chrome 159 rejects)
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-row"
+                | "table-cell"
+                | "table-caption"
+                | "ruby-text"
         );
     }
+    let is_outer = |s: &str| matches!(s, "block" | "inline");
+    let is_inner = |s: &str| {
+        matches!(
+            s,
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math"
+        )
+    };
+    let is_listitem_inner = |s: &str| matches!(s, "flow" | "flow-root");
     if parts.len() == 2 {
-        let is_outer = |s: &str| matches!(s, "block" | "inline" | "run-in");
-        let is_inner = |s: &str| matches!(s, "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby");
-        return (is_outer(parts[0]) && is_inner(parts[1]))
-            || (is_inner(parts[0]) && is_outer(parts[1]));
+        let (a, b) = (parts[0], parts[1]);
+        // <display-outside> || <display-inside>
+        if (is_outer(a) && is_inner(b)) || (is_inner(a) && is_outer(b)) {
+            return true;
+        }
+        // <display-listitem> 2-keyword: list-item + (<display-outside> | flow | flow-root)
+        let is_li_mate = |s: &str| is_outer(s) || is_listitem_inner(s);
+        return (a == "list-item" && is_li_mate(b)) || (b == "list-item" && is_li_mate(a));
+    }
+    if parts.len() == 3 {
+        // <display-listitem> 3-keyword: <display-outside> && [ flow | flow-root ] && list-item (any order)
+        let mut saw_outer = false;
+        let mut saw_flow = false;
+        let mut saw_li = false;
+        for &p in &parts {
+            if is_outer(p) && !saw_outer {
+                saw_outer = true;
+            } else if is_listitem_inner(p) && !saw_flow {
+                saw_flow = true;
+            } else if p == "list-item" && !saw_li {
+                saw_li = true;
+            } else {
+                return false;
+            }
+        }
+        return saw_outer && saw_flow && saw_li;
     }
     false
 }
@@ -7073,9 +7117,11 @@ fn parse_query_length_with_dims(low: &str, vp_w: f64, vp_h: f64) -> Option<f64> 
     Some(v * mult)
 }
 
-/// Evaluates CSS math expressions (`calc`, `min`, `max`, `clamp`, `abs`, `sign`, `sqrt` + `infinity`/`pi`/`e`)
-/// under the closed-grammar allowlist with full length/number dimensional checking (X1011, X1075, X1077–X1079,
-/// X1083, X1084, X1088, X1197, X1209, X1210, X1214, X1215).
+/// Evaluates CSS Values Level 4 math expressions (`calc`, `-webkit-calc`, `min`, `max`, `clamp`,
+/// `round`, `mod`, `rem`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `pow`, `sqrt`,
+/// `hypot`, `log`, `exp`, `abs`, `sign`, plus constants `infinity`/`-infinity`/`pi`/`e`/`nan` and
+/// angle units `deg`/`rad`/`grad`/`turn`) with dimensional checking (`0` = number, `1` = length px,
+/// `2` = angle radians). Table 4 in `docs/STANDARD_CLOSED_TABLES.md` (Round 62 X2453 & probe62b #10129-#10133).
 fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, depth: usize) -> CssMathEval {
     if depth > 12 {
         return CssMathEval::Unmodeled;
@@ -7100,11 +7146,13 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                     }
                 }
             }
-            if wraps_all {
+            if wraps_all && is_valid_css_ident_token(low[..open].trim()) {
                 let fn_name = low[..open].trim();
                 let inner = &s[open + 1..s.len() - 1];
                 match fn_name {
-                    "calc" => return eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1),
+                    "calc" | "-webkit-calc" => {
+                        return eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1);
+                    }
                     "min" | "max" | "clamp" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.is_empty() || (fn_name == "clamp" && raw_args.len() != 3) {
@@ -7137,13 +7185,246 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             _ => CssMathEval::Invalid,
                         };
                     }
-                    "abs" | "sign" | "sqrt" => {
+                    "round" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.is_empty() || raw_args.len() > 3 {
+                            return CssMathEval::Invalid;
+                        }
+                        let first_low = raw_args[0].trim().to_ascii_lowercase();
+                        let (strategy, val_args) =
+                            if matches!(first_low.as_str(), "nearest" | "up" | "down" | "to-zero") {
+                                (first_low.as_str(), &raw_args[1..])
+                            } else {
+                                ("nearest", &raw_args[..])
+                            };
+                        if val_args.is_empty() || val_args.len() > 2 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (a, da) = match eval_css_query_math(val_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        let (b, db) = if val_args.len() == 2 {
+                            match eval_css_query_math(val_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                                CssMathEval::Value(v, dm) => (v, dm),
+                                other => return other,
+                            }
+                        } else if da == 0 {
+                            (1.0, 0)
+                        } else {
+                            return CssMathEval::Invalid;
+                        };
+                        if da != db || b == 0.0 || !b.is_finite() {
+                            return CssMathEval::Invalid;
+                        }
+                        let step = b.abs();
+                        let q = a / step;
+                        let r = match strategy {
+                            "nearest" => (q + 0.5).floor() * step,
+                            "up" => q.ceil() * step,
+                            "down" => q.floor() * step,
+                            "to-zero" => q.trunc() * step,
+                            _ => f64::NAN,
+                        };
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, da)
+                        };
+                    }
+                    "mod" | "rem" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.len() != 2 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        let (b, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        if da != db || b == 0.0 || !a.is_finite() {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = if fn_name == "mod" {
+                            if b.is_infinite() {
+                                if (a >= 0.0 && b > 0.0) || (a <= 0.0 && b < 0.0) { a } else { f64::NAN }
+                            } else {
+                                a - b * (a / b).floor()
+                            }
+                        } else if b.is_infinite() {
+                            a
+                        } else {
+                            a % b
+                        };
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, da)
+                        };
+                    }
+                    "sin" | "cos" | "tan" => {
                         if split_top_level_commas(inner).len() != 1 {
                             return CssMathEval::Invalid;
                         }
                         match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
                             CssMathEval::Value(v, dim) => {
-                                if fn_name == "sqrt" && dim != 0 {
+                                if dim != 0 && dim != 2 {
+                                    return CssMathEval::Invalid;
+                                }
+                                let raw_r = match fn_name {
+                                    "sin" => v.sin(),
+                                    "cos" => v.cos(),
+                                    "tan" => v.tan(),
+                                    _ => f64::NAN,
+                                };
+                                let r = if raw_r.abs() < 1e-12 { 0.0 } else { raw_r };
+                                return if r.is_nan() {
+                                    CssMathEval::Invalid
+                                } else {
+                                    CssMathEval::Value(r, 0)
+                                };
+                            }
+                            other => return other,
+                        }
+                    }
+                    "asin" | "acos" | "atan" => {
+                        if split_top_level_commas(inner).len() != 1 {
+                            return CssMathEval::Invalid;
+                        }
+                        match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dim) => {
+                                if dim != 0 {
+                                    return CssMathEval::Invalid;
+                                }
+                                let r = match fn_name {
+                                    "asin" => v.asin(),
+                                    "acos" => v.acos(),
+                                    "atan" => v.atan(),
+                                    _ => f64::NAN,
+                                };
+                                return if r.is_nan() {
+                                    CssMathEval::Invalid
+                                } else {
+                                    CssMathEval::Value(r, 2)
+                                };
+                            }
+                            other => return other,
+                        }
+                    }
+                    "atan2" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.len() != 2 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (y, dy) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        let (x, dx) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        if dy != dx {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = y.atan2(x);
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, 2)
+                        };
+                    }
+                    "pow" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.len() != 2 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        let (b, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        if da != 0 || db != 0 {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = a.powf(b);
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, 0)
+                        };
+                    }
+                    "log" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.is_empty() || raw_args.len() > 2 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dm) => (v, dm),
+                            other => return other,
+                        };
+                        if da != 0 {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = if raw_args.len() == 2 {
+                            let (base, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                                CssMathEval::Value(v, dm) => (v, dm),
+                                other => return other,
+                            };
+                            if db != 0 {
+                                return CssMathEval::Invalid;
+                            }
+                            a.ln() / base.ln()
+                        } else {
+                            a.ln()
+                        };
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, 0)
+                        };
+                    }
+                    "hypot" => {
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.is_empty() {
+                            return CssMathEval::Invalid;
+                        }
+                        let mut vals: Vec<(f64, i8)> = Vec::with_capacity(raw_args.len());
+                        let mut saw_unmodeled = false;
+                        for a in raw_args {
+                            match eval_css_query_math(a, allow_units, vp_w, vp_h, depth + 1) {
+                                CssMathEval::Value(v, dim) => vals.push((v, dim)),
+                                CssMathEval::Invalid => return CssMathEval::Invalid,
+                                CssMathEval::Unmodeled => saw_unmodeled = true,
+                            }
+                        }
+                        if saw_unmodeled {
+                            return CssMathEval::Unmodeled;
+                        }
+                        let first_dim = vals[0].1;
+                        if vals.iter().any(|(_, dm)| *dm != first_dim) {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = vals.iter().map(|(v, _)| v * v).sum::<f64>().sqrt();
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, first_dim)
+                        };
+                    }
+                    "abs" | "sign" | "sqrt" | "exp" => {
+                        if split_top_level_commas(inner).len() != 1 {
+                            return CssMathEval::Invalid;
+                        }
+                        match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, dim) => {
+                                if matches!(fn_name, "sqrt" | "exp") && dim != 0 {
                                     return CssMathEval::Invalid;
                                 }
                                 let (res, out_dim) = match fn_name {
@@ -7159,6 +7440,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                                         (sg, 0)
                                     }
                                     "sqrt" => (v.sqrt(), 0),
+                                    "exp" => (v.exp(), 0),
                                     _ => (f64::NAN, 0),
                                 };
                                 return if res.is_nan() {
@@ -7225,7 +7507,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                 (CssMathEval::Unmodeled, _) | (_, CssMathEval::Unmodeled) => CssMathEval::Unmodeled,
                 (CssMathEval::Value(a, da), CssMathEval::Value(b, db)) => {
                     if bytes[idx] == b'*' {
-                        if da + db > 1 {
+                        if da != 0 && db != 0 {
                             return CssMathEval::Invalid;
                         }
                         let v = a * b;
@@ -7241,15 +7523,31 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
             };
         }
     }
+    // Unary `+` / `-` before parenthesized or function expressions (e.g. `-(1 + 2)`, `-sin(0)`)
+    if bytes.len() > 1 && matches!(bytes[0], b'+' | b'-') && (bytes[1] == b'(' || bytes[1].is_ascii_alphabetic()) {
+        match eval_css_query_math(&s[1..], allow_units, vp_w, vp_h, depth + 1) {
+            CssMathEval::Value(v, dim) => {
+                return CssMathEval::Value(if bytes[0] == b'-' { -v } else { v }, dim);
+            }
+            other => return other,
+        }
+    }
     // CSS Values 4 math constants (X1075: dimensionless numbers)
     match low.as_str() {
         "infinity" | "+infinity" => return CssMathEval::Value(f64::INFINITY, 0),
         "-infinity" => return CssMathEval::Value(f64::NEG_INFINITY, 0),
-        "pi" => return CssMathEval::Value(std::f64::consts::PI, 0),
+        "pi" | "+pi" => return CssMathEval::Value(std::f64::consts::PI, 0),
         "-pi" => return CssMathEval::Value(-std::f64::consts::PI, 0),
-        "e" => return CssMathEval::Value(std::f64::consts::E, 0),
+        "e" | "+e" => return CssMathEval::Value(std::f64::consts::E, 0),
         "-e" => return CssMathEval::Value(-std::f64::consts::E, 0),
+        "nan" => return CssMathEval::Invalid,
         _ => {}
+    }
+    // CSS `<angle>` literal (dim 2 = radians, for trig functions `sin(90deg)`, `cos(0.5turn)`, etc.)
+    if let Some(deg) = parse_css_angle_deg(&low) {
+        if low != "0" && low != "+0" && low != "-0" {
+            return CssMathEval::Value(deg * (std::f64::consts::PI / 180.0), 2);
+        }
     }
     if allow_units {
         if let Some(px) = parse_query_length_with_dims(&low, vp_w, vp_h) {
@@ -7710,7 +8008,10 @@ fn eval_supports_condition(cond: &str) -> bool {
             return true;
         }
         match p {
-            "display" => v == "none" || is_valid_visible_css_display(v),
+            "display" => {
+                matches!(v, "none" | "table-column" | "table-column-group")
+                    || is_valid_visible_css_display(v)
+            }
             "visibility" => matches!(v, "visible" | "hidden" | "collapse" | "inherit" | "initial" | "unset"),
             "position" => matches!(v, "static" | "relative" | "absolute" | "fixed" | "sticky" | "inherit" | "initial" | "unset"),
             "opacity" => parse_css_number_or_pct(v).is_some(),
@@ -8585,6 +8886,18 @@ fn resolve_css_value_functions(
     funcs: &HashMap<String, CssCustomFunction>,
     depth: usize,
 ) -> CssFuncEval {
+    resolve_css_value_functions_ex(raw, props, reg_props, attrs, funcs, None, depth)
+}
+
+fn resolve_css_value_functions_ex(
+    raw: &str,
+    props: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
+    sibling_ctx: Option<(usize, usize)>,
+    depth: usize,
+) -> CssFuncEval {
     if depth > 12 {
         return CssFuncEval::Iacvt;
     }
@@ -8595,6 +8908,7 @@ fn resolve_css_value_functions(
     let low = raw.to_ascii_lowercase();
     let low_bytes = low.as_bytes();
     let mut out = String::with_capacity(raw.len());
+    let mut changed = false;
     let mut i = 0usize;
 
     let find_matching_paren = |open_idx: usize| -> Option<usize> {
@@ -8631,6 +8945,40 @@ fn resolve_css_value_functions(
                 || bytes[i - 1] == b'-'
                 || bytes[i - 1] == b'_');
 
+        if !prev_is_ident && low_bytes[i..].starts_with(b"sibling-index(") {
+            let Some(end) = find_matching_paren(i + "sibling-index".len()) else {
+                return CssFuncEval::Unknown;
+            };
+            let inner = raw[i + "sibling-index(".len()..end - 1].trim();
+            if !inner.is_empty() {
+                return CssFuncEval::Iacvt;
+            }
+            let Some((idx, _)) = sibling_ctx else {
+                return CssFuncEval::Unknown;
+            };
+            out.push_str(&idx.to_string());
+            changed = true;
+            i = end;
+            continue;
+        }
+
+        if !prev_is_ident && low_bytes[i..].starts_with(b"sibling-count(") {
+            let Some(end) = find_matching_paren(i + "sibling-count".len()) else {
+                return CssFuncEval::Unknown;
+            };
+            let inner = raw[i + "sibling-count(".len()..end - 1].trim();
+            if !inner.is_empty() {
+                return CssFuncEval::Iacvt;
+            }
+            let Some((_, cnt)) = sibling_ctx else {
+                return CssFuncEval::Unknown;
+            };
+            out.push_str(&cnt.to_string());
+            changed = true;
+            i = end;
+            continue;
+        }
+
         if !prev_is_ident && low_bytes[i..].starts_with(b"var(") {
             let Some(end) = find_matching_paren(i + 3) else {
                 return CssFuncEval::Unknown;
@@ -8638,8 +8986,11 @@ fn resolve_css_value_functions(
             let call_slice = &raw[i..end];
             let mut vis = Vec::new();
             match resolve_custom_prop_vars(call_slice, props, &mut vis, 0) {
-                Some(rv) => match resolve_css_value_functions(&rv, props, reg_props, attrs, funcs, depth + 1) {
-                    CssFuncEval::Value(v) => out.push_str(&v),
+                Some(rv) => match resolve_css_value_functions_ex(&rv, props, reg_props, attrs, funcs, sibling_ctx, depth + 1) {
+                    CssFuncEval::Value(v) => {
+                        out.push_str(&v);
+                        changed = true;
+                    }
                     other => return other,
                 },
                 None => return CssFuncEval::Iacvt,
@@ -8732,8 +9083,11 @@ fn resolve_css_value_functions(
             let Some(chosen) = matched_val else {
                 return CssFuncEval::Iacvt;
             };
-            match resolve_css_value_functions(chosen, props, reg_props, attrs, funcs, depth + 1) {
-                CssFuncEval::Value(v) => out.push_str(&v),
+            match resolve_css_value_functions_ex(chosen, props, reg_props, attrs, funcs, sibling_ctx, depth + 1) {
+                CssFuncEval::Value(v) => {
+                    out.push_str(&v);
+                    changed = true;
+                }
                 other => return other,
             }
             i = end;
@@ -8746,7 +9100,10 @@ fn resolve_css_value_functions(
             };
             let inner = &raw[i + 5..end - 1];
             match eval_css_attr_func(inner, props, reg_props, attrs, funcs, depth + 1) {
-                CssFuncEval::Value(v) => out.push_str(&v),
+                CssFuncEval::Value(v) => {
+                    out.push_str(&v);
+                    changed = true;
+                }
                 other => return other,
             }
             i = end;
@@ -8810,15 +9167,19 @@ fn resolve_css_value_functions(
                         fn_props.insert(lk.clone(), rv);
                     }
                 }
-                match resolve_css_value_functions(
+                match resolve_css_value_functions_ex(
                     &fdef.result_expr,
                     &fn_props,
                     reg_props,
                     attrs,
                     funcs,
+                    sibling_ctx,
                     depth + 1,
                 ) {
-                    CssFuncEval::Value(v) => out.push_str(&v),
+                    CssFuncEval::Value(v) => {
+                        out.push_str(&v);
+                        changed = true;
+                    }
                     other => return other,
                 }
                 i = end;
@@ -8831,7 +9192,7 @@ fn resolve_css_value_functions(
         i += ch.len_utf8();
     }
     let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if css_val_has_dynamic_func(&normalized.to_ascii_lowercase()) {
+    if !changed && css_val_has_dynamic_func(&normalized.to_ascii_lowercase()) {
         CssFuncEval::Unknown
     } else {
         CssFuncEval::Value(normalized)
@@ -11623,10 +11984,76 @@ fn collect_element_siblings_info(parent: &Handle) -> Vec<ElemMatchInfo> {
     out
 }
 
+/// Table 1 (`docs/STANDARD_CLOSED_TABLES.md`): WHATWG HTML §4.16.3 exact 46-attribute closed list
+/// whose attribute selector values are matched ASCII case-insensitively on HTML elements in HTML
+/// documents unless overridden by an explicit `s`/`S` flag (Round 62 X2424/X2426 & probe62b #10101-#10109).
+fn is_html_case_insensitive_attr(name_low: &str) -> bool {
+    matches!(
+        name_low,
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
+}
+
+/// WHATWG HTML §4.16.3: elements capable of being `:enabled` or `:disabled`.
+fn is_disableable_html_tag(tag_low: &str) -> bool {
+    matches!(
+        tag_low,
+        "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+    )
+}
+
 /// WHATWG HTML §4.10.16 (`<fieldset disabled>` + first `<legend>` child exception) & `<optgroup disabled>`
-/// disabled-state evaluation for `:disabled` / `:enabled` (Round 61 X2380/X2381).
+/// disabled-state evaluation for `:disabled` / `:enabled` (Round 61 X2380/X2381, Round 62 Table 3).
 fn is_elem_disabled_in_stack(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
     let elem = &stack[elem_idx];
+    if !is_disableable_html_tag(&elem.tag_low) {
+        return false;
+    }
     if elem.attrs.iter().any(|(k, _)| k == "disabled") {
         return true;
     }
@@ -11637,30 +12064,409 @@ fn is_elem_disabled_in_stack(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
     {
         return true;
     }
-    if matches!(
-        elem.tag_low.as_str(),
-        "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
-    ) {
-        for anc_idx in 0..elem_idx {
-            let anc = &stack[anc_idx];
-            if anc.tag_low == "fieldset" && anc.attrs.iter().any(|(k, _)| k == "disabled") {
-                let first_legend_ptr = anc.node.children.borrow().iter().find_map(|ch| {
-                    if let NodeData::Element { name, .. } = &ch.data {
-                        if (&*name.local).eq_ignore_ascii_case("legend") {
-                            return Some(std::rc::Rc::as_ptr(ch) as usize);
-                        }
+    for anc_idx in 0..elem_idx {
+        let anc = &stack[anc_idx];
+        if anc.tag_low == "fieldset" && anc.attrs.iter().any(|(k, _)| k == "disabled") {
+            let first_legend_ptr = anc.node.children.borrow().iter().find_map(|ch| {
+                if let NodeData::Element { name, .. } = &ch.data {
+                    if (&*name.local).eq_ignore_ascii_case("legend") {
+                        return Some(std::rc::Rc::as_ptr(ch) as usize);
                     }
-                    None
-                });
-                let in_first_legend = first_legend_ptr
-                    .is_some_and(|lp| lp == stack[anc_idx + 1].elem_ptr);
-                if !in_first_legend {
-                    return true;
                 }
+                None
+            });
+            let in_first_legend =
+                first_legend_ptr.is_some_and(|lp| lp == stack[anc_idx + 1].elem_ptr);
+            if !in_first_legend {
+                return true;
             }
         }
     }
     false
+}
+
+fn elem_attr_val<'a>(elem: &'a ElemMatchInfo, key: &str) -> Option<&'a str> {
+    elem.attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn elem_input_type(elem: &ElemMatchInfo) -> String {
+    elem_attr_val(elem, "type")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "text".to_owned())
+}
+
+fn elem_text_content_empty(node: &Handle) -> bool {
+    for ch in node.children.borrow().iter() {
+        match &ch.data {
+            NodeData::Text { contents } => {
+                if !contents.borrow().is_empty() {
+                    return false;
+                }
+            }
+            NodeData::Element { .. } => {
+                if !elem_text_content_empty(ch) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn radio_group_has_checked(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
+    let elem = &stack[elem_idx];
+    let radio_name = elem_attr_val(elem, "name").unwrap_or("");
+    if radio_name.is_empty() {
+        return elem.attrs.iter().any(|(k, _)| k == "checked");
+    }
+    let enclosing_form_idx = (0..elem_idx).rev().find(|&k| stack[k].tag_low == "form");
+    let root = match enclosing_form_idx {
+        Some(fi) => &stack[fi].node,
+        None => &stack[0].node,
+    };
+    let in_form = enclosing_form_idx.is_some();
+    fn walk_radio(node: &Handle, target_name: &str, root_is_form: bool, under_other_form: bool) -> bool {
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            let tag = (&*name.local).to_ascii_lowercase();
+            let now_other_form = under_other_form || (!root_is_form && tag == "form");
+            if !now_other_form && tag == "input" {
+                let ab = attrs.borrow();
+                let is_radio = ab.iter().any(|a| {
+                    (&*a.name.local).eq_ignore_ascii_case("type")
+                        && a.value.trim().eq_ignore_ascii_case("radio")
+                });
+                let same_name = ab.iter().any(|a| {
+                    (&*a.name.local).eq_ignore_ascii_case("name")
+                        && &*a.value == target_name
+                });
+                let is_checked = ab
+                    .iter()
+                    .any(|a| (&*a.name.local).eq_ignore_ascii_case("checked"));
+                if is_radio && same_name && is_checked {
+                    return true;
+                }
+            }
+            for ch in node.children.borrow().iter() {
+                if walk_radio(ch, target_name, root_is_form, now_other_form) {
+                    return true;
+                }
+            }
+        } else {
+            for ch in node.children.borrow().iter() {
+                if walk_radio(ch, target_name, root_is_form, under_other_form) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    walk_radio(root, radio_name, in_form, false)
+}
+
+fn is_form_default_submit_button(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
+    let elem = &stack[elem_idx];
+    let is_submit = match elem.tag_low.as_str() {
+        "button" => {
+            let t = elem_attr_val(elem, "type")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "submit".to_owned());
+            t != "button" && t != "reset"
+        }
+        "input" => matches!(elem_input_type(elem).as_str(), "submit" | "image"),
+        _ => false,
+    };
+    if !is_submit {
+        return false;
+    }
+    let Some(form_idx) = (0..elem_idx).rev().find(|&k| stack[k].tag_low == "form") else {
+        return false;
+    };
+    fn first_submit_ptr(node: &Handle) -> Option<usize> {
+        for ch in node.children.borrow().iter() {
+            if let NodeData::Element { name, attrs, .. } = &ch.data {
+                let tag = (&*name.local).to_ascii_lowercase();
+                if tag == "button" {
+                    let ab = attrs.borrow();
+                    let t = ab
+                        .iter()
+                        .find(|a| (&*a.name.local).eq_ignore_ascii_case("type"))
+                        .map(|a| a.value.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "submit".to_owned());
+                    if t != "button" && t != "reset" {
+                        return Some(std::rc::Rc::as_ptr(ch) as usize);
+                    }
+                } else if tag == "input" {
+                    let ab = attrs.borrow();
+                    let t = ab
+                        .iter()
+                        .find(|a| (&*a.name.local).eq_ignore_ascii_case("type"))
+                        .map(|a| a.value.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(t.as_str(), "submit" | "image") {
+                        return Some(std::rc::Rc::as_ptr(ch) as usize);
+                    }
+                }
+                if let Some(p) = first_submit_ptr(ch) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    first_submit_ptr(&stack[form_idx].node) == Some(elem.elem_ptr)
+}
+
+/// WHATWG HTML §4.16.3 `:in-range` / `:out-of-range` evaluation.
+/// Returns `None` when the element has NO range limitation (so BOTH `:in-range` and `:out-of-range`
+/// are false, e.g. `<input type="number" value="2">` without `min`/`max` — probe62b #10123),
+/// `Some(true)` when in-range, and `Some(false)` when out-of-range (Round 62 X2444).
+fn eval_input_range_state(stack: &[ElemMatchInfo], elem_idx: usize) -> Option<bool> {
+    let elem = &stack[elem_idx];
+    if elem.tag_low != "input"
+        || is_elem_disabled_in_stack(stack, elem_idx)
+        || elem.attrs.iter().any(|(k, _)| k == "readonly")
+    {
+        return None;
+    }
+    let ty = elem_input_type(elem);
+    match ty.as_str() {
+        "range" => Some(true),
+        "number" => {
+            let min_v = elem_attr_val(elem, "min")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let max_v = elem_attr_val(elem, "max")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            if min_v.is_none() && max_v.is_none() {
+                return None;
+            }
+            let val_raw = elem_attr_val(elem, "value").map(str::trim).unwrap_or("");
+            if val_raw.is_empty() {
+                return Some(true);
+            }
+            let Ok(v) = val_raw.parse::<f64>() else {
+                return Some(true);
+            };
+            if !v.is_finite() {
+                return Some(true);
+            }
+            let out = min_v.is_some_and(|m| v < m) || max_v.is_some_and(|m| v > m);
+            Some(!out)
+        }
+        "date" | "month" | "week" | "time" | "datetime-local" => {
+            let min_s = elem_attr_val(elem, "min").map(str::trim).filter(|s| !s.is_empty());
+            let max_s = elem_attr_val(elem, "max").map(str::trim).filter(|s| !s.is_empty());
+            if min_s.is_none() && max_s.is_none() {
+                return None;
+            }
+            let val_s = elem_attr_val(elem, "value").map(str::trim).unwrap_or("");
+            if val_s.is_empty() {
+                return Some(true);
+            }
+            let out = min_s.is_some_and(|m| val_s < m) || max_s.is_some_and(|m| val_s > m);
+            Some(!out)
+        }
+        _ => None,
+    }
+}
+
+/// WHATWG HTML §4.16.3 `:valid` / `:invalid` static constraint validation.
+/// Returns `None` if the element is NOT subject to constraint validation, `Some(Some(true))` if valid,
+/// `Some(Some(false))` if invalid, or `Some(None)` if unknown (e.g. non-empty `pattern="..."` regex).
+fn eval_elem_validity(stack: &[ElemMatchInfo], elem_idx: usize) -> Option<Option<bool>> {
+    let elem = &stack[elem_idx];
+    if (0..elem_idx).any(|k| stack[k].tag_low == "datalist") {
+        return None;
+    }
+    match elem.tag_low.as_str() {
+        "input" => {
+            let ty = elem_input_type(elem);
+            if matches!(ty.as_str(), "hidden" | "reset" | "button")
+                || is_elem_disabled_in_stack(stack, elem_idx)
+                || elem.attrs.iter().any(|(k, _)| k == "readonly")
+            {
+                return None;
+            }
+            let required = elem.attrs.iter().any(|(k, _)| k == "required");
+            if required {
+                match ty.as_str() {
+                    "checkbox" => {
+                        if !elem.attrs.iter().any(|(k, _)| k == "checked") {
+                            return Some(Some(false));
+                        }
+                    }
+                    "radio" => {
+                        if !radio_group_has_checked(stack, elem_idx) {
+                            return Some(Some(false));
+                        }
+                    }
+                    _ => {
+                        let val = elem_attr_val(elem, "value").unwrap_or("");
+                        if val.is_empty() {
+                            return Some(Some(false));
+                        }
+                    }
+                }
+            }
+            if let Some(false) = eval_input_range_state(stack, elem_idx) {
+                return Some(Some(false));
+            }
+            let val = elem_attr_val(elem, "value").unwrap_or("");
+            if !val.is_empty() {
+                if ty == "email" && !val.contains('@') {
+                    return Some(Some(false));
+                }
+                if ty == "url" && !val.contains(':') {
+                    return Some(Some(false));
+                }
+                if ty == "number" && val.trim().parse::<f64>().is_err() {
+                    return Some(Some(false));
+                }
+                if elem.attrs.iter().any(|(k, v)| k == "pattern" && !v.is_empty()) {
+                    return Some(None);
+                }
+            }
+            Some(Some(true))
+        }
+        "textarea" => {
+            if is_elem_disabled_in_stack(stack, elem_idx)
+                || elem.attrs.iter().any(|(k, _)| k == "readonly")
+            {
+                return None;
+            }
+            if elem.attrs.iter().any(|(k, _)| k == "required") && elem_text_content_empty(&elem.node) {
+                return Some(Some(false));
+            }
+            Some(Some(true))
+        }
+        "select" => {
+            if is_elem_disabled_in_stack(stack, elem_idx) {
+                return None;
+            }
+            if elem.attrs.iter().any(|(k, _)| k == "required") {
+                let mut selected_val: Option<String> = None;
+                let mut first_opt_val: Option<String> = None;
+                fn scan_opts(node: &Handle, sel: &mut Option<String>, first: &mut Option<String>) {
+                    for ch in node.children.borrow().iter() {
+                        if let NodeData::Element { name, attrs, .. } = &ch.data {
+                            let t = (&*name.local).to_ascii_lowercase();
+                            if t == "option" {
+                                let ab = attrs.borrow();
+                                let v = ab
+                                    .iter()
+                                    .find(|a| (&*a.name.local).eq_ignore_ascii_case("value"))
+                                    .map(|a| a.value.to_string())
+                                    .unwrap_or_else(|| {
+                                        if elem_text_content_empty(ch) {
+                                            String::new()
+                                        } else {
+                                            "x".to_owned()
+                                        }
+                                    });
+                                if first.is_none() {
+                                    *first = Some(v.clone());
+                                }
+                                if ab.iter().any(|a| (&*a.name.local).eq_ignore_ascii_case("selected")) {
+                                    *sel = Some(v);
+                                }
+                            } else if t == "optgroup" {
+                                scan_opts(ch, sel, first);
+                            }
+                        }
+                    }
+                }
+                scan_opts(&elem.node, &mut selected_val, &mut first_opt_val);
+                let eff = selected_val.or(first_opt_val).unwrap_or_default();
+                if eff.is_empty() {
+                    return Some(Some(false));
+                }
+            }
+            Some(Some(true))
+        }
+        "button" => {
+            if is_elem_disabled_in_stack(stack, elem_idx) {
+                None
+            } else {
+                Some(Some(true))
+            }
+        }
+        "form" | "fieldset" => {
+            // Valid iff no descendant input/textarea/select is invalid.
+            fn subtree_has_invalid(node: &Handle) -> Option<bool> {
+                let mut saw_unknown = false;
+                for ch in node.children.borrow().iter() {
+                    if let NodeData::Element { name, attrs, .. } = &ch.data {
+                        let t = (&*name.local).to_ascii_lowercase();
+                        if t == "datalist" {
+                            continue;
+                        }
+                        if t == "input" {
+                            let ab = attrs.borrow();
+                            let disabled = ab.iter().any(|a| {
+                                (&*a.name.local).eq_ignore_ascii_case("disabled")
+                                    || (&*a.name.local).eq_ignore_ascii_case("readonly")
+                            });
+                            let ty = ab
+                                .iter()
+                                .find(|a| (&*a.name.local).eq_ignore_ascii_case("type"))
+                                .map(|a| a.value.trim().to_ascii_lowercase())
+                                .unwrap_or_else(|| "text".to_owned());
+                            if !disabled && !matches!(ty.as_str(), "hidden" | "reset" | "button") {
+                                let req = ab.iter().any(|a| (&*a.name.local).eq_ignore_ascii_case("required"));
+                                let val = ab
+                                    .iter()
+                                    .find(|a| (&*a.name.local).eq_ignore_ascii_case("value"))
+                                    .map(|a| a.value.to_string())
+                                    .unwrap_or_default();
+                                if req {
+                                    if ty == "checkbox" {
+                                        if !ab.iter().any(|a| (&*a.name.local).eq_ignore_ascii_case("checked")) {
+                                            return Some(true);
+                                        }
+                                    } else if val.is_empty() {
+                                        return Some(true);
+                                    }
+                                }
+                                if !val.is_empty()
+                                    && ab.iter().any(|a| (&*a.name.local).eq_ignore_ascii_case("pattern") && !a.value.is_empty())
+                                {
+                                    saw_unknown = true;
+                                }
+                            }
+                        } else if t == "textarea" {
+                            let ab = attrs.borrow();
+                            let disabled = ab.iter().any(|a| {
+                                (&*a.name.local).eq_ignore_ascii_case("disabled")
+                                    || (&*a.name.local).eq_ignore_ascii_case("readonly")
+                            });
+                            let req = ab.iter().any(|a| (&*a.name.local).eq_ignore_ascii_case("required"));
+                            if !disabled && req && elem_text_content_empty(ch) {
+                                return Some(true);
+                            }
+                        }
+                        match subtree_has_invalid(ch) {
+                            Some(true) => return Some(true),
+                            None => saw_unknown = true,
+                            Some(false) => {}
+                        }
+                    }
+                }
+                if saw_unknown { None } else { Some(false) }
+            }
+            match subtree_has_invalid(&elem.node) {
+                Some(true) => Some(Some(false)),
+                Some(false) => Some(Some(true)),
+                None => Some(None),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Matches a single compound CSS selector (`span.foo#bar[data-x="1"]:is(span,p):has(> b):last-of-type`)
@@ -11788,10 +12594,21 @@ fn matches_compound_selector_in_stack_ns(
                 )
                 .to_ascii_lowercase();
                 let mut av_trim = av.trim();
-                let case_insens = av_trim.ends_with(" i") || av_trim.ends_with(" I");
-                if case_insens {
-                    av_trim = av_trim[..av_trim.len() - 2].trim();
+                let mut explicit_ci: Option<bool> = None;
+                if av_trim.len() >= 2 {
+                    let b = av_trim.as_bytes();
+                    let last = b[b.len() - 1];
+                    let prev = b[b.len() - 2];
+                    if matches!(last, b'i' | b'I' | b's' | b'S')
+                        && (prev.is_ascii_whitespace() || prev == b'"' || prev == b'\'')
+                    {
+                        explicit_ci = Some(matches!(last, b'i' | b'I'));
+                        av_trim = av_trim[..av_trim.len() - 1].trim();
+                    }
                 }
+                let case_insens = explicit_ci.unwrap_or_else(|| {
+                    elem.ns_kind == DomNs::Html && is_html_case_insensitive_attr(&an_clean)
+                });
                 let av_clean = unescape_css_ident(av_trim.trim_matches(|c| c == '"' || c == '\''));
                 let matched = elem.attrs.iter().any(|(k, v)| {
                     if k != &an_clean {
@@ -12155,8 +12972,82 @@ fn matches_compound_selector_in_stack_ns(
                         return false;
                     }
                 }
-                "valid" | "in-range" => {
-                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea" | "form") {
+                "placeholder-shown" => {
+                    // WHATWG HTML §4.16.3 (Round 62 X2442 & probe62b #10119-#10121):
+                    // `<input>` (text/search/url/tel/email/password/number) or `<textarea>` with
+                    // non-empty `placeholder` attribute and empty current value.
+                    let has_ph = elem_attr_val(elem, "placeholder")
+                        .is_some_and(|p| !p.is_empty());
+                    let matches_ph = if !has_ph {
+                        false
+                    } else if elem.tag_low == "textarea" {
+                        elem_text_content_empty(&elem.node)
+                    } else if elem.tag_low == "input" {
+                        let ty = elem_input_type(elem);
+                        matches!(
+                            ty.as_str(),
+                            "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+                        ) && elem_attr_val(elem, "value").unwrap_or("").is_empty()
+                    } else {
+                        false
+                    };
+                    if !matches_ph {
+                        return false;
+                    }
+                }
+                "in-range" => {
+                    if eval_input_range_state(stack, elem_idx) != Some(true) {
+                        return false;
+                    }
+                }
+                "out-of-range" => {
+                    if eval_input_range_state(stack, elem_idx) != Some(false) {
+                        return false;
+                    }
+                }
+                "indeterminate" => {
+                    // WHATWG HTML §4.16.3 (Round 62 X2449 & probe62b #10124-#10125):
+                    // `<progress>` with no `value` attribute, OR `<input type="radio">` in a group
+                    // where no radio button is checked.
+                    let is_indet = if elem.tag_low == "progress" {
+                        !elem.attrs.iter().any(|(k, _)| k == "value")
+                    } else if elem.tag_low == "input" && elem_input_type(elem) == "radio" {
+                        !radio_group_has_checked(stack, elem_idx)
+                    } else {
+                        false
+                    };
+                    if !is_indet {
+                        return false;
+                    }
+                }
+                "default" => {
+                    // WHATWG HTML §4.16.3 (probe62b #10126):
+                    // `<input type="checkbox|radio" checked>`, `<option selected>`, or default submit button of `<form>`.
+                    let is_def = match elem.tag_low.as_str() {
+                        "input" if matches!(elem_input_type(elem).as_str(), "checkbox" | "radio") => {
+                            elem.attrs.iter().any(|(k, _)| k == "checked")
+                        }
+                        "option" => elem.attrs.iter().any(|(k, _)| k == "selected"),
+                        "button" | "input" => is_form_default_submit_button(stack, elem_idx),
+                        _ => false,
+                    };
+                    if !is_def {
+                        return false;
+                    }
+                }
+                "valid" => match eval_elem_validity(stack, elem_idx) {
+                    Some(Some(true)) => {}
+                    Some(None) if rule_is_hiding => {}
+                    _ => return false,
+                },
+                "invalid" => match eval_elem_validity(stack, elem_idx) {
+                    Some(Some(false)) => {}
+                    Some(None) if rule_is_hiding => {}
+                    _ => return false,
+                },
+                "paused" => {
+                    // Unknown media load state on `<audio>`/`<video>` -> fail-closed on hiding rules.
+                    if !(matches!(elem.tag_low.as_str(), "audio" | "video") && rule_is_hiding) {
                         return false;
                     }
                 }
@@ -12167,7 +13058,9 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "enabled" => {
-                    if is_elem_disabled_in_stack(stack, elem_idx) {
+                    if !is_disableable_html_tag(&elem.tag_low)
+                        || is_elem_disabled_in_stack(stack, elem_idx)
+                    {
                         return false;
                     }
                 }
@@ -12177,11 +13070,24 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "checked" => {
-                    if !elem.attrs.iter().any(|(k, _)| k == "checked" || k == "selected") {
+                    let is_chk = match elem.tag_low.as_str() {
+                        "input" if matches!(elem_input_type(elem).as_str(), "checkbox" | "radio") => {
+                            elem.attrs.iter().any(|(k, _)| k == "checked")
+                        }
+                        "option" => elem.attrs.iter().any(|(k, _)| k == "selected"),
+                        _ => false,
+                    };
+                    if !is_chk {
                         return false;
                     }
                 }
-                // Interactive / dynamic / pseudo-element / unrecognized pseudo-classes never match in Chrome 159 static render (X648, X757, X763, X780).
+                // Table 3 Bucket B (Always False in Chrome 159 static non-interactive render):
+                // `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:visited`,
+                // `:target`, `:target-within`, `:fullscreen`, `:modal`, `:popover-open`,
+                // `:picture-in-picture`, `:autofill`, `:-webkit-autofill`, `:user-valid`,
+                // `:user-invalid`, `:playing`, `:buffering`, `:stalled`, `:muted`,
+                // `:volume-locked`, `:seeking`, `:window-inactive`, `:blank`, `:state()`,
+                // and legacy single-colon pseudo-elements (`:before`/`:after`/`:first-line`/`:first-letter`).
                 _ => return false,
             }
             matched_any = true;
@@ -12852,11 +13758,17 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
         let attrs_ref = attrs.borrow();
         let this_ptr = std::rc::Rc::as_ptr(node) as usize;
         next_parent_ptr = Some(this_ptr);
-        if !idx.has_any_container {
-            if let Some(st) = dom_attr_value(&attrs_ref, "style") {
-                if css_decl_block_has_container_type(&strip_css_comments(&decode_html_entities(st))) {
-                    idx.has_any_container = true;
-                }
+        if let Some(st) = dom_attr_value(&attrs_ref, "style") {
+            let st_low = st.to_ascii_lowercase();
+            if !idx.has_any_container
+                && css_decl_block_has_container_type(&strip_css_comments(&decode_html_entities(st)))
+            {
+                idx.has_any_container = true;
+            }
+            if !idx.has_any_structural_pseudo
+                && (st_low.contains("sibling-index(") || st_low.contains("sibling-count("))
+            {
+                idx.has_any_structural_pseudo = true;
             }
         }
         if local_low == "style" && matches!(ns, DomNs::Html | DomNs::Svg) {
@@ -12992,14 +13904,29 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
     idx.rules_by_class.clear();
     idx.rules_by_tag.clear();
     idx.rules_universal.clear();
-    idx.has_any_structural_pseudo = false;
+    if !idx.has_any_structural_pseudo {
+        idx.has_any_structural_pseudo = idx.css_functions.values().any(|f| {
+            let rlow = f.result_expr.to_ascii_lowercase();
+            rlow.contains("sibling-index(")
+                || rlow.contains("sibling-count(")
+                || f.locals.iter().any(|(_, v)| {
+                    let vl = v.to_ascii_lowercase();
+                    vl.contains("sibling-index(") || vl.contains("sibling-count(")
+                })
+        });
+    }
     for (r_idx, rule) in idx.stylesheet_rules.iter().enumerate() {
         if !idx.has_any_structural_pseudo {
             let check_seg = |seg: &str| {
                 let low = seg.to_ascii_lowercase();
                 low.contains("-child") || low.contains("-of-type") || low.contains(":nth-")
             };
-            if rule.parts.iter().any(|(_, seg)| check_seg(seg))
+            let has_sibling_fn = rule.decls.iter().any(|d| {
+                let vl = d.val.to_ascii_lowercase();
+                vl.contains("sibling-index(") || vl.contains("sibling-count(")
+            });
+            if has_sibling_fn
+                || rule.parts.iter().any(|(_, seg)| check_seg(seg))
                 || matches!(&rule.scope_root, Some(ScopeRoot::Selector(sp)) if sp.iter().any(|(_, seg)| check_seg(seg)))
                 || rule
                     .scope_limit
@@ -13545,18 +14472,22 @@ fn dom_elem_eval_hiding_ns(
                     .last()
                     .map(|e| e.attrs.as_slice())
                     .unwrap_or(&[]);
+                let cur_sibling_ctx = elem_stack
+                    .last()
+                    .map(|e| (e.child_idx_1based, e.sibling_count));
                 let mut cascaded = String::new();
                 let mut saw_transparent_color = false;
                 let mut saw_hidden_fs = false;
                 for (_, prop, val) in &resolved_decls {
                     let eff_val: std::borrow::Cow<'_, str> =
                         if !prop.starts_with("--") && has_css_value_func(val) {
-                            match resolve_css_value_functions(
+                            match resolve_css_value_functions_ex(
                                 val,
                                 eff_cp_ref,
                                 &svg_idx.registered_properties,
                                 cur_elem_attrs,
                                 &svg_idx.css_functions,
+                                cur_sibling_ctx,
                                 0,
                             ) {
                                 CssFuncEval::Value(rv) => std::borrow::Cow::Owned(rv),
@@ -13629,15 +14560,19 @@ fn dom_elem_eval_hiding_ns(
                                 .last()
                                 .map(|e| e.attrs.as_slice())
                                 .unwrap_or(&[]);
+                            let cur_sibling_ctx = elem_stack
+                                .last()
+                                .map(|e| (e.child_idx_1based, e.sibling_count));
                             let mut buf = String::new();
                             for d in parse_css_declarations_list(&dec) {
                                 let v_res = if !d.prop.starts_with("--") && has_css_value_func(&d.val) {
-                                    match resolve_css_value_functions(
+                                    match resolve_css_value_functions_ex(
                                         &d.val,
                                         cur_cp,
                                         &svg_idx.registered_properties,
                                         cur_attrs,
                                         &svg_idx.css_functions,
+                                        cur_sibling_ctx,
                                         0,
                                     ) {
                                         CssFuncEval::Value(rv) => rv,
@@ -13677,15 +14612,19 @@ fn dom_elem_eval_hiding_ns(
                             .iter()
                             .map(|a| ((&*a.name.local).to_ascii_lowercase(), a.value.to_string()))
                             .collect();
+                        let cur_sibling_ctx = elem_stack
+                            .last()
+                            .map(|e| (e.child_idx_1based, e.sibling_count));
                         let mut buf = String::new();
                         for d in parse_css_declarations_list(&dec) {
                             let v_res = if !d.prop.starts_with("--") && has_css_value_func(&d.val) {
-                                match resolve_css_value_functions(
+                                match resolve_css_value_functions_ex(
                                     &d.val,
                                     &cur_cp,
                                     &svg_idx.registered_properties,
                                     &cur_attrs,
                                     &svg_idx.css_functions,
+                                    cur_sibling_ctx,
                                     0,
                                 ) {
                                     CssFuncEval::Value(rv) => rv,
@@ -19340,6 +20279,7 @@ fn walk_dom_snapshot_ex(
 
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
+                || svg_idx.has_any_structural_pseudo
                 || !svg_idx.registered_properties.is_empty();
             if pushed_stack {
                 let inherited_cp =
@@ -19805,6 +20745,7 @@ fn render_dom_node_markdown_inner(
             }
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
+                || svg_idx.has_any_structural_pseudo
                 || !svg_idx.registered_properties.is_empty();
             if pushed_stack {
                 let inherited_cp =
@@ -20242,6 +21183,7 @@ fn render_dom_node_plain_ex(
             }
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
+                || svg_idx.has_any_structural_pseudo
                 || !svg_idx.registered_properties.is_empty();
             if pushed_stack {
                 let inherited_cp =
