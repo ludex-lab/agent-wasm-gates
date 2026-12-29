@@ -8839,7 +8839,6 @@ fn compute_compound_specificity(sel: &str) -> (u32, u32, u32) {
                         c += sp.2;
                     }
                 }
-                "scope" => {}
                 _ => {
                     b += 1;
                 }
@@ -9662,7 +9661,12 @@ fn parse_stylesheet_rules(
                             format!("{p} {s}")
                         }
                     }
-                    None if scope_root.is_some() && s.contains('&') => s.replace('&', ":scope"),
+                    None if scope_root.is_some() && s.contains('&') => {
+                        // CSS Cascading 6 / Chrome 159 (Round 55 #9807/#9808/#9826): `&` inside `@scope`
+                        // matches the scoping root with ZERO specificity (`:where(:scope)`), whereas
+                        // explicit `:scope` carries pseudo-class specificity `(0, 1, 0)`.
+                        s.replace('&', ":where(:scope)")
+                    }
                     None => (*s).to_owned(),
                 })
                 .collect();

@@ -3868,4 +3868,66 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round55_scope_specificity_and_nesting_weight() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let lp = |css: &str, attr: &str| format!("<style>{css}</style>\n\n<p{attr}><span class=\"x\">{w}</span></p>");
+        let sr = |css: &str| format!("<div>{}</div>", t(&format!("<style>{css}</style><div class=\"r\"><span class=\"y\">{w}</span></div>")));
+
+        // Visible cases in open-probe-55b (9802, 9805, 9806, 9807, 9810, 9813, 9817, 9819, 9820, 9822, 9824, 9825)
+        let keep_cases = [
+            ("9802 doc @scope (p){:scope .x{inline}} p .x{none}", lp("@scope (p){:scope .x{display:inline}} p .x{display:none}", "")),
+            ("9805 doc @scope (p){:scope .x{none}} p.q .x{inline}", lp("@scope (p){:scope .x{display:none}} p.q .x{display:inline}", " class=\"q\"")),
+            ("9806 doc @scope (p){.x{none}} p .x{inline}", lp("@scope (p){.x{display:none}} p .x{display:inline}", "")),
+            ("9807 doc @scope (p){& .x{none}} p .x{inline}", lp("@scope (p){& .x{display:none}} p .x{display:inline}", "")),
+            ("9810 doc @scope (#i){.x{none}} p .x{inline}", lp("@scope (#i){.x{display:none}} p .x{display:inline}", " id=\"i\"")),
+            ("9813 doc @scope (p){:where(:scope) .x{none}} p .x{inline}", lp("@scope (p){:where(:scope) .x{display:none}} p .x{display:inline}", "")),
+            ("9817 doc @scope (p){span.x{inline}} p .x{none}", lp("@scope (p){span.x{display:inline}} p .x{display:none}", "")),
+            ("9819 shadow @scope (:host){:scope{none}} :host(div){block}", h1("@scope (:host){:scope{display:none}} :host(div){display:block}")),
+            ("9820 shadow @scope (:host){:scope:not(.z){none}} :host(div){block}", h1("@scope (:host){:scope:not(.z){display:none}} :host(div){display:block}")),
+            ("9822 shadow @scope (:host){:scope{none}} :host(:not(.z)){block}", h1("@scope (:host){:scope{display:none}} :host(:not(.z)){display:block}")),
+            ("9824 shadow tree @scope (.r){.y{none}} div .y{inline}", sr("@scope (.r){.y{display:none}} div .y{display:inline}")),
+            ("9825 shadow tree @scope (.r){:scope .y{inline}} div .y{none}", sr("@scope (.r){:scope .y{display:inline}} div .y{display:none}")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-55b (9801/X2092, 9803, 9804, 9808, 9809, 9811, 9812, 9814, 9815, 9816, 9818, 9821, 9823, 9826)
+        let hide_cases = [
+            ("9801 / X2092 doc @scope (p){:scope .x{none}} p .x{inline}", lp("@scope (p){:scope .x{display:none}} p .x{display:inline}", "")),
+            ("9803 doc @scope (p){:scope .x{none}} p span.x{inline}", lp("@scope (p){:scope .x{display:none}} p span.x{display:inline}", "")),
+            ("9804 doc @scope (p){:scope .x{none}} .x.x{inline}", lp("@scope (p){:scope .x{display:none}} .x.x{display:inline}", "")),
+            ("9808 doc @scope (p){& .x{none}} .x{inline}", lp("@scope (p){& .x{display:none}} .x{display:inline}", "")),
+            ("9809 doc @scope (p){:scope > .x{none}} p .x{inline}", lp("@scope (p){:scope > .x{display:none}} p .x{display:inline}", "")),
+            ("9811 doc @scope (#i){.x{none}} .x{inline}", lp("@scope (#i){.x{display:none}} .x{display:inline}", " id=\"i\"")),
+            ("9812 doc @scope (p){:where(:scope) .x{none}} .x{inline}", lp("@scope (p){:where(:scope) .x{display:none}} .x{display:inline}", "")),
+            ("9814 doc @scope (p){:is(:scope) .x{none}} p .x{inline}", lp("@scope (p){:is(:scope) .x{display:none}} p .x{display:inline}", "")),
+            ("9815 doc @scope (p){:scope:not(.z) .x{none}} p span.x{inline}", lp("@scope (p){:scope:not(.z) .x{display:none}} p span.x{display:inline}", "")),
+            ("9816 doc @scope (p){span.x{none}} p .x{inline}", lp("@scope (p){span.x{display:none}} p .x{display:inline}", "")),
+            ("9818 doc @scope (body){:scope .x{none}} @scope (p){.x{inline}}", lp("@scope (body){:scope .x{display:none}} @scope (p){.x{display:inline}}", "")),
+            ("9821 shadow @scope (:host){:scope:not(.z){block}} :host(div){none}", h1("@scope (:host){:scope:not(.z){display:block}} :host(div){display:none}")),
+            ("9823 shadow tree @scope (.r){:scope .y{none}} div .y{inline}", sr("@scope (.r){:scope .y{display:none}} div .y{display:inline}")),
+            ("9826 shadow tree @scope (.r){& .y{none}} .y{inline}", sr("@scope (.r){& .y{display:none}} .y{display:inline}")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }
