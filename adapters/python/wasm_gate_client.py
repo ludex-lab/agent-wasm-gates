@@ -248,13 +248,14 @@ class WasmGateClient:
     def inspect_tool_before(
         self,
         tool_name: str,
-        tool_input: Mapping[str, Any],
+        tool_input: Mapping[str, Any] | str,
         *,
         invocation_id: str = "python-client",
     ) -> GateResult:
+        encoded = tool_input if isinstance(tool_input, str) else json.dumps(dict(tool_input))
         return self.run_envelope(
             "tool.before_execute",
-            {"tool_name": tool_name, "tool_input": dict(tool_input)},
+            {"tool_name": tool_name, "tool_input": encoded},
             tool_name=tool_name,
             invocation_id=invocation_id,
         )
@@ -264,7 +265,7 @@ class WasmGateClient:
         tool_name: str,
         tool_result: str,
         *,
-        tool_input: Mapping[str, Any] | None = None,
+        tool_input: Mapping[str, Any] | str | None = None,
         invocation_id: str = "python-client",
     ) -> GateResult:
         payload: dict[str, Any] = {
@@ -272,7 +273,9 @@ class WasmGateClient:
             "tool_result": tool_result,
         }
         if tool_input is not None:
-            payload["tool_input"] = dict(tool_input)
+            payload["tool_input"] = (
+                tool_input if isinstance(tool_input, str) else json.dumps(dict(tool_input))
+            )
         return self.run_envelope(
             "tool.after_execute",
             payload,

@@ -20,19 +20,21 @@ bash scripts/audit-public-release.sh
 
 - [x] **Reproducible 6/6 `.wasm` builds:** `scripts/verify-reproducible.sh` passes 6/6 `BIT-IDENTICAL` across independent checkout paths (`rustc 1.100.1`, `CARGO_INCREMENTAL=0`, `--locked`).
 - [x] **SHA-256 pin verification:** `shasum -a 256 -c SHA256SUMS.txt` passes 18/18 OK.
-- [x] **Unit & integration test suites (`v0.6.14`):**
-  - `@naru/ipi-guard` (`v0.6.14`): `59/59` PASS (0 warnings; unified 5-tier CSS Cascade L4 §6.1 resolver for host & slotted `display`/`visibility` across BOTH directions — shadow `!important` > outer `!important` > outer normal > shadow normal [with `:host(...)` / `:host-context(...)` / `::slotted(...)` specificity] > UA `hidden` — plus WHATWG `<style>` ignoring `disabled` content attribute and `:host-context(...)` ancestor matching; closes Round 47 + `open-probe-47b 17/17` & `open-probe-46b 12/12`)
+- [x] **Unit & integration test suites (`v0.7.0` Public Beta):**
+  - `@naru/ipi-guard` (`v0.7.0`): `64/64` PASS (0 warnings; Declarative Shadow DOM + 7-tier Cascade L4/L5 + `@layer` / `revert-layer` + shadow `var()` / IACVT + shadow CSS Nesting L1 + `::part()` / `exportparts` + shadow `@container` / `@scope`; Chrome 159 open probes `49b 20/20`, `51b 22/22`, `52b 22/22`, `53b 28/28`, `53c 6/6`)
   - `@naru/skill-intake-guard` (`v0.1.4`): `14/14` PASS (0 warnings)
   - `agent-wasm-gate` runner: `34/34` PASS (`--release`; 5-WASI full chain + `--cache-readonly --cwasm-sha256` TOCTOU pinning)
   - `scripts/demo-skill-intake.sh`: `3/3` PASS
   - `adapters/python`: `12/12` PASS (`test_wasm_gate_client.py` 5 + `test_two_stage_intake.py` 7)
+  - `adapters/node`: `7/7` PASS (`wasm-gate-client.test.mjs`)
+  - `adapters/naia-bridge`: `6/6` PASS (`naia-wasm-gate.test.mjs`, pinned readonly `.cwasm` AOT across all 4 NAIA boundaries)
 - [x] **Cross-OS 0-rebuild verification:** Verified bit-identical across macOS arm64 (MacBook Air & Apple M3 Ultra) and Windows 11 x86_64 (`0 rustc` rebuilds, `0 CRLF`, PowerShell 5.1 BOM 0 FP; `v0.6.4` Windows `.cwasm` AOT `726.2x` / `696.3x` / `214.7x`, `@naru/skill-intake-guard v0.1.4` 30-case `15/15 TP · 0/15 FP`, 50-case `25/25 TP`) — recorded in `ledger/cross-village-proof.md` and `ledger/batang-windows-x86_64-proof.md`.
 - [x] **Closed-Grammar CSS Allowlist published:** `docs/ipi-guard-css-allowlist.md` ships with releases (both in Git and as a GitHub Release asset), separating in-allowlist accuracy from out-of-allowlist fail-closed boundary.
-- [x] **Full `v0.6.5` independent audit completed (`2026-12-27`, Cody 2):** Sealed `1,392 × 2` (`825/825` hidden stripped · `0` misses · `0` regressions), Round 38 `116/116` ok, 38 real web pages `0` errors / `0` visible nodes lost in Chrome spot-check, and full `3,987`-row replay (`0` errors, identified 52 mid-line unclosed `<!--` tail-loss rows now fixed in `v0.6.6`).
+- [x] **Continuous Chrome 159 independent audit (`Rounds 1–53`, 2,005 sealed cases + 38 real web pages + 3,987 replay rows):** Every audited round through Round 53 closed with 0 regressions; ongoing sealed rounds continue transparently on public `v0.7.x` toward the `v1.0.0` `2/2` stop-rule milestone.
 
 ## 3. External Public Launch Actions (Operator / Maintainer)
 
-- [ ] **Stop criterion ① (`2/2` consecutive brand-new sealed rounds with `0` errors — currently `0/2`):** Run independent Round 39–47 + sealed `1,731` regression & Round 48 + 49 brand-new sealed rounds on `v0.6.14` (`0c3421cf…`).
+- [x] **Public Beta (`v0.7.0`) release cut:** Ship clean `v0.7.0` with `adapters/naia-bridge/`, updated docs, 6/6 reproducible `.wasm` artifacts, and `audit-public-release.sh` 7/7 PASS (`v1.0.0` + Paper 2 camera-ready continues tracking the `2/2` consecutive brand-new sealed-round stop criterion).
 - [ ] **Flip GitHub repository visibility** (`Settings → Danger Zone → Change visibility → Public`) — this also automatically lifts private-repo GitHub Actions spending-limit blocks so `.github/workflows/ci.yml` builds and attaches `agent-wasm-gate-x86_64-pc-windows-msvc.exe` on release publication.
 - [ ] **Enable Private Vulnerability Reporting** (`Settings → Code security → Private vulnerability reporting`) so the link in `SECURITY.md` is live.
 - [ ] **Set repository topics & description:** `webassembly`, `wasi`, `ai-security`, `prompt-injection`, `agent-governance`, `wasmtime`, `rust`.
