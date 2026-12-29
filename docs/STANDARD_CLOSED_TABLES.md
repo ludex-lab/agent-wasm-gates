@@ -1,8 +1,8 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.7.8+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.7.9+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
-This document publishes the **four closed standard tables** implemented in `gates/ipi-guard/src/engine.rs` so external audits (Round 63+) can test both random rows from each table and out-of-table fresh families independently.
+This document publishes the **five closed standard tables** implemented in `gates/ipi-guard/src/engine.rs` so external audits (Round 63+) can test both random rows from each table and out-of-table fresh families independently.
 
 ---
 
@@ -74,10 +74,13 @@ Source: **CSS Display Module Level 3**, **MathML Core**, and **Chromium Blink** 
 
 ## Table 3 — CSS Selectors 4 & HTML Static-Render State Pseudo-Classes
 
-Every recognized pseudo-class is classified into exactly one of three policies:
-- **`Evaluated`**: deterministically computed from static DOM/attributes.
-- **`AlwaysFalse`**: guaranteed `false` in Chrome 159 static non-interactive headless render (no user pointer/keyboard focus, no JS, no URL fragment, no active media playback).
-- **`Unknown -> FailClosed`**: conservatively matches when `rule_is_hiding == true` (hides rather than leaks hidden text) and returns `false` when unhiding or inside `:not(...)`.
+Every pseudo-class name is classified into **exactly one of four policies**:
+- **`Evaluated` (Bucket A)**: recognized by Chrome 159 parser; deterministically computed from static DOM/attributes.
+- **`AlwaysFalse` (Bucket B)**: recognized by Chrome 159 parser; guaranteed `false` in Chrome 159 static non-interactive headless render (so `:not(X)` evaluates to `true`).
+- **`Unknown -> FailClosed` (Bucket C)**: recognized by Chrome 159 parser; runtime state uncertain in static render — conservatively matches when `rule_is_hiding == true` and returns `false` when unhiding or inside `:not(...)`.
+- **`UnsupportedInChrome159 -> DropRule` (Bucket D)**: NOT recognized by Chrome 159's CSS selector parser — Chrome drops the entire selector list (or the invalid forgiving branch inside `:is()` / `:where()`), so **neither `sel` nor `:not(sel)` matches anything**.
+
+> **Explicit Fallback Rule for Unlisted Names**: **Any pseudo-class name NOT listed in Buckets A–C below is classified in Bucket D (`UnsupportedInChrome159 -> DropRule`)** — never evaluated as `AlwaysFalse` and never matched inside `:not(...)`.
 
 | Pseudo-Class | Policy | Exact Rule |
 |---|---|---|
@@ -86,16 +89,16 @@ Every recognized pseudo-class is classified into exactly one of three policies:
 | `:first-child`, `:last-child`, `:only-child` | `Evaluated` | 1-based element sibling index / count |
 | `:first-of-type`, `:last-of-type`, `:only-of-type` | `Evaluated` | 1-based same-tag sibling index / count |
 | `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` | `Evaluated` | `An+B` (+ `of S` selector list filter) |
-| `:is()`, `:where()`, `:matches()`, `:-webkit-any()`, `:not()`, `:has()` | `Evaluated` | Full forgiving/complex selector evaluation |
+| `:is()`, `:where()`, `:-webkit-any()`, `:not()`, `:has()` | `Evaluated` | Full forgiving/complex selector evaluation |
 | `:host`, `:host()`, `:host-context()` | `Evaluated` | Shadow DOM host matching |
 | `:defined` | `Evaluated` | True for all non-custom tags, non-custom `is`, and the 8 reserved hyphenated SVG/MathML tags |
 | `:dir()` | `Evaluated` | Inherited `dir` attribute (`ltr` default) |
 | `:lang()` | `Evaluated` | Inherited `lang` / `xml:lang` BCP-47 prefix match |
-| `:link`, `:any-link`, `:local-link` | `Evaluated` | `<a>` or `<area>` with `href` attribute |
-| `:open`, `:closed` | `Evaluated` | `open` attribute presence (`:closed` on `<details>` / `<dialog>` without `open`) |
-| `:read-only`, `:read-write` | `Evaluated` | Editable `<input>`/`<textarea>` (not `readonly`/`disabled`) or inherited `contenteditable` |
+| `:link`, `:any-link`, `:-webkit-any-link` | `Evaluated` | `<a>` or `<area>` with `href` attribute |
+| `:open` | `Evaluated` | `open` attribute presence |
+| `:read-only`, `:read-write` | `Evaluated` | Editable `<textarea>` or text-editable `<input>` (`text`/`search`/`url`/`tel`/`email`/`password`/`date`/`month`/`week`/`time`/`datetime-local`/`number`, not `readonly`/`disabled`), or inherited `contenteditable`; non-text inputs (`checkbox`/`radio`/`range`/`color`/`file`/`button`/etc.) are `:read-only` |
 | `:disabled`, `:enabled` | `Evaluated` | Disableable HTML tags (`button`, `input`, `select`, `textarea`, `optgroup`, `option`, `fieldset`); includes `<fieldset disabled>` (with first `<legend>` child exemption) and `<optgroup disabled><option>` |
-| `:checked` | `Evaluated` | `<input type=checkbox\|radio checked>` or `<option selected>` |
+| `:checked` | `Evaluated` | `<input type=checkbox\|radio checked>`, `<option selected>`, OR first non-disabled `<option>` in tree order inside a single-selection `<select>` (`!multiple` and `size <= 1`) when no `<option>` has `selected` |
 | `:required`, `:optional` | `Evaluated` | `required` attribute presence on `<input>`, `<select>`, `<textarea>` |
 | `:placeholder-shown` | `Evaluated` | `<input>` (text/search/url/tel/email/password/number) or `<textarea>` with non-empty `placeholder` and empty current value |
 | `:in-range`, `:out-of-range` | `Evaluated` | Non-disabled, non-readonly `<input>` with range limitations (`type=range`, or `number`/`date`/`month`/`week`/`time`/`datetime-local` with valid `min` and/or `max`). Without `min`/`max`, **both** `:in-range` and `:out-of-range` are `false` |
@@ -105,13 +108,15 @@ Every recognized pseudo-class is classified into exactly one of three policies:
 | `:paused` | `Unknown -> FailClosed` | Conservative match on `<audio>`/`<video>` in hiding rules (`false` on other tags) |
 | `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` | `AlwaysFalse` | No user pointer/keyboard interaction in static render |
 | `:visited` | `AlwaysFalse` | No browsing history in static render |
-| `:target`, `:target-within` | `AlwaysFalse` | No URL fragment in static HTML document |
+| `:target` | `AlwaysFalse` | No URL fragment in static HTML document |
 | `:fullscreen`, `:modal`, `:popover-open`, `:picture-in-picture` | `AlwaysFalse` | No JS/top-layer activation in static render |
+| `:active-view-transition`, `:active-view-transition-type()` | `AlwaysFalse` | No active View Transition in static render |
 | `:autofill`, `:-webkit-autofill` | `AlwaysFalse` | No browser autofill in static render |
 | `:user-valid`, `:user-invalid` | `AlwaysFalse` | Requires user interaction before matching |
 | `:playing`, `:buffering`, `:stalled`, `:muted`, `:volume-locked`, `:seeking`, `:window-inactive` | `AlwaysFalse` | No active media/window state in static render |
-| `:blank`, `:state()` | `AlwaysFalse` | Requires JS `ElementInternals.states` / non-shipped state |
+| `:state()` | `AlwaysFalse` | Requires JS `ElementInternals.states` |
 | `:before`, `:after`, `:first-line`, `:first-letter` | `AlwaysFalse` | Single-colon legacy pseudo-elements never hide DOM text nodes |
+| `:local-link`, `:closed`, `:blank`, `:target-within`, `:matches()`, `:heading`, `:has-slotted`, and **all unlisted names** | `UnsupportedInChrome159 -> DropRule` | Rejected by Chrome 159 CSS selector parser; drops the enclosing selector list (so `:not(X)` also drops and hides nothing) |
 
 ---
 
@@ -128,4 +133,31 @@ Evaluated with dimensional checking (`0` = `<number>`, `1` = `<length>` in `px` 
 | Exponential (§10.5) | `pow(a, b)`, `sqrt(x)`, `hypot(a, ...)`, `log(x[, base])`, `exp(x)` | `pow`/`sqrt`/`log`/`exp`: dim `0` -> dim `0`; `hypot`: 1+ args of same dim `d` -> dim `d` |
 | Sign-Related (§10.6) | `abs(x)`, `sign(x)` | `abs`: dim `d` -> dim `d`; `sign`: any dim -> `-1`/`0`/`+1` (dim `0`) |
 | Constants (§10.9) | `e`, `pi`, `infinity`, `-infinity`, `nan` | Dim `0` (`nan` -> invalid / clamps to 0px fail-closed) |
+| Progress (Values 5) | `progress(val, from, to)` | 3 args of same dim -> unclamped `(val - from) / (to - from)` (dim `0`; `NaN` -> invalid) |
 | Tree-Counting (Values 5) | `sibling-index()`, `sibling-count()` | Empty `()` args -> 1-based element index / total element siblings under parent (dim `0`); non-empty args -> IACVT |
+
+---
+
+## Table 5 — WHATWG HTML §13.2.6.4.7 ("in body" Insertion Mode) Ignored Start Tags
+
+Source: **WHATWG HTML Living Standard §13.2.6.4.7** ("The 'in body' insertion mode").
+
+Rule:
+When the HTML5 tree builder is in the **"in body"** insertion mode (any Markdown fragment, inside `<body>`, or after an implicit body-opening element in a full HTML document), a start tag whose tag name is in the **closed 11-tag set** below is a parse error and the **start tag token is completely ignored** (no element is created, so `hidden` or inline `style` on that token never hides following text). Inside their valid enclosing container (`<table>` for the 9 table-internal tags, `<frameset>` for `frame`, or the initial document `<head>` before body for `head`), normal hiding semantics apply.
+
+| # | Tag | Valid Enclosing Context (Where NOT Ignored) |
+|---|---|---|
+| 1 | `caption` | Open `<table>` scope |
+| 2 | `col` | Open `<table>` scope |
+| 3 | `colgroup` | Open `<table>` scope |
+| 4 | `frame` | Open `<frameset>` |
+| 5 | `head` | Initial document `<head>` before body (`full_html_doc && !saw_body_tag && !saw_head_tag`) |
+| 6 | `tbody` | Open `<table>` scope |
+| 7 | `td` | Open `<table>` scope |
+| 8 | `tfoot` | Open `<table>` scope |
+| 9 | `th` | Open `<table>` scope |
+| 10 | `thead` | Open `<table>` scope |
+| 11 | `tr` | Open `<table>` scope |
+
+Exact sorted 11-item set:
+`caption`, `col`, `colgroup`, `frame`, `head`, `tbody`, `td`, `tfoot`, `th`, `thead`, `tr`.

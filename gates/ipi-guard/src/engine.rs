@@ -5778,6 +5778,8 @@ fn run_pass2_scan(
     let mut seen_ref_labels: HashSet<String> = HashSet::new();
     let full_html_doc = is_full_html_document(pass1);
     let mut saw_body_tag = false;
+    let mut saw_head_tag = false;
+    let mut in_body_implicit = false;
 
     while pos < bytes.len() {
         // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
@@ -5870,6 +5872,51 @@ fn run_pass2_scan(
                         .rev()
                         .find(|(t, _)| matches!(t.as_str(), "svg" | "math" | "foreignobject"))
                         .is_some_and(|(t, _)| t != "foreignobject");
+                    // Table 5 — WHATWG HTML §13.2.6.4.7 ("in body" insertion mode, Round 63 X2524..X2530):
+                    // The closed 11-tag set ignored as parse errors in body outside their enclosing
+                    // table / head / frameset context (`caption`, `col`, `colgroup`, `frame`, `head`,
+                    // `tbody`, `td`, `tfoot`, `th`, `thead`, `tr`). Because the HTML5 parser discards
+                    // the start tag token itself, neither `hidden` nor inline `style` on it hides text.
+                    let tlow_cur = tag.tag_name.to_ascii_lowercase();
+                    let in_table_scope = outer_open_tags
+                        .iter()
+                        .rev()
+                        .find(|(t, _)| matches!(t.as_str(), "table" | "template" | "svg" | "math"))
+                        .is_some_and(|(t, _)| t == "table");
+                    let in_frameset = outer_open_tags.iter().any(|(t, _)| t == "frameset");
+                    let ignored_in_body_start = !in_foreign_ns
+                        && match tlow_cur.as_str() {
+                            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th"
+                            | "thead" | "tr" => !in_table_scope,
+                            "frame" => !in_frameset,
+                            "head" => !full_html_doc || saw_body_tag || saw_head_tag || in_body_implicit,
+                            _ => false,
+                        };
+                    if ignored_in_body_start {
+                        out.push_str(&pass1[pos..tag.end]);
+                        pos = tag.end;
+                        continue;
+                    }
+                    if !in_foreign_ns {
+                        if tlow_cur == "head" {
+                            saw_head_tag = true;
+                        } else if !matches!(
+                            tlow_cur.as_str(),
+                            "html"
+                                | "base"
+                                | "basefont"
+                                | "bgsound"
+                                | "link"
+                                | "meta"
+                                | "noframes"
+                                | "script"
+                                | "style"
+                                | "template"
+                                | "title"
+                        ) {
+                            in_body_implicit = true;
+                        }
+                    }
                     let eff_strip_hidden = strip_hidden_attr && !in_foreign_ns;
                     let elem_eval = eval_element_hiding(
                         tag.tag_name,
@@ -7418,6 +7465,30 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             CssMathEval::Value(r, first_dim)
                         };
                     }
+                    "progress" => {
+                        // CSS Values Level 5 `progress(val, from, to)` (Round 63 X2512):
+                        // 3 comma-separated same-dimension expressions -> unclamped `(val - from) / (to - from)` (dim 0).
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.len() != 3 {
+                            return CssMathEval::Invalid;
+                        }
+                        let mut vals: [(f64, i8); 3] = [(0.0, 0); 3];
+                        for (idx_a, a) in raw_args.iter().enumerate() {
+                            match eval_css_query_math(a, allow_units, vp_w, vp_h, depth + 1) {
+                                CssMathEval::Value(v, dim) => vals[idx_a] = (v, dim),
+                                other => return other,
+                            }
+                        }
+                        if vals[0].1 != vals[1].1 || vals[1].1 != vals[2].1 {
+                            return CssMathEval::Invalid;
+                        }
+                        let r = (vals[0].0 - vals[1].0) / (vals[2].0 - vals[1].0);
+                        return if r.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(r, 0)
+                        };
+                    }
                     "abs" | "sign" | "sqrt" | "exp" => {
                         if split_top_level_commas(inner).len() != 1 {
                             return CssMathEval::Invalid;
@@ -7786,6 +7857,8 @@ fn eval_media_feature_expr_tri_depth(
             "overflow-block" => b(v == "scroll"),
             "overflow-inline" => b(v == "scroll"),
             "color-gamut" => b(matches!(v, "srgb" | "p3")),
+            // Media Queries Level 4 §4.4: modern displays & Chrome 159 headless are `progressive`, never `interlace` (Round 63 X2521).
+            "scan" => b(v == "progressive"),
             // Known CSS MQ4/5 features outside exact evaluation -> closed-grammar fail-closed
             "aspect-ratio"
             | "min-aspect-ratio"
@@ -7804,15 +7877,16 @@ fn eval_media_feature_expr_tri_depth(
             | "environment-blending"
             | "nav-controls"
             | "horizontal-viewport-segments"
-            | "vertical-viewport-segments"
-            | "scan" => TriBool::Unknown,
+            | "vertical-viewport-segments" => TriBool::Unknown,
             _ => TriBool::False,
         }
     } else {
         // Boolean media/container features (X931, X1016): zero-height containers return false for `(height)`/`(block-size)`/`(aspect-ratio)`!
         match s.as_str() {
             "color" | "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting" | "update"
-            | "overflow-block" | "overflow-inline" | "color-gamut" | "dynamic-range" => TriBool::True,
+            | "overflow-block" | "overflow-inline" | "color-gamut" | "dynamic-range" | "scan" => {
+                TriBool::True
+            }
             "width" | "inline-size" => if vp_w > 0.0 { TriBool::True } else { TriBool::False },
             "height" | "block-size" | "aspect-ratio" => {
                 if vp_h > 0.0 { TriBool::True } else { TriBool::False }
@@ -11051,9 +11125,12 @@ fn matches_nth_expr(expr: &str, idx_1based: usize) -> bool {
 const HAS_ANCHOR_SENTINEL: &str = "__HAS_ANCHOR__";
 const SHADOW_HOST_SENTINEL: &str = "__SHADOW_HOST__";
 
-/// Complete Chrome 159 standard CSS pseudo-class allowlist (used to distinguish valid spec
-/// pseudo-classes from invalid/unknown pseudo-classes that drop unforgiving selector lists X763
-/// or forgiving `:is()` branches X757 and never match X780).
+/// Complete Chrome 159 standard CSS pseudo-class allowlist (Table 3 Buckets A–C in
+/// `docs/STANDARD_CLOSED_TABLES.md`). Any pseudo-class name NOT listed here (including
+/// Chrome-159-unsupported names `:local-link`, `:closed`, `:blank`, `:target-within`,
+/// `:matches()`, `:heading`, `:has-slotted`) is Bucket D (`UnsupportedInChrome159 -> DropRule`),
+/// causing Chrome's parser to drop the selector list (or forgiving `:is()` branch) so neither
+/// `sel` nor `:not(sel)` matches anything (Round 63 X2500/X2507 + probe63b 10201–10204/10217–10218).
 fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
     match pname {
         // Functional pseudo-classes (require `(...)`)
@@ -11065,12 +11142,12 @@ fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
         | "where"
         | "not"
         | "has"
-        | "matches"
         | "-webkit-any"
         | "dir"
         | "lang"
         | "state"
-        | "host-context" => has_arg,
+        | "host-context"
+        | "active-view-transition-type" => has_arg,
         // Functional OR non-functional
         "host" => true,
         // Non-functional standard pseudo-classes (must NOT take `(...)`)
@@ -11088,7 +11165,7 @@ fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
         | "read-write"
         | "link"
         | "any-link"
-        | "local-link"
+        | "-webkit-any-link"
         | "visited"
         | "enabled"
         | "disabled"
@@ -11106,9 +11183,7 @@ fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
         | "placeholder-shown"
         | "autofill"
         | "-webkit-autofill"
-        | "blank"
         | "open"
-        | "closed"
         | "popover-open"
         | "hover"
         | "active"
@@ -11116,10 +11191,10 @@ fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
         | "focus-visible"
         | "focus-within"
         | "target"
-        | "target-within"
         | "fullscreen"
         | "modal"
         | "picture-in-picture"
+        | "active-view-transition"
         | "paused"
         | "playing"
         | "buffering"
@@ -11213,8 +11288,7 @@ fn is_valid_css_pseudo_element_ex(
             | "view-transition-new"
             | "scroll-button"
             | "cue"
-            | "cue-region"
-            | "active-view-transition-type" => true,
+            | "cue-region" => true,
             _ => false,
         }
     } else {
@@ -12099,6 +12173,84 @@ fn elem_input_type(elem: &ElemMatchInfo) -> String {
         .unwrap_or_else(|| "text".to_owned())
 }
 
+/// WHATWG HTML §4.10.7 / §4.16.3 (`option:checked`, probe63b 10220):
+/// An `<option>` matches `:checked` if it has the `selected` attribute, OR if it is the first
+/// non-disabled `<option>` in tree order inside a single-selection `<select>` (`!multiple` and
+/// `size <= 1`) where no `<option>` carries the `selected` attribute.
+fn is_option_checked(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
+    let elem = &stack[elem_idx];
+    if elem.tag_low != "option" {
+        return false;
+    }
+    if elem.attrs.iter().any(|(k, _)| k == "selected") {
+        return true;
+    }
+    let Some(select_info) = stack[..elem_idx].iter().rev().find(|a| a.tag_low == "select") else {
+        return false;
+    };
+    if select_info.attrs.iter().any(|(k, _)| k == "multiple") {
+        return false;
+    }
+    if let Some(sz) = elem_attr_val(select_info, "size") {
+        if sz.trim().parse::<usize>().is_ok_and(|n| n > 1) {
+            return false;
+        }
+    }
+    let mut any_explicit_selected = false;
+    let mut first_enabled_ptr: Option<usize> = None;
+    fn walk_select_opts(
+        node: &Handle,
+        in_disabled_optgroup: bool,
+        any_sel: &mut bool,
+        first_ptr: &mut Option<usize>,
+    ) {
+        for ch in node.children.borrow().iter() {
+            if let NodeData::Element { name, attrs, .. } = &ch.data {
+                let t = (&*name.local).to_ascii_lowercase();
+                if t == "option" {
+                    let ab = attrs.borrow();
+                    if ab
+                        .iter()
+                        .any(|a| (&*a.name.local).eq_ignore_ascii_case("selected"))
+                    {
+                        *any_sel = true;
+                        return;
+                    }
+                    let opt_disabled = in_disabled_optgroup
+                        || ab
+                            .iter()
+                            .any(|a| (&*a.name.local).eq_ignore_ascii_case("disabled"));
+                    if !opt_disabled && first_ptr.is_none() {
+                        *first_ptr = Some(std::rc::Rc::as_ptr(ch) as usize);
+                    }
+                } else if t == "optgroup" {
+                    let grp_dis = in_disabled_optgroup
+                        || attrs
+                            .borrow()
+                            .iter()
+                            .any(|a| (&*a.name.local).eq_ignore_ascii_case("disabled"));
+                    walk_select_opts(ch, grp_dis, any_sel, first_ptr);
+                    if *any_sel {
+                        return;
+                    }
+                } else if t != "select" {
+                    walk_select_opts(ch, in_disabled_optgroup, any_sel, first_ptr);
+                    if *any_sel {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    walk_select_opts(
+        &select_info.node,
+        false,
+        &mut any_explicit_selected,
+        &mut first_enabled_ptr,
+    );
+    !any_explicit_selected && first_enabled_ptr == Some(elem.elem_ptr)
+}
+
 fn elem_text_content_empty(node: &Handle) -> bool {
     for ch in node.children.borrow().iter() {
         match &ch.data {
@@ -12789,7 +12941,7 @@ fn matches_compound_selector_in_stack_ns(
                         return false;
                     }
                 }
-                "is" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
+                "is" | "where" | "-webkit-any" => {
                     let Some(a) = arg else {
                         return false;
                     };
@@ -12926,8 +13078,27 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "read-only" | "read-write" => {
+                    // WHATWG HTML §4.16.3 (probe63b 10225): only text-editable `<input>` types
+                    // (where `readonly` applies) and `<textarea>` are `:read-write`; non-text inputs
+                    // (`checkbox`, `radio`, `range`, `color`, `file`, `button`, etc.) are `:read-only`!
                     let mut editable = false;
-                    if matches!(elem.tag_low.as_str(), "input" | "textarea")
+                    let is_editable_input = elem.tag_low == "input"
+                        && matches!(
+                            elem_input_type(elem).as_str(),
+                            "text"
+                                | "search"
+                                | "url"
+                                | "tel"
+                                | "email"
+                                | "password"
+                                | "date"
+                                | "month"
+                                | "week"
+                                | "time"
+                                | "datetime-local"
+                                | "number"
+                        );
+                    if (elem.tag_low == "textarea" || is_editable_input)
                         && !elem.attrs.iter().any(|(k, _)| k == "readonly" || k == "disabled")
                     {
                         editable = true;
@@ -12948,13 +13119,6 @@ fn matches_compound_selector_in_stack_ns(
                 }
                 "open" => {
                     if !elem.attrs.iter().any(|(k, _)| k == "open") {
-                        return false;
-                    }
-                }
-                "closed" => {
-                    if !matches!(elem.tag_low.as_str(), "details" | "dialog")
-                        || elem.attrs.iter().any(|(k, _)| k == "open")
-                    {
                         return false;
                     }
                 }
@@ -13051,7 +13215,7 @@ fn matches_compound_selector_in_stack_ns(
                         return false;
                     }
                 }
-                "link" | "any-link" | "local-link" => {
+                "link" | "any-link" | "-webkit-any-link" => {
                     let has_href = elem.attrs.iter().any(|(k, _)| k == "href");
                     if !(matches!(elem.tag_low.as_str(), "a" | "area") && has_href) {
                         return false;
@@ -13074,7 +13238,7 @@ fn matches_compound_selector_in_stack_ns(
                         "input" if matches!(elem_input_type(elem).as_str(), "checkbox" | "radio") => {
                             elem.attrs.iter().any(|(k, _)| k == "checked")
                         }
-                        "option" => elem.attrs.iter().any(|(k, _)| k == "selected"),
+                        "option" => is_option_checked(stack, elem_idx),
                         _ => false,
                     };
                     if !is_chk {
@@ -13083,11 +13247,11 @@ fn matches_compound_selector_in_stack_ns(
                 }
                 // Table 3 Bucket B (Always False in Chrome 159 static non-interactive render):
                 // `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:visited`,
-                // `:target`, `:target-within`, `:fullscreen`, `:modal`, `:popover-open`,
-                // `:picture-in-picture`, `:autofill`, `:-webkit-autofill`, `:user-valid`,
-                // `:user-invalid`, `:playing`, `:buffering`, `:stalled`, `:muted`,
-                // `:volume-locked`, `:seeking`, `:window-inactive`, `:blank`, `:state()`,
-                // and legacy single-colon pseudo-elements (`:before`/`:after`/`:first-line`/`:first-letter`).
+                // `:target`, `:fullscreen`, `:modal`, `:popover-open`, `:picture-in-picture`,
+                // `:active-view-transition`, `:active-view-transition-type()`, `:autofill`,
+                // `:-webkit-autofill`, `:user-valid`, `:user-invalid`, `:playing`, `:buffering`,
+                // `:stalled`, `:muted`, `:volume-locked`, `:seeking`, `:window-inactive`,
+                // `:state()`, and legacy single-colon pseudo-elements (`:before`/`:after`/`:first-line`/`:first-letter`).
                 _ => return false,
             }
             matched_any = true;

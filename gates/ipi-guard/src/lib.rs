@@ -4370,4 +4370,59 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v079_round63_and_probe63b_table5_and_bucket_d() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Round 63 (10/10):
+            ("X2500 a:-webkit-any-link hides", format!("<style>a:-webkit-any-link{{display:none}}</style>\n\n<a href=\"#x\">{w}</a>"), true),
+            ("X2507 :not(:active-view-transition) hides", format!("<style>.x:not(:active-view-transition){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2512 calc(16px*progress(3,1,3)) visible", format!("<style>.x{{font-size:calc(16px*progress(3,1,3))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2512b calc(16px*progress(1,1,3)) -> 0px hidden", format!("<style>.x{{font-size:calc(16px*progress(1,1,3))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2521 @media (scan:interlace) visible", format!("<style>@media (scan:interlace){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2521b @media (scan:progressive) hides", format!("<style>@media (scan:progressive){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // Table 5 (HTML §13.2.6.4.7 in-body ignored start tags: X2524..X2530):
+            ("X2524 stray <caption hidden> visible", format!("<caption hidden>{w}</caption>"), false),
+            ("X2525 stray <td hidden> visible", format!("<td hidden>{w}</td>"), false),
+            ("X2526 stray <tr hidden> visible", format!("<tr hidden>{w}</tr>"), false),
+            ("X2527 stray <tbody hidden> visible", format!("<tbody hidden>{w}</tbody>"), false),
+            ("X2528 stray <thead/tfoot/th/colgroup/col hidden> visible", format!("<thead hidden><th hidden><colgroup hidden><col hidden>{w}</th></thead>"), false),
+            ("X2529 body <head hidden> visible", format!("<head hidden>{w}</head>"), false),
+            ("X2530 body <frame hidden> visible and preserves tail", format!("<frame hidden>{w}"), false),
+            // Table 5 positive control: INSIDE <table>, <caption hidden> / <td hidden> MUST still hide!
+            ("Table5 inside <table> <caption hidden> hides", format!("<table><caption hidden>{w}</caption><tr><td>ok</td></tr></table>"), true),
+            ("Table5 inside <table> <td hidden> hides", format!("<table><tr><td hidden>{w}</td><td>ok</td></tr></table>"), true),
+            // probe63b Bucket D (Chrome 159 unsupported -> drop rule, neither sel nor :not(sel) hides):
+            ("10201 .x:not(:local-link) visible", format!("<style>.x:not(:local-link){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10202 .x:not(:closed) visible", format!("<style>.x:not(:closed){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10203 .x:not(:blank) visible", format!("<style>.x:not(:blank){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10204 .x:not(:target-within) visible", format!("<style>.x:not(:target-within){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10217 a:local-link visible", format!("<style>a:local-link+span{{display:none}}</style>\n\n<a href=\"#x\">a</a><span>{w}</span>"), false),
+            ("10218 i:matches(i) visible", format!("<style>i:matches(i)+span{{display:none}}</style>\n\n<i>a</i><span>{w}</span>"), false),
+            ("BucketD :heading / :has-slotted dropped", format!("<style>.x:not(:heading){{display:none}} .x:not(:has-slotted){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // probe63b evaluated fixes (10220 & 10225):
+            ("10220 select:has(option:checked) implicit first option hides", format!("<style>select:has(option:checked)+span{{display:none}}</style>\n\n<select><option>a</option></select><span>{w}</span>"), true),
+            ("10220b select[multiple] no implicit option:checked visible", format!("<style>select:has(option:checked)+span{{display:none}}</style>\n\n<select multiple><option>a</option></select><span>{w}</span>"), false),
+            ("10225 input[type=checkbox]:read-only hides", format!("<style>input:read-only+span{{display:none}}</style>\n\n<input type=\"checkbox\"><span>{w}</span>"), true),
+            ("10225b input[type=text]:read-only visible", format!("<style>input:read-only+span{{display:none}}</style>\n\n<input type=\"text\"><span>{w}</span>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
