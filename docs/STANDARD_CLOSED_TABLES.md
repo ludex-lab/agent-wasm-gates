@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.7.9+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.0+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -46,10 +46,10 @@ Source: **CSS Display Module Level 3**, **MathML Core**, and **Chromium Blink** 
 | `table-column` | Table column box — never renders text or child boxes (Round 60) |
 | `table-column-group` | Table column group box — never renders text or child boxes (Round 60) |
 
-### 2.2 Valid Visible 1-Keyword Values (31)
+### 2.2 Valid Visible 1-Keyword Values (32)
 | Category | Accepted Keywords |
 |---|---|
-| CSS-wide (5) | `initial`, `inherit`, `unset`, `revert`, `revert-layer` |
+| CSS-wide (6) | `initial`, `inherit`, `unset`, `revert`, `revert-layer`, `revert-rule` |
 | `<display-outside>` (2) | `block`, `inline` |
 | `<display-inside>` (7) | `flow`, `flow-root`, `table`, `flex`, `grid`, `ruby`, `math` |
 | `<display-listitem>` (1) | `list-item` |
@@ -92,7 +92,7 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:is()`, `:where()`, `:-webkit-any()`, `:not()`, `:has()` | `Evaluated` | Full forgiving/complex selector evaluation |
 | `:host`, `:host()`, `:host-context()` | `Evaluated` | Shadow DOM host matching |
 | `:defined` | `Evaluated` | True for all non-custom tags, non-custom `is`, and the 8 reserved hyphenated SVG/MathML tags |
-| `:dir()` | `Evaluated` | Inherited `dir` attribute (`ltr` default) |
+| `:dir()` | `Evaluated` | Inherited `dir` attribute (`ltr`/`rtl`/`auto` first Unicode strong directional char, skipping `<bdi>`/`<script>`/`<style>`/`<textarea>` and explicit-`dir` descendants; `<bdi>` defaults to `auto`) |
 | `:lang()` | `Evaluated` | Inherited `lang` / `xml:lang` BCP-47 prefix match |
 | `:link`, `:any-link`, `:-webkit-any-link` | `Evaluated` | `<a>` or `<area>` with `href` attribute |
 | `:open` | `Evaluated` | `open` attribute presence |
@@ -109,13 +109,17 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` | `AlwaysFalse` | No user pointer/keyboard interaction in static render |
 | `:visited` | `AlwaysFalse` | No browsing history in static render |
 | `:target` | `AlwaysFalse` | No URL fragment in static HTML document |
-| `:fullscreen`, `:modal`, `:popover-open`, `:picture-in-picture` | `AlwaysFalse` | No JS/top-layer activation in static render |
+| `:fullscreen`, `:-webkit-full-screen`, `:-webkit-full-screen-ancestor`, `:-webkit-full-page-media`, `:modal`, `:popover-open`, `:picture-in-picture`, `:xr-overlay` | `AlwaysFalse` | No JS/top-layer/XR activation in static render |
 | `:active-view-transition`, `:active-view-transition-type()` | `AlwaysFalse` | No active View Transition in static render |
-| `:autofill`, `:-webkit-autofill` | `AlwaysFalse` | No browser autofill in static render |
+| `:autofill`, `:-webkit-autofill`, `:-internal-autofill-previewed`, `:-internal-autofill-selected` | `AlwaysFalse` | No browser autofill in static render |
+| `:-internal-dialog-in-top-layer`, `:-internal-popover-in-top-layer`, `:-internal-relative-anchor`, `:-webkit-drag` | `AlwaysFalse` | Chrome 159 internal/drag pseudo-classes; always false in static render |
+| `:interest-source`, `:interest-target`, `:target-current`, `:target-before`, `:target-after` | `AlwaysFalse` | No interest-invoker or scroll-marker target state in static render |
+| `:current`, `:past`, `:future` | `AlwaysFalse` | No active time-dimensional media track in static render |
+| `:horizontal`, `:vertical`, `:increment`, `:decrement`, `:start`, `:end`, `:double-button`, `:single-button`, `:no-button`, `:corner-present` | `AlwaysFalse` | Scrollbar pseudo-classes accepted by Chrome 159; always false on elements |
 | `:user-valid`, `:user-invalid` | `AlwaysFalse` | Requires user interaction before matching |
 | `:playing`, `:buffering`, `:stalled`, `:muted`, `:volume-locked`, `:seeking`, `:window-inactive` | `AlwaysFalse` | No active media/window state in static render |
 | `:state()` | `AlwaysFalse` | Requires JS `ElementInternals.states` |
-| `:before`, `:after`, `:first-line`, `:first-letter` | `AlwaysFalse` | Single-colon legacy pseudo-elements never hide DOM text nodes |
+| `:before`, `:after`, `:first-line`, `:first-letter` | `UnsupportedInChrome159 -> DropRule` (inside `:not(...)`; targets pseudo-element outside `:not(...)`) | Legacy single-colon pseudo-elements: invalid inside `:not(...)` (drops rule); outside `:not(...)` targets the pseudo-element and hides nothing on the element |
 | `:local-link`, `:closed`, `:blank`, `:target-within`, `:matches()`, `:heading`, `:has-slotted`, and **all unlisted names** | `UnsupportedInChrome159 -> DropRule` | Rejected by Chrome 159 CSS selector parser; drops the enclosing selector list (so `:not(X)` also drops and hides nothing) |
 
 ---
@@ -158,6 +162,13 @@ When the HTML5 tree builder is in the **"in body"** insertion mode (any Markdown
 | 9 | `th` | Open `<table>` scope |
 | 10 | `thead` | Open `<table>` scope |
 | 11 | `tr` | Open `<table>` scope |
+| 12 | `form` (nested) | Only when the HTML5 form element pointer is null (outside `<template>`); nested `<form>` while an outer `<form>` is open is ignored |
 
-Exact sorted 11-item set:
-`caption`, `col`, `colgroup`, `frame`, `head`, `tbody`, `td`, `tfoot`, `th`, `thead`, `tr`.
+Exact sorted 11-item always-in-body-ignored set + nested `form`:
+`caption`, `col`, `colgroup`, `frame`, `head`, `tbody`, `td`, `tfoot`, `th`, `thead`, `tr` (+ nested `form`).
+
+---
+
+## Policy Note — SVG SMIL `<set>` & `<animate>` (`v0.8.0+`)
+
+Persistent SVG SMIL animations (`<set>` and `<animate>` whose `begin` is not `indefinite`/`never` and whose finite `dur` does not revert without `fill="freeze"` or `repeatCount="indefinite"`) are statically evaluated to their terminal `to` / final `values` state on their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, and `class`. Non-persistent or `begin="indefinite"` animations are ignored.

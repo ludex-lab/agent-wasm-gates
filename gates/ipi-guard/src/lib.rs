@@ -4425,4 +4425,73 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v080_round64_and_probe64b_chrome159_tables_and_smil() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Chrome 159 pseudo-classes & :not(pseudo-element) drops (10301-10332, X2607/X2608):
+            ("X2607 :not(:interest-source) hides", format!("<style>.x:not(:interest-source){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2608 :not(:target-current) hides", format!("<style>.x:not(:target-current){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10308 :not(:-webkit-full-screen) hides", format!("<style>.x:not(:-webkit-full-screen){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10328 :not(:xr-overlay) hides", format!("<style>.x:not(:xr-overlay){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10329 :not(:before) dropped visible", format!("<style>.x:not(:before){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10330 :not(:first-line) dropped visible", format!("<style>.x:not(:first-line){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10331 :not(::before) dropped visible", format!("<style>.x:not(::before){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // dir=auto strong directionality (X2565, 10333-10337):
+            ("X2565/10333 dir=auto Hebrew :dir(rtl) hides", format!("<style>.x:dir(rtl){{display:none}}</style>\n\n<div dir=\"auto\">\u{05e9}\u{05dc}\u{05d5}\u{05dd} <span class=\"x\">{w}</span></div>"), true),
+            ("10334 dir=auto Hebrew :dir(ltr) visible", format!("<style>.x:dir(ltr){{display:none}}</style>\n\n<div dir=\"auto\">\u{05e9}\u{05dc}\u{05d5}\u{05dd} <span class=\"x\">{w}</span></div>"), false),
+            ("10335 dir=auto skips <bdi> Hebrew visible", format!("<style>.x:dir(rtl){{display:none}}</style>\n\n<div dir=\"auto\"><bdi>\u{05e9}\u{05dc}\u{05d5}\u{05dd}</bdi> <span class=\"x\">{w}</span></div>"), false),
+            ("10337 input[dir=auto][value=א]:dir(rtl) hides", format!("<style>input:dir(rtl)+span{{display:none}}</style>\n\n<input dir=\"auto\" value=\"\u{05d0}\"><span>{w}</span>"), true),
+            // Nested <form hidden> ignored (X2585) vs sequential <form></form><form hidden> (10338-10340):
+            ("X2585 nested <form><form hidden> visible", format!("<form><form hidden>{w}</form></form>"), false),
+            ("10338 sequential <form></form><form hidden> hides", format!("<form></form><form hidden>{w}</form>"), true),
+            ("10339 <form><div></form><form hidden> hides", format!("<form><div></form><form hidden>{w}</form></div>"), true),
+            // NUL -> U+FFFD & CSS \0 escape (X2594, 10345-10347):
+            ("X2594 class NUL matches \\0", format!("<style>.a\\0 b{{display:none}}</style>\n\n<span class=\"a\0b\">{w}</span>"), true),
+            ("10345 id NUL matches \\0", format!("<style>#a\\0 b{{display:none}}</style>\n\n<span id=\"a\0b\">{w}</span>"), true),
+            ("10347 attr NUL matches \\0", format!("<style>[title=\"a\\0 b\"]{{display:none}}</style>\n\n<span title=\"a\0b\">{w}</span>"), true),
+            // SVG SMIL <set>/<animate> (X2596/X2597, 10348-10357):
+            ("10348 svg set visibility=hidden hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"visibility\" to=\"hidden\"/></text></svg>"), true),
+            ("10349 svg set begin=indefinite visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" begin=\"indefinite\"/></text></svg>"), false),
+            ("10351 svg set finite dur no freeze visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" dur=\"0.1s\"/></text></svg>"), false),
+            ("10352 svg set dur+freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10353 svg animate opacity->0 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"opacity\" from=\"1\" to=\"0\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10355 svg set display=inline unhides display=none", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" display=\"none\">{w}<set attributeName=\"display\" to=\"inline\"/></text></svg>"), false),
+            ("10356 svg set class=h matches stylesheet hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"class\" to=\"h\"/><style>.h{{display:none}}</style></text></svg>"), true),
+            ("10357 svg set href=#t hides target", format!("<svg width=\"300\" height=\"40\"><text id=\"t\" y=\"20\">{w}</text><set href=\"#t\" attributeName=\"display\" to=\"none\"/></svg>"), true),
+            // Chrome 159 unknown media features (X2614/X2618, 10358-10364):
+            ("X2614 @media (inverted-colors:none) visible", format!("<style>@media (inverted-colors:none){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2618 @media (video-dynamic-range:standard) visible", format!("<style>@media (video-dynamic-range:standard){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10358 @media not (inverted-colors) visible", format!("<style>@media not (inverted-colors){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10360 @media (inverted-colors:none) or (min-width:1px) hides", format!("<style>@media (inverted-colors:none) or (min-width:1px){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // @supports at-rule(@...) (X2620, 10365-10368):
+            ("X2620 @supports at-rule(@starting-style) hides", format!("<style>@supports at-rule(@starting-style){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10365 @supports at-rule(@media) hides", format!("<style>@supports at-rule(@media){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10368 @supports selector(:interest-source) hides", format!("<style>@supports selector(:interest-source){{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // revert-rule & inherit() (X2604/X2605, 10375-10378):
+            ("X2604 display:revert-rule visible", format!("<style>.x{{display:revert-rule}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10375 visibility:hidden; visibility:revert-rule visible", format!("<style>.x{{visibility:hidden;visibility:revert-rule}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10376 earlier rule hides, later rule revert-rule hides", format!("<style>.x{{display:none}}.x{{display:revert-rule}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10377 earlier rule shows, later rule none+revert-rule visible", format!("<style>.x{{display:block}}span.x{{display:none;display:revert-rule}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10378/X2605 font-size:inherit(--s) dropped visible", format!("<style>.x{{--s:0;font-size:inherit(--s)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }

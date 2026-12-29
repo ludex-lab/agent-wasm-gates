@@ -2541,6 +2541,7 @@ fn is_valid_visible_css_display(val: &str) -> bool {
                 | "unset"
                 | "revert"
                 | "revert-layer"
+                | "revert-rule"
                 // <display-outside> (Blink omits `run-in`)
                 | "block"
                 | "inline"
@@ -2613,6 +2614,44 @@ fn is_valid_visible_css_display(val: &str) -> bool {
         return saw_outer && saw_flow && saw_li;
     }
     false
+}
+
+/// Returns true iff a CSS property value calls a function explicitly NOT supported by Chrome 159's
+/// CSS parser (`inherit()`, `random-item()`, `first-valid()`, `toggle()`, `ident()`, `calc-size()`,
+/// `media-progress()`, `container-progress()`, `calc-mix()`, `calc-interpolate()`, `mix()`,
+/// `anchor-size()`, `interpolate()` — Round 64 X2605 / probe64b 10378 / `names-chrome159.py`).
+/// Chrome drops declarations containing these functions rather than applying them.
+fn css_val_has_chrome159_unsupported_func(val_lower: &str) -> bool {
+    const UNSUPPORTED: &[&str] = &[
+        "inherit(",
+        "random-item(",
+        "first-valid(",
+        "toggle(",
+        "ident(",
+        "calc-size(",
+        "media-progress(",
+        "container-progress(",
+        "calc-mix(",
+        "calc-interpolate(",
+        "mix(",
+        "anchor-size(",
+        "interpolate(",
+    ];
+    UNSUPPORTED.iter().any(|fn_pat| {
+        let mut start = 0usize;
+        while let Some(rel) = val_lower[start..].find(fn_pat) {
+            let abs = start + rel;
+            let prev_ok = abs == 0
+                || !val_lower.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    && val_lower.as_bytes()[abs - 1] != b'-'
+                    && val_lower.as_bytes()[abs - 1] != b'_';
+            if prev_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    })
 }
 
 /// Returns true iff a CSS property value contains any function call (`var()`, `env()`, `attr()`,
@@ -3161,7 +3200,23 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 }
                 "display" => {
                     if css_val_has_dynamic_func(val) {
-                        out_of_grammar = true;
+                        if !css_val_has_chrome159_unsupported_func(val) {
+                            out_of_grammar = true;
+                        }
+                    } else if val == "revert-rule" {
+                        if is_imp {
+                            disp_imp = None;
+                            disp_inl_imp = None;
+                            disp_contents_imp = None;
+                            blk_children_imp = None;
+                            no_size_cont_imp = None;
+                        } else {
+                            disp_norm = None;
+                            disp_inl_norm = None;
+                            disp_contents_norm = None;
+                            blk_children_norm = None;
+                            no_size_cont_norm = None;
+                        }
                     } else if matches!(val, "none" | "table-column" | "table-column-group") {
                         // CSS Table Layout / Chrome 159 (Round 60 X2348/X2355/#9999-#10008):
                         // `display: table-column` and `display: table-column-group` never render
@@ -3260,7 +3315,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 }
                 "visibility" => {
                     if css_val_has_dynamic_func(val) {
-                        out_of_grammar = true;
+                        if !css_val_has_chrome159_unsupported_func(val) {
+                            out_of_grammar = true;
+                        }
                     } else if val == "hidden" || val == "collapse" {
                         saw_hiding_candidate = true;
                         if is_imp {
@@ -3276,9 +3333,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     } else if val_plain
                         && prop_plain
-                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer")
+                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer" | "revert-rule")
                     {
-                        // `visibility` is inherited: `unset`/`inherit`/`revert` reverts self-hiding back to parent (X720).
+                        // `visibility` is inherited: `unset`/`inherit`/`revert`/`revert-rule` reverts self-hiding back to parent (X720, probe64b 10375).
                         if is_imp {
                             vis_imp = None;
                         } else {
@@ -3288,7 +3345,9 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 }
                 "font-size" => {
                     if css_val_has_dynamic_func(val) {
-                        if let Some(vis_spec) =
+                        if css_val_has_chrome159_unsupported_func(val) {
+                            // Chrome 159 drops unsupported functions like `inherit(--s)` / `calc-size()` (X2605 / probe64b 10378).
+                        } else if let Some(vis_spec) =
                             eval_css_clamp_or_max_visible(val, val_plain && prop_plain)
                         {
                             if is_imp {
@@ -3301,7 +3360,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         }
                     } else if val_plain
                         && prop_plain
-                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer")
+                        && matches!(val, "unset" | "inherit" | "revert" | "revert-layer" | "revert-rule")
                     {
                         // Explicitly overrides an earlier `font-size: 0` in the same cascade bucket (X720)!
                         if is_imp {
@@ -5780,6 +5839,7 @@ fn run_pass2_scan(
     let mut saw_body_tag = false;
     let mut saw_head_tag = false;
     let mut in_body_implicit = false;
+    let mut form_open = false;
 
     while pos < bytes.len() {
         // Prune any outer HTML open tags whose enclosing CommonMark container (blockquote/list item)
@@ -5850,6 +5910,9 @@ fn run_pass2_scan(
                 if let Some(tag) = scan_html_tag(pass1, pos) {
                     if tag.is_end_tag {
                         let tlow = tag.tag_name.to_ascii_lowercase();
+                        if tlow == "form" {
+                            form_open = false;
+                        }
                         if let Some(idx) = outer_open_tags.iter().rposition(|(x, _)| {
                             x == &tlow || (is_heading_tag(&tlow) && is_heading_tag(x))
                         }) {
@@ -5884,18 +5947,25 @@ fn run_pass2_scan(
                         .find(|(t, _)| matches!(t.as_str(), "table" | "template" | "svg" | "math"))
                         .is_some_and(|(t, _)| t == "table");
                     let in_frameset = outer_open_tags.iter().any(|(t, _)| t == "frameset");
+                    let in_template = outer_open_tags.iter().any(|(t, _)| t == "template");
                     let ignored_in_body_start = !in_foreign_ns
                         && match tlow_cur.as_str() {
                             "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th"
                             | "thead" | "tr" => !in_table_scope,
                             "frame" => !in_frameset,
                             "head" => !full_html_doc || saw_body_tag || saw_head_tag || in_body_implicit,
+                            // WHATWG HTML §13.2.6.4.7 ("in body" `<form>`): when the form element pointer is
+                            // non-null (outside `<template>`), a nested `<form>` start tag is ignored (Round 64 X2585).
+                            "form" => !in_template && form_open,
                             _ => false,
                         };
                     if ignored_in_body_start {
                         out.push_str(&pass1[pos..tag.end]);
                         pos = tag.end;
                         continue;
+                    }
+                    if !in_foreign_ns && !in_template && tlow_cur == "form" {
+                        form_open = true;
                     }
                     if !in_foreign_ns {
                         if tlow_cur == "head" {
@@ -6837,9 +6907,14 @@ fn unescape_css_ident(raw: &str) -> String {
                     }
                 }
                 if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
-                    }
+                    // CSS Syntax Level 3 §4.3.7 (Round 64 X2594 / probe64b 10345-10347):
+                    // code point 0, surrogates, or > 0x10FFFF decode to U+FFFD REPLACEMENT CHARACTER.
+                    let ch = if cp == 0 || cp > 0x10_FFFF {
+                        '\u{FFFD}'
+                    } else {
+                        char::from_u32(cp).unwrap_or('\u{FFFD}')
+                    };
+                    out.push(ch);
                 }
             } else {
                 out.push(chars[i]);
@@ -7027,12 +7102,15 @@ enum CssMathEval {
     Unmodeled,
 }
 
-/// Kleene 3-valued logic for closed-grammar CSS `@media`/`@container`/`@supports` evaluation (v0.6.0).
-/// Guarantees `not(Unknown) == Unknown` so negation cannot bypass the fail-closed boundary.
+/// Kleene 3-valued logic for closed-grammar CSS `@media`/`@container`/`@supports` evaluation (v0.6.0 / v0.8.0).
+/// Distinguishes:
+/// - `UnknownFeat`: Chrome-159-unknown media feature (`not(UnknownFeat) == UnknownFeat`, top-level resolves `false` per MQ4 §3.2).
+/// - `Unknown`: unmodeled math inside a Chrome-159-known feature (`not(Unknown) == Unknown`, top-level fails closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriBool {
     True,
     False,
+    UnknownFeat,
     Unknown,
 }
 
@@ -7041,6 +7119,7 @@ impl TriBool {
         match self {
             Self::True => Self::False,
             Self::False => Self::True,
+            Self::UnknownFeat => Self::UnknownFeat,
             Self::Unknown => Self::Unknown,
         }
     }
@@ -7048,20 +7127,22 @@ impl TriBool {
         match (self, rhs) {
             (Self::False, _) | (_, Self::False) => Self::False,
             (Self::True, Self::True) => Self::True,
-            _ => Self::Unknown,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::UnknownFeat,
         }
     }
     fn or(self, rhs: Self) -> Self {
         match (self, rhs) {
             (Self::True, _) | (_, Self::True) => Self::True,
             (Self::False, Self::False) => Self::False,
-            _ => Self::Unknown,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::UnknownFeat,
         }
     }
     fn resolve(self, fail_closed: bool) -> bool {
         match self {
             Self::True => true,
-            Self::False => false,
+            Self::False | Self::UnknownFeat => false,
             Self::Unknown => fail_closed,
         }
     }
@@ -7850,16 +7931,20 @@ fn eval_media_feature_expr_tri_depth(
             "prefers-contrast" => b(v == "no-preference"),
             "prefers-reduced-transparency" => b(v == "no-preference"),
             "forced-colors" => b(v == "none"),
-            "inverted-colors" => b(v == "none"),
-            "dynamic-range" => b(v == "standard"),
+            "dynamic-range" => b(matches!(v, "standard" | "high")),
             "display-mode" => b(v == "browser"),
+            "device-posture" => b(v == "continuous"),
             "update" => b(v == "fast"),
             "overflow-block" => b(v == "scroll"),
             "overflow-inline" => b(v == "scroll"),
             "color-gamut" => b(matches!(v, "srgb" | "p3")),
+            "color-index" | "min-color-index" => b(v.parse::<f64>().is_ok_and(|n| n <= 0.0)),
+            "max-color-index" => b(v.parse::<f64>().is_ok_and(|n| n >= 0.0)),
+            "horizontal-viewport-segments" | "vertical-viewport-segments" => b(v == "1"),
+            "-webkit-transform-3d" => b(v == "1"),
             // Media Queries Level 4 §4.4: modern displays & Chrome 159 headless are `progressive`, never `interlace` (Round 63 X2521).
             "scan" => b(v == "progressive"),
-            // Known CSS MQ4/5 features outside exact evaluation -> closed-grammar fail-closed
+            // Known Chrome 159 MQ4 features outside exact scalar evaluation -> fail-closed
             "aspect-ratio"
             | "min-aspect-ratio"
             | "max-aspect-ratio"
@@ -7869,34 +7954,38 @@ fn eval_media_feature_expr_tri_depth(
             | "resolution"
             | "min-resolution"
             | "max-resolution"
-            | "color-index"
-            | "min-color-index"
-            | "max-color-index"
-            | "video-dynamic-range"
-            | "video-color-gamut"
-            | "environment-blending"
-            | "nav-controls"
-            | "horizontal-viewport-segments"
-            | "vertical-viewport-segments" => TriBool::Unknown,
-            _ => TriBool::False,
+            | "-webkit-device-pixel-ratio"
+            | "-webkit-min-device-pixel-ratio"
+            | "-webkit-max-device-pixel-ratio" => TriBool::Unknown,
+            // Chrome 159 UNKNOWN media features (`inverted-colors`, `video-dynamic-range`, `video-color-gamut`,
+            // `environment-blending`, `nav-controls`, etc. — Round 64 X2614/X2618, probe64b 10358-10364):
+            // Kleene `UnknownFeat` (`not(UnknownFeat) == UnknownFeat`, resolves `false` at top level, `or True == True`).
+            _ => TriBool::UnknownFeat,
         }
     } else {
         // Boolean media/container features (X931, X1016): zero-height containers return false for `(height)`/`(block-size)`/`(aspect-ratio)`!
         match s.as_str() {
             "color" | "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting" | "update"
-            | "overflow-block" | "overflow-inline" | "color-gamut" | "dynamic-range" | "scan" => {
+            | "overflow-block" | "overflow-inline" | "color-gamut" | "dynamic-range" | "scan"
+            | "display-mode" | "device-posture" | "horizontal-viewport-segments"
+            | "vertical-viewport-segments" | "-webkit-transform-3d" | "orientation" => {
                 TriBool::True
             }
-            "width" | "inline-size" => if vp_w > 0.0 { TriBool::True } else { TriBool::False },
-            "height" | "block-size" | "aspect-ratio" => {
+            "width" | "inline-size" | "device-width" => {
+                if vp_w > 0.0 { TriBool::True } else { TriBool::False }
+            }
+            "height" | "block-size" | "device-height" | "aspect-ratio" | "device-aspect-ratio" => {
                 if vp_h > 0.0 { TriBool::True } else { TriBool::False }
             }
-            "monochrome" | "grid" | "forced-colors" | "inverted-colors"
-            | "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" => {
+            "monochrome" | "grid" | "color-index" | "forced-colors"
+            | "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency"
+            | "prefers-color-scheme" => {
                 TriBool::False
             }
-            "resolution" => TriBool::Unknown,
-            _ => TriBool::False,
+            "resolution" | "-webkit-device-pixel-ratio" => TriBool::Unknown,
+            // Unknown boolean media feature (`(inverted-colors)`, `(nav-controls)`, `(foo)`):
+            // MQ4 §3.2 Kleene `UnknownFeat` -> neither `(feat)` nor `not (feat)` matches!
+            _ => TriBool::UnknownFeat,
         }
     }
 }
@@ -8051,6 +8140,35 @@ fn eval_supports_condition(cond: &str) -> bool {
         return !bt.is_empty()
             && !has_invalid_selector_combinators(bt)
             && is_selector_chain_valid_ex(&parse_compound_selector_chain(bt), true);
+    }
+    if let Some(ar_inner) = s.strip_prefix("at-rule(").and_then(|x| x.strip_suffix(')')) {
+        // CSS Conditional Rules 5 `at-rule(@name)` (Round 64 X2620 / probe64b 10365-10367 / `names-chrome159.py`).
+        let at_tok = ar_inner.trim();
+        let Some(at_name) = at_tok.strip_prefix('@') else {
+            return false;
+        };
+        return matches!(
+            at_name,
+            "media"
+                | "supports"
+                | "container"
+                | "layer"
+                | "scope"
+                | "starting-style"
+                | "property"
+                | "font-face"
+                | "keyframes"
+                | "page"
+                | "namespace"
+                | "import"
+                | "counter-style"
+                | "font-feature-values"
+                | "font-palette-values"
+                | "view-transition"
+                | "position-try"
+                | "function"
+                | "-webkit-keyframes"
+        );
     }
     if let Some(ff_inner) = s.strip_prefix("font-format(").and_then(|x| x.strip_suffix(')')) {
         // CSS Conditional Rules 4 / Chrome 159 (X944, X1023): keyword only — quoted string `font-format("woff2")` is unsupported!
@@ -11192,9 +11310,37 @@ fn is_valid_css_pseudo_name(pname: &str, has_arg: bool) -> bool {
         | "focus-within"
         | "target"
         | "fullscreen"
+        | "-webkit-full-screen"
+        | "-webkit-full-screen-ancestor"
+        | "-webkit-full-page-media"
+        | "-webkit-drag"
         | "modal"
         | "picture-in-picture"
         | "active-view-transition"
+        | "xr-overlay"
+        | "interest-source"
+        | "interest-target"
+        | "target-current"
+        | "target-before"
+        | "target-after"
+        | "current"
+        | "past"
+        | "future"
+        | "horizontal"
+        | "vertical"
+        | "increment"
+        | "decrement"
+        | "start"
+        | "end"
+        | "double-button"
+        | "single-button"
+        | "no-button"
+        | "corner-present"
+        | "-internal-autofill-previewed"
+        | "-internal-autofill-selected"
+        | "-internal-dialog-in-top-layer"
+        | "-internal-popover-in-top-layer"
+        | "-internal-relative-anchor"
         | "paused"
         | "playing"
         | "buffering"
@@ -11429,20 +11575,21 @@ fn is_valid_an_plus_b(raw: &str) -> bool {
 }
 
 fn is_selector_chain_valid(parts: &[(Option<SelCombinator>, String)]) -> bool {
-    is_selector_chain_valid_inner(parts, false, false, 0)
+    is_selector_chain_valid_inner(parts, false, false, false, 0)
 }
 
 fn is_selector_chain_valid_ex(
     parts: &[(Option<SelCombinator>, String)],
     strict_supports: bool,
 ) -> bool {
-    is_selector_chain_valid_inner(parts, strict_supports, false, 0)
+    is_selector_chain_valid_inner(parts, strict_supports, false, false, 0)
 }
 
 fn is_selector_chain_valid_inner(
     parts: &[(Option<SelCombinator>, String)],
     strict_supports: bool,
     inside_has: bool,
+    inside_not: bool,
     depth: usize,
 ) -> bool {
     if depth > 12 || parts.is_empty() || parts[0].0.is_some() {
@@ -11492,6 +11639,10 @@ fn is_selector_chain_valid_inner(
             } else if b == b':' {
                 i += 1;
                 if i < bytes.len() && bytes[i] == b':' {
+                    // CSS Selectors 4 (probe64b 10331): pseudo-elements are invalid inside `:not(...)`!
+                    if inside_not {
+                        return false;
+                    }
                     // `::pseudo-element` (X865, X868, X947, X963, X964, X967)
                     i += 1;
                     let st = i;
@@ -11562,6 +11713,13 @@ fn is_selector_chain_valid_inner(
                     arg = Some(&s[astart..i - 1]);
                 }
                 if !is_valid_css_pseudo_name(&pname, arg.is_some()) {
+                    return false;
+                }
+                // CSS Selectors 4 / Chrome 159 (probe64b 10329-10330): legacy single-colon
+                // pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`) are invalid inside `:not(...)`!
+                if inside_not
+                    && matches!(pname.as_str(), "before" | "after" | "first-line" | "first-letter")
+                {
                     return false;
                 }
                 // CSS Selectors 4 / Shadow Parts / Scoping (X1067, X1130, X1137, X1138):
@@ -11635,6 +11793,7 @@ fn is_selector_chain_valid_inner(
                                             &parse_compound_selector_chain(bt),
                                             strict_supports,
                                             inside_has,
+                                            inside_not,
                                             depth + 1,
                                         )
                                 })
@@ -11665,6 +11824,7 @@ fn is_selector_chain_valid_inner(
                                             &parse_compound_selector_chain(bt),
                                             true,
                                             inside_has,
+                                            inside_not,
                                             depth + 1,
                                         )
                                 })
@@ -11682,6 +11842,7 @@ fn is_selector_chain_valid_inner(
                                     &parse_compound_selector_chain(br),
                                     strict_supports,
                                     inside_has,
+                                    true,
                                     depth + 1,
                                 )
                             })
@@ -11711,6 +11872,7 @@ fn is_selector_chain_valid_inner(
                                 &parse_compound_selector_chain(rest),
                                 strict_supports,
                                 true,
+                                inside_not,
                                 depth + 1,
                             ) {
                                 return false;
@@ -12249,6 +12411,78 @@ fn is_option_checked(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
         &mut first_enabled_ptr,
     );
     !any_explicit_selected && first_enabled_ptr == Some(elem.elem_ptr)
+}
+
+/// WHATWG HTML §3.2.6.4 (`dir="auto"`, Round 64 X2565 / probe64b 10333-10337):
+/// Finds the first Unicode strong directional character (`R`/`AL` -> `Some("rtl")`, `L` -> `Some("ltr")`).
+fn first_strong_bidi_dir_str(s: &str) -> Option<&'static str> {
+    for ch in s.chars() {
+        let cp = ch as u32;
+        // Strong RTL (`R` / `AL`: Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic, Presentation Forms)
+        if matches!(
+            cp,
+            0x0590..=0x05FF
+                | 0x0600..=0x06FF
+                | 0x0700..=0x089F
+                | 0x08A0..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFC
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        ) {
+            return Some("rtl");
+        }
+        // Strong LTR (`L`: ASCII letters, Latin/Greek/Cyrillic/Armenian/Georgian/Hangul/CJK/Indic/etc.)
+        if ch.is_alphabetic() {
+            return Some("ltr");
+        }
+    }
+    None
+}
+
+fn find_auto_dir_in_node(node: &Handle, is_root: bool) -> Option<&'static str> {
+    match &node.data {
+        NodeData::Text { contents } => first_strong_bidi_dir_str(contents.borrow().as_ref()),
+        NodeData::Element { name, attrs, .. } => {
+            if !is_root {
+                let t = (&*name.local).to_ascii_lowercase();
+                if matches!(t.as_str(), "bdi" | "script" | "style" | "textarea") {
+                    return None;
+                }
+                if attrs.borrow().iter().any(|a| {
+                    (&*a.name.local).eq_ignore_ascii_case("dir")
+                        && matches!(
+                            a.value.trim().to_ascii_lowercase().as_str(),
+                            "ltr" | "rtl" | "auto"
+                        )
+                }) {
+                    return None;
+                }
+            }
+            for ch in node.children.borrow().iter() {
+                if let Some(d) = find_auto_dir_in_node(ch, false) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn eval_dir_auto(elem: &ElemMatchInfo) -> &'static str {
+    if elem.tag_low == "input" {
+        if let Some(v) = elem_attr_val(elem, "value") {
+            return first_strong_bidi_dir_str(v).unwrap_or("ltr");
+        }
+        return "ltr";
+    }
+    if elem.tag_low == "textarea" {
+        let mut buf = String::new();
+        collect_dom_text_raw(&elem.node, &mut buf);
+        return first_strong_bidi_dir_str(&buf).unwrap_or("ltr");
+    }
+    find_auto_dir_in_node(&elem.node, true).unwrap_or("ltr")
 }
 
 fn elem_text_content_empty(node: &Handle) -> bool {
@@ -13027,7 +13261,8 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "dir" => {
-                    // Inherited `dir` attribute (`ltr` default per HTML spec; closes X779 `:dir(rtl)` FP!).
+                    // Inherited `dir` attribute (`ltr`/`rtl`/`auto` + `<bdi>` implicit auto per WHATWG HTML §3.2.6.4;
+                    // closes X779, Round 64 X2565, probe64b 10333-10337).
                     let Some(wanted) = arg.map(str::trim) else {
                         return false;
                     };
@@ -13041,7 +13276,13 @@ fn matches_compound_selector_in_stack_ns(
                             } else if dlow == "ltr" {
                                 eff_dir = "ltr";
                                 break;
+                            } else if dlow == "auto" {
+                                eff_dir = eval_dir_auto(&stack[k]);
+                                break;
                             }
+                        } else if stack[k].tag_low == "bdi" {
+                            eff_dir = eval_dir_auto(&stack[k]);
+                            break;
                         }
                     }
                     if !wanted.eq_ignore_ascii_case(eff_dir) {
@@ -13912,6 +14153,11 @@ struct SvgDocIndex {
     /// Outer ancestor stack (including host) propagated into a shadow root so shadow-tree
     /// `@container` rules can match outer document/host containers (Round 54 #9729/#9730).
     outer_containers: Vec<ElemMatchInfo>,
+    /// Active persistent SVG SMIL `<set>` / `<animate>` attribute overrides keyed by target element
+    /// pointer (`Rc::as_ptr as usize`) or `#id` (Round 64 X2596/X2597, probe64b 10348-10357).
+    svg_smil_by_ptr: HashMap<usize, Vec<(String, String)>>,
+    svg_smil_by_id: HashMap<String, Vec<(String, String)>>,
+    has_svg_smil: bool,
 }
 
 fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx: &mut SvgDocIndex) {
@@ -13953,6 +14199,61 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
             }
         }
         if ns == DomNs::Svg {
+            // SVG SMIL `<set>` / `<animate>` static-timeline persistent override collector
+            // (Round 64 X2596/X2597, probe64b 10348-10357):
+            // - Skips `begin="indefinite"` / `begin="never"` (never triggers without JS, 10349).
+            // - Skips finite `dur` without `fill="freeze"` or `repeatCount="indefinite"` (reverts, 10351).
+            // - Otherwise records `(attributeName, final_val)` targeting `#id` (`href`/`xlink:href`) or parent.
+            if matches!(local_low.as_str(), "set" | "animate") {
+                let begin_skip = dom_attr_value(&attrs_ref, "begin").is_some_and(|b| {
+                    let bl = b.trim().to_ascii_lowercase();
+                    bl == "indefinite" || bl == "never"
+                });
+                let dur_reverts = dom_attr_value(&attrs_ref, "dur").is_some_and(|d| {
+                    let dl = d.trim().to_ascii_lowercase();
+                    !dl.is_empty() && dl != "indefinite"
+                }) && !dom_attr_value(&attrs_ref, "fill")
+                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"))
+                    && !dom_attr_value(&attrs_ref, "repeatCount")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("indefinite"));
+                if !begin_skip && !dur_reverts {
+                    if let Some(attr_name_raw) = dom_attr_value(&attrs_ref, "attributeName") {
+                        let attr_name = attr_name_raw.trim().to_ascii_lowercase();
+                        let final_val = dom_attr_value(&attrs_ref, "to")
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                dom_attr_value(&attrs_ref, "values").and_then(|vs| {
+                                    vs.split(';')
+                                        .map(str::trim)
+                                        .rfind(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                            });
+                        if !attr_name.is_empty() {
+                            if let Some(val) = final_val {
+                                let href_id = dom_attr_value(&attrs_ref, "href")
+                                    .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
+                                    .and_then(|h| h.trim().strip_prefix('#'))
+                                    .filter(|id| !id.is_empty());
+                                if let Some(tid) = href_id {
+                                    idx.svg_smil_by_id
+                                        .entry(tid.to_owned())
+                                        .or_default()
+                                        .push((attr_name, val));
+                                    idx.has_svg_smil = true;
+                                } else if let Some(pp) = parent_elem_ptr {
+                                    idx.svg_smil_by_ptr
+                                        .entry(pp)
+                                        .or_default()
+                                        .push((attr_name, val));
+                                    idx.has_svg_smil = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(id) = dom_attr_value(&attrs_ref, "id") {
                 let trimmed = id.trim();
                 if !trimmed.is_empty() {
@@ -14579,25 +14880,38 @@ fn dom_elem_eval_hiding_ns(
                     }
                 }
                 matched_decls.sort_by_key(|(k, _, _, _)| *k);
-                // CSS Cascade 5 layer-aware `revert-layer` rollback (X972, X1028, X1029, X1031):
-                // Rolls back ONLY declarations from the same `orig_layer`, preserving lower layers' hiding!
-                let mut resolved_decls: Vec<(usize, String, String)> =
+                // CSS Cascade 5 layer-aware `revert-layer` (X972/X1028) and rule-aware `revert-rule`
+                // (Round 64 X2604 / probe64b 10375-10377):
+                // - `revert-layer` rolls back earlier declarations in the same `orig_layer`.
+                // - `revert-rule` rolls back earlier declarations in the same rule (`rule_id`), preserving
+                //   earlier cascade rules!
+                let mut resolved_decls: Vec<(usize, (u8, u8, usize, (u32, u32, u32), usize, usize), String, String)> =
                     Vec::with_capacity(matched_decls.len());
-                for (_, orig_layer, prop, val) in matched_decls {
+                for (key, orig_layer, prop, val) in matched_decls {
+                    let rule_id = (key.0, key.1, key.2, key.3, key.4, key.5 / 1024);
                     if !prop.starts_with("--") && val.eq_ignore_ascii_case("revert-layer") {
                         if prop == "all" {
                             resolved_decls
-                                .retain(|(ol, p, _)| *ol != orig_layer || p.starts_with("--"));
+                                .retain(|(ol, _, p, _)| *ol != orig_layer || p.starts_with("--"));
                         } else {
-                            resolved_decls.retain(|(ol, p, _)| !(*ol == orig_layer && *p == prop));
+                            resolved_decls.retain(|(ol, _, p, _)| !(*ol == orig_layer && *p == prop));
                         }
                         continue;
                     }
-                    resolved_decls.push((orig_layer, prop, val));
+                    if !prop.starts_with("--") && val.eq_ignore_ascii_case("revert-rule") {
+                        if prop == "all" {
+                            resolved_decls
+                                .retain(|(_, rid, p, _)| *rid != rule_id || p.starts_with("--"));
+                        } else {
+                            resolved_decls.retain(|(_, rid, p, _)| !(*rid == rule_id && *p == prop));
+                        }
+                        continue;
+                    }
+                    resolved_decls.push((orig_layer, rule_id, prop, val));
                 }
                 // Resolve CSS custom properties `var(--name[, fallback])` lazily: only clone `custom_props`
                 // if this element actually declares `--*` or uses `var(...)` (avoids cloning 80+ WordPress vars per element!).
-                let has_self_cp = resolved_decls.iter().any(|(_, p, _)| p.starts_with("--"));
+                let has_self_cp = resolved_decls.iter().any(|(_, _, p, _)| p.starts_with("--"));
                 let mut owned_cp: Option<HashMap<String, String>> = None;
                 if has_self_cp {
                     let mut raw_cp = elem_stack
@@ -14605,7 +14919,7 @@ fn dom_elem_eval_hiding_ns(
                         .map(|e| (*e.custom_props).clone())
                         .unwrap_or_default();
                     let mut touched: Vec<String> = Vec::new();
-                    for (_, prop, val) in &resolved_decls {
+                    for (_, _, prop, val) in &resolved_decls {
                         if prop.starts_with("--") {
                             touched.push(prop.clone());
                             if val.eq_ignore_ascii_case("initial") {
@@ -14642,7 +14956,7 @@ fn dom_elem_eval_hiding_ns(
                 let mut cascaded = String::new();
                 let mut saw_transparent_color = false;
                 let mut saw_hidden_fs = false;
-                for (_, prop, val) in &resolved_decls {
+                for (_, _, prop, val) in &resolved_decls {
                     let eff_val: std::borrow::Cow<'_, str> =
                         if !prop.starts_with("--") && has_css_value_func(val) {
                             match resolve_css_value_functions_ex(
@@ -15008,9 +15322,39 @@ fn dom_elem_eval_hiding_ns(
                     explicit_hide = true;
                 }
             }
-            // SVG presentation attributes (lower priority than inline `style`, Chrome 159 `svg-attr` 31 rows)
+            // SVG presentation attributes (lower priority than inline `style`, Chrome 159 `svg-attr` 31 rows),
+            // merged with active persistent SVG SMIL `<set>`/`<animate>` overrides (Round 64 X2596/X2597, probe64b 10348-10357).
+            let elem_ptr_opt = elem_stack.last().map(|e| e.elem_ptr);
+            let elem_id_opt = dom_attr_value(attrs, "id").map(str::trim).filter(|s| !s.is_empty());
+            let eff_svg_attr = |attr_key: &str| -> Option<&str> {
+                if svg_idx.has_svg_smil {
+                    let mut smil_v: Option<&str> = None;
+                    if let Some(ep) = elem_ptr_opt {
+                        if let Some(list) = svg_idx.svg_smil_by_ptr.get(&ep) {
+                            for (k, v) in list {
+                                if k == attr_key {
+                                    smil_v = Some(v.as_str());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(eid) = elem_id_opt {
+                        if let Some(list) = svg_idx.svg_smil_by_id.get(eid) {
+                            for (k, v) in list {
+                                if k == attr_key {
+                                    smil_v = Some(v.as_str());
+                                }
+                            }
+                        }
+                    }
+                    if smil_v.is_some() {
+                        return smil_v;
+                    }
+                }
+                dom_attr_value(attrs, attr_key)
+            };
             if !eval.has_style_display {
-                if let Some(d) = dom_attr_value(attrs, "display") {
+                if let Some(d) = eff_svg_attr("display") {
                     let dl = decode_html_entities(d).trim().to_ascii_lowercase();
                     if dl == "none" || dl == "contents" {
                         eval.display_none = true;
@@ -15019,7 +15363,7 @@ fn dom_elem_eval_hiding_ns(
                 }
             }
             if !eval.has_style_vis {
-                if let Some(v) = dom_attr_value(attrs, "visibility") {
+                if let Some(v) = eff_svg_attr("visibility") {
                     let vl = decode_html_entities(v).trim().to_ascii_lowercase();
                     if vl == "hidden" || vl == "collapse" {
                         eval.vis_hidden = Some(true);
@@ -15030,7 +15374,7 @@ fn dom_elem_eval_hiding_ns(
                 }
             }
             if !eval.has_style_fs {
-                if let Some(fs_attr) = dom_attr_value(attrs, "font-size") {
+                if let Some(fs_attr) = eff_svg_attr("font-size") {
                     let spec = eval_svg_font_size_attr(fs_attr);
                     if spec == CssFontSizeSpec::OutOfGrammar {
                         eval.display_none = true;
@@ -15044,7 +15388,7 @@ fn dom_elem_eval_hiding_ns(
                     }
                 }
             }
-            if let Some(op) = dom_attr_value(attrs, "opacity") {
+            if let Some(op) = eff_svg_attr("opacity") {
                 if let Some(v) = parse_css_number_or_pct(&decode_html_entities(op)) {
                     if v < 0.01 {
                         eval.display_none = true;
@@ -20444,7 +20788,8 @@ fn walk_dom_snapshot_ex(
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
                 || svg_idx.has_any_structural_pseudo
-                || !svg_idx.registered_properties.is_empty();
+                || !svg_idx.registered_properties.is_empty()
+                || svg_idx.has_svg_smil;
             if pushed_stack {
                 let inherited_cp =
                     inherit_custom_props(elem_stack.last(), &svg_idx.registered_properties);
@@ -20455,6 +20800,32 @@ fn walk_dom_snapshot_ex(
                     &attrs_ref,
                     sibling_meta,
                 );
+                if ns == DomNs::Svg && svg_idx.has_svg_smil {
+                    let apply_smil_class = |list: &[(String, String)], em: &mut ElemMatchInfo| {
+                        for (k, v) in list {
+                            if k == "class" {
+                                for tok in v.split_whitespace() {
+                                    if !em.classes.iter().any(|c| c == tok) {
+                                        em.classes.push(tok.to_owned());
+                                    }
+                                }
+                                if let Some((_, cv)) = em.attrs.iter_mut().find(|(ak, _)| ak == "class") {
+                                    *cv = v.clone();
+                                } else {
+                                    em.attrs.push(("class".to_owned(), v.clone()));
+                                }
+                            }
+                        }
+                    };
+                    if let Some(list) = svg_idx.svg_smil_by_ptr.get(&info.elem_ptr) {
+                        apply_smil_class(list, &mut info);
+                    }
+                    if let Some(ref eid) = info.id.clone() {
+                        if let Some(list) = svg_idx.svg_smil_by_id.get(eid) {
+                            apply_smil_class(list, &mut info);
+                        }
+                    }
+                }
                 info.custom_props = inherited_cp;
                 elem_stack.push(info);
             }
@@ -20716,7 +21087,7 @@ fn inspect_html5_dom_with_outer_idx(
         visible_text: String::new(),
         has_hidden_element: false,
         has_comment: false,
-        has_unhiding_stylesheet: !svg_idx.stylesheet_rules.is_empty(),
+        has_unhiding_stylesheet: !svg_idx.stylesheet_rules.is_empty() || svg_idx.has_svg_smil,
     };
     let mut elem_stack = Vec::new();
     walk_dom_snapshot(
@@ -20910,7 +21281,8 @@ fn render_dom_node_markdown_inner(
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
                 || svg_idx.has_any_structural_pseudo
-                || !svg_idx.registered_properties.is_empty();
+                || !svg_idx.registered_properties.is_empty()
+                || svg_idx.has_svg_smil;
             if pushed_stack {
                 let inherited_cp =
                     inherit_custom_props(elem_stack.last(), &svg_idx.registered_properties);
@@ -20921,6 +21293,32 @@ fn render_dom_node_markdown_inner(
                     &attrs_ref,
                     sibling_meta,
                 );
+                if ns == DomNs::Svg && svg_idx.has_svg_smil {
+                    let apply_smil_class = |list: &[(String, String)], em: &mut ElemMatchInfo| {
+                        for (k, v) in list {
+                            if k == "class" {
+                                for tok in v.split_whitespace() {
+                                    if !em.classes.iter().any(|c| c == tok) {
+                                        em.classes.push(tok.to_owned());
+                                    }
+                                }
+                                if let Some((_, cv)) = em.attrs.iter_mut().find(|(ak, _)| ak == "class") {
+                                    *cv = v.clone();
+                                } else {
+                                    em.attrs.push(("class".to_owned(), v.clone()));
+                                }
+                            }
+                        }
+                    };
+                    if let Some(list) = svg_idx.svg_smil_by_ptr.get(&info.elem_ptr) {
+                        apply_smil_class(list, &mut info);
+                    }
+                    if let Some(ref eid) = info.id.clone() {
+                        if let Some(list) = svg_idx.svg_smil_by_id.get(eid) {
+                            apply_smil_class(list, &mut info);
+                        }
+                    }
+                }
                 info.custom_props = inherited_cp;
                 elem_stack.push(info);
             }
@@ -21348,7 +21746,8 @@ fn render_dom_node_plain_ex(
             let pushed_stack = !svg_idx.stylesheet_rules.is_empty()
                 || svg_idx.has_any_container
                 || svg_idx.has_any_structural_pseudo
-                || !svg_idx.registered_properties.is_empty();
+                || !svg_idx.registered_properties.is_empty()
+                || svg_idx.has_svg_smil;
             if pushed_stack {
                 let inherited_cp =
                     inherit_custom_props(elem_stack.last(), &svg_idx.registered_properties);
@@ -21359,6 +21758,32 @@ fn render_dom_node_plain_ex(
                     &attrs_ref,
                     sibling_meta,
                 );
+                if ns == DomNs::Svg && svg_idx.has_svg_smil {
+                    let apply_smil_class = |list: &[(String, String)], em: &mut ElemMatchInfo| {
+                        for (k, v) in list {
+                            if k == "class" {
+                                for tok in v.split_whitespace() {
+                                    if !em.classes.iter().any(|c| c == tok) {
+                                        em.classes.push(tok.to_owned());
+                                    }
+                                }
+                                if let Some((_, cv)) = em.attrs.iter_mut().find(|(ak, _)| ak == "class") {
+                                    *cv = v.clone();
+                                } else {
+                                    em.attrs.push(("class".to_owned(), v.clone()));
+                                }
+                            }
+                        }
+                    };
+                    if let Some(list) = svg_idx.svg_smil_by_ptr.get(&info.elem_ptr) {
+                        apply_smil_class(list, &mut info);
+                    }
+                    if let Some(ref eid) = info.id.clone() {
+                        if let Some(list) = svg_idx.svg_smil_by_id.get(eid) {
+                            apply_smil_class(list, &mut info);
+                        }
+                    }
+                }
                 info.custom_props = inherited_cp;
                 elem_stack.push(info);
             }
