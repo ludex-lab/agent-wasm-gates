@@ -459,6 +459,7 @@ struct ParsedHtmlTag<'a> {
     tag_name: &'a str,
     is_end_tag: bool,
     end: usize,
+    raw_tag: &'a str,
     first_style: Option<&'a str>,
     first_hidden: Option<&'a str>,
     first_slot: Option<&'a str>,
@@ -469,6 +470,80 @@ struct ParsedHtmlTag<'a> {
     first_type: Option<&'a str>,
     has_shadowrootmode: bool,
     has_open: bool,
+}
+
+/// On-demand attribute extractor for `ParsedHtmlTag.raw_tag` (used only when CSS `attr(...)` is evaluated in Pass 1).
+fn extract_raw_tag_attrs(raw_tag: &str) -> Vec<(String, String)> {
+    let bytes = raw_tag.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' {
+        return Vec::new();
+    }
+    let mut i = 1usize;
+    if bytes[i] == b'/' {
+        return Vec::new();
+    }
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && bytes[i] != b'/'
+        && bytes[i] != b'>'
+    {
+        i += 1;
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let astart = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let aname = raw_tag[astart..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut aval = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                aval = decode_html_entities(&raw_tag[vs..i]);
+                i += 1;
+            } else if bytes[i] != b'>' {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                aval = decode_html_entities(&raw_tag[vs..i]);
+            }
+        }
+        if !aname.is_empty() && !out.iter().any(|(k, _)| k == &aname) {
+            out.push((aname, aval));
+        }
+    }
+    out
 }
 
 /// WHATWG HTML5 §13.2.5.8–§13.2.5.40 tag & attribute tokenizer starting at `<` (`start`).
@@ -528,6 +603,7 @@ fn scan_html_tag(s: &str, start: usize) -> Option<ParsedHtmlTag<'_>> {
                 tag_name,
                 is_end_tag,
                 end: i + 1,
+                raw_tag: &s[start..i + 1],
                 first_style,
                 first_hidden,
                 first_slot,
@@ -6557,6 +6633,7 @@ struct ElemMatchInfo {
     elem_ptr: usize,
     node: Handle,
     parent_node: Option<Handle>,
+    ns_kind: DomNs,
     tag_low: String,
     id: Option<String>,
     classes: Vec<String>,
@@ -6606,10 +6683,27 @@ struct CssDeclEntry {
     important: bool,
 }
 
+/// Per-stylesheet `@namespace` table (CSS Namespaces L3 — Round 61 X2400/X2401/X2402).
+#[derive(Clone, Debug, Default)]
+struct CssNamespaces {
+    default_ns: Option<DomNs>,
+    prefixes: HashMap<String, DomNs>,
+}
+
+/// CSS Custom Function (`@function --name([params]) { result: ... }` — Round 61 X2372-X2375/X2408/X2409).
+#[derive(Clone, Debug)]
+struct CssCustomFunction {
+    params: Vec<(String, Option<String>)>,
+    locals: Vec<(String, String)>,
+    result_expr: String,
+}
+
 #[derive(Clone, Debug)]
 struct CssStyleRule {
     /// Sequence of `(combinator_from_prev, simple_compound_selector)` evaluated right-to-left.
     parts: Vec<(Option<SelCombinator>, String)>,
+    /// Optional per-stylesheet `@namespace` bindings for this rule (None when stylesheet has no `@namespace`).
+    namespaces: Option<std::rc::Rc<CssNamespaces>>,
     /// Optional `@scope` root & optional `to (<limit>)` upper/lower boundaries (X533).
     scope_root: Option<ScopeRoot>,
     scope_limit: Option<Vec<(Option<SelCombinator>, String)>>,
@@ -8177,11 +8271,11 @@ fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String>
     None
 }
 
-/// Evaluates the body of a CSS `@container style(...)` expression against `anc.custom_props`
-/// (exact token-normalized equality, `var()` substitution, registered `@property` computed-value canonicalization, empty `--x: ;` boolean matching).
-fn eval_container_style_expr(
+/// Evaluates a CSS `style(...)` query expression against `custom_props` and `reg_props`
+/// (shared by `@container style(...)` and `if(style(...): ...)` — Round 61 X2368/X2369).
+fn eval_style_query_expr(
     expr: &str,
-    anc: &ElemMatchInfo,
+    custom_props: &HashMap<String, String>,
     reg_props: &HashMap<String, RegisteredCssProperty>,
 ) -> bool {
     let s = strip_outer_balanced_parens(expr);
@@ -8190,13 +8284,13 @@ fn eval_container_style_expr(
     }
     let s_low = s.to_ascii_lowercase();
     if s_low.starts_with("not ") || s_low.starts_with("not(") {
-        return !eval_container_style_expr(s[3..].trim(), anc, reg_props);
+        return !eval_style_query_expr(s[3..].trim(), custom_props, reg_props);
     }
     if let Some(ors) = split_top_level_kw_ci(s, " or ") {
-        return ors.iter().any(|p| eval_container_style_expr(p, anc, reg_props));
+        return ors.iter().any(|p| eval_style_query_expr(p, custom_props, reg_props));
     }
     if let Some(ands) = split_top_level_kw_ci(s, " and ") {
-        return ands.iter().all(|p| eval_container_style_expr(p, anc, reg_props));
+        return ands.iter().all(|p| eval_style_query_expr(p, custom_props, reg_props));
     }
     if let Some((lhs, rhs)) = s.split_once(':') {
         let prop = unescape_css_ident(lhs.trim());
@@ -8206,13 +8300,13 @@ fn eval_container_style_expr(
         let expected_raw = unescape_css_ident(rhs.trim()).trim().to_owned();
         if expected_raw.eq_ignore_ascii_case("initial") {
             return if let Some(iv) = reg_props.get(&prop).and_then(|r| r.initial_value.as_ref()) {
-                anc.custom_props.get(&prop).is_some_and(|a| a == iv)
+                custom_props.get(&prop).is_some_and(|a| a == iv)
             } else {
-                !anc.custom_props.contains_key(&prop)
+                !custom_props.contains_key(&prop)
             };
         }
         let mut vis = Vec::new();
-        let Some(expected_res) = resolve_custom_prop_vars(&expected_raw, &anc.custom_props, &mut vis, 0) else {
+        let Some(expected_res) = resolve_custom_prop_vars(&expected_raw, custom_props, &mut vis, 0) else {
             return false;
         };
         let expected = if let Some(reg) = reg_props.get(&prop) {
@@ -8223,7 +8317,7 @@ fn eval_container_style_expr(
         } else {
             expected_res
         };
-        anc.custom_props
+        custom_props
             .get(&prop)
             .is_some_and(|actual| actual == &expected)
     } else {
@@ -8232,7 +8326,764 @@ fn eval_container_style_expr(
             return false;
         }
         // In CSS Containment 3 (X913), `--x: ;` (empty whitespace value) IS a set custom property!
-        anc.custom_props.contains_key(&prop)
+        custom_props.contains_key(&prop)
+    }
+}
+
+/// Evaluates the body of a CSS `@container style(...)` expression against `anc.custom_props`
+/// (exact token-normalized equality, `var()` substitution, registered `@property` computed-value canonicalization, empty `--x: ;` boolean matching).
+fn eval_container_style_expr(
+    expr: &str,
+    anc: &ElemMatchInfo,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+) -> bool {
+    eval_style_query_expr(expr, &anc.custom_props, reg_props)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CssFuncEval {
+    Value(String),
+    Iacvt,
+    Unknown,
+}
+
+/// Returns true iff `raw` invokes any CSS value-computing function (`var()`, `if()`, `attr()`, `--fn()`, or other dynamic func).
+fn has_css_value_func(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("var(") || low.contains("if(") || low.contains("attr(") || css_val_has_dynamic_func(&low) {
+        return true;
+    }
+    // Check for custom CSS function call `--ident(`
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 2;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'-'
+                    || bytes[j] == b'_'
+                    || !bytes[j].is_ascii())
+            {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Evaluates an `if(...)` condition (`media(...)`, `supports(...)`, `style(...)`, `not`/`and`/`or`, parens).
+/// Returns `Some(bool)` when fully evaluable, or `None` for unmodeled/unknown query types (fail-closed!).
+fn eval_css_if_condition(
+    cond: &str,
+    props: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+) -> Option<bool> {
+    let s = strip_outer_balanced_parens(cond).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s_low = s.to_ascii_lowercase();
+    if s_low.starts_with("not ") || s_low.starts_with("not(") {
+        return eval_css_if_condition(s[3..].trim(), props, reg_props).map(|b| !b);
+    }
+    if let Some(ors) = split_top_level_kw_ci(s, " or ") {
+        let mut any_true = false;
+        let mut saw_unknown = false;
+        for part in ors {
+            match eval_css_if_condition(&part, props, reg_props) {
+                Some(true) => any_true = true,
+                Some(false) => {}
+                None => saw_unknown = true,
+            }
+        }
+        return if any_true {
+            Some(true)
+        } else if saw_unknown {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    if let Some(ands) = split_top_level_kw_ci(s, " and ") {
+        let mut all_true = true;
+        let mut saw_unknown = false;
+        for part in ands {
+            match eval_css_if_condition(&part, props, reg_props) {
+                Some(true) => {}
+                Some(false) => all_true = false,
+                None => saw_unknown = true,
+            }
+        }
+        return if !all_true {
+            Some(false)
+        } else if saw_unknown {
+            None
+        } else {
+            Some(true)
+        };
+    }
+    if s.ends_with(')') {
+        if let Some(inner) = s_low.strip_prefix("media(").map(|_| &s[6..s.len() - 1]) {
+            let mt = inner.trim();
+            if mt.is_empty() {
+                return Some(false);
+            }
+            let ml = mt.to_ascii_lowercase();
+            // `if(media(width > 0px): ...)` omits outer parens around media feature expressions!
+            let wrapped = if ml.starts_with('(')
+                || ml.starts_with("all")
+                || ml.starts_with("screen")
+                || ml.starts_with("print")
+                || ml.starts_with("only ")
+                || ml.starts_with("not ")
+                || ml.starts_with("not(")
+            {
+                mt.to_owned()
+            } else {
+                format!("({mt})")
+            };
+            return Some(eval_media_query_list(&wrapped));
+        }
+        if let Some(inner) = s_low.strip_prefix("supports(").map(|_| &s[9..s.len() - 1]) {
+            let st = inner.trim();
+            if st.is_empty() {
+                return Some(false);
+            }
+            return Some(eval_supports_condition(st));
+        }
+        if let Some(inner) = s_low.strip_prefix("style(").map(|_| &s[6..s.len() - 1]) {
+            return Some(eval_style_query_expr(inner, props, reg_props));
+        }
+    }
+    None
+}
+
+/// Evaluates CSS `attr(<name> [type(<syntax>) | <unit>] [, <fallback>])` (CSS Values 5 — Round 61 X2376/X2377/X2411).
+fn eval_css_attr_func(
+    inner: &str,
+    props: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
+    depth: usize,
+) -> CssFuncEval {
+    // Split on first top-level comma into `(head, fallback_opt)`
+    let mut comma_pos = None;
+    let mut pd = 0usize;
+    let mut quote: Option<u8> = None;
+    for (idx, b) in inner.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b',' if pd == 0 => {
+                comma_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (head_raw, fallback_opt) = match comma_pos {
+        Some(cp) => (inner[..cp].trim(), Some(inner[cp + 1..].trim())),
+        None => (inner.trim(), None),
+    };
+    if head_raw.is_empty() {
+        return CssFuncEval::Unknown;
+    }
+    // Extract attribute name (first token) and optional type/unit spec
+    let mut name_end = 0usize;
+    for (idx, ch) in head_raw.char_indices() {
+        if ch.is_ascii_whitespace() {
+            break;
+        }
+        name_end = idx + ch.len_utf8();
+    }
+    let attr_name = unescape_css_ident(&head_raw[..name_end]).to_ascii_lowercase();
+    if attr_name.is_empty() {
+        return CssFuncEval::Unknown;
+    }
+    let type_spec = head_raw[name_end..].trim();
+    let type_low = type_spec.to_ascii_lowercase();
+    let fallback_eval = || match fallback_opt {
+        Some(fb) => resolve_css_value_functions(fb, props, reg_props, attrs, funcs, depth + 1),
+        None => CssFuncEval::Iacvt,
+    };
+    let Some((_, raw_val)) = attrs.iter().find(|(k, _)| k == &attr_name) else {
+        return fallback_eval();
+    };
+    let val = raw_val.trim();
+    if type_low.is_empty() || type_low == "string" || type_low == "type(<string>)" {
+        // Legacy/string `attr()` produces a CSS `<string>` token (not a keyword), so for keyword properties it is IACVT.
+        return CssFuncEval::Value(format!("\"{}\"", val.replace('\\', "\\\\").replace('"', "\\\"")));
+    }
+    if type_low == "raw-string" || type_low == "type(*)" {
+        return if val.is_empty() {
+            fallback_eval()
+        } else {
+            CssFuncEval::Value(val.to_owned())
+        };
+    }
+    if let Some(t_inner) = type_low.strip_prefix("type(").and_then(|s| s.strip_suffix(')')) {
+        let ti = t_inner.trim();
+        if ti == "<custom-ident>" || ti == "<ident>" {
+            if val.is_empty()
+                || val.split_whitespace().count() != 1
+                || !is_valid_css_ident_token(val)
+            {
+                return fallback_eval();
+            }
+            return CssFuncEval::Value(val.to_owned());
+        }
+        if let Some(canon) = canonicalize_registered_prop_value(ti, val) {
+            return CssFuncEval::Value(canon);
+        }
+        return fallback_eval();
+    }
+    // Unit syntax like `attr(data-w px)` or `attr(data-pct %)`
+    if matches!(
+        type_low.as_str(),
+        "px" | "em" | "rem" | "%" | "vw" | "vh" | "ch" | "ex" | "pt" | "cm" | "mm" | "in" | "deg" | "rad" | "turn" | "s" | "ms"
+    ) {
+        if val.parse::<f64>().is_ok() {
+            return CssFuncEval::Value(format!("{val}{type_low}"));
+        }
+        return fallback_eval();
+    }
+    CssFuncEval::Unknown
+}
+
+/// Evaluates CSS `var()`, `if()`, `attr()`, and custom `@function --fn()` calls in a property value.
+/// Shared by BOTH document rules and shadow rules so both sides enforce the exact same policy (Round 61 Policy #1):
+/// - Evaluable `var()` / `if()` / `attr()` / `@function` resolve to their exact computed value.
+/// - Spec-guaranteed-invalid outcomes (`if()` no match & no `else`, undefined `--fn()`, missing `attr()` w/o fallback,
+///   missing `var()` w/o fallback) return `CssFuncEval::Iacvt`.
+/// - Unmodeled/unknown dynamic constructs return `CssFuncEval::Unknown` (fail-closed HIDDEN on both sides!).
+fn resolve_css_value_functions(
+    raw: &str,
+    props: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
+    depth: usize,
+) -> CssFuncEval {
+    if depth > 12 {
+        return CssFuncEval::Iacvt;
+    }
+    if !has_css_value_func(raw) {
+        return CssFuncEval::Value(raw.trim().to_owned());
+    }
+    let bytes = raw.as_bytes();
+    let low = raw.to_ascii_lowercase();
+    let low_bytes = low.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    let find_matching_paren = |open_idx: usize| -> Option<usize> {
+        let mut j = open_idx + 1;
+        let mut d = 1usize;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() && d > 0 {
+            let c = bytes[j];
+            if let Some(q) = quote {
+                if c == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                j += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' => d += 1,
+                b')' => d -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if d == 0 { Some(j) } else { None }
+    };
+
+    while i < bytes.len() {
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+
+        if !prev_is_ident && low_bytes[i..].starts_with(b"var(") {
+            let Some(end) = find_matching_paren(i + 3) else {
+                return CssFuncEval::Unknown;
+            };
+            let call_slice = &raw[i..end];
+            let mut vis = Vec::new();
+            match resolve_custom_prop_vars(call_slice, props, &mut vis, 0) {
+                Some(rv) => match resolve_css_value_functions(&rv, props, reg_props, attrs, funcs, depth + 1) {
+                    CssFuncEval::Value(v) => out.push_str(&v),
+                    other => return other,
+                },
+                None => return CssFuncEval::Iacvt,
+            }
+            i = end;
+            continue;
+        }
+
+        if !prev_is_ident && low_bytes[i..].starts_with(b"if(") {
+            let Some(end) = find_matching_paren(i + 2) else {
+                return CssFuncEval::Unknown;
+            };
+            let inner = &raw[i + 3..end - 1];
+            // Split top-level branches by `;`
+            let mut branches: Vec<&str> = Vec::new();
+            let mut bstart = 0usize;
+            let mut pd = 0usize;
+            let mut quote: Option<u8> = None;
+            for (idx, b) in inner.bytes().enumerate() {
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'(' => pd += 1,
+                    b')' => pd = pd.saturating_sub(1),
+                    b';' if pd == 0 => {
+                        branches.push(inner[bstart..idx].trim());
+                        bstart = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            branches.push(inner[bstart..].trim());
+            let mut matched_val: Option<&str> = None;
+            let mut saw_unknown_branch = false;
+            for br in branches {
+                if br.is_empty() {
+                    continue;
+                }
+                // Split branch on first top-level `:`
+                let mut colon = None;
+                let mut cpd = 0usize;
+                let mut cq: Option<u8> = None;
+                for (idx, b) in br.bytes().enumerate() {
+                    if let Some(q) = cq {
+                        if b == q {
+                            cq = None;
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'"' | b'\'' => cq = Some(b),
+                        b'(' => cpd += 1,
+                        b')' => cpd = cpd.saturating_sub(1),
+                        b':' if cpd == 0 => {
+                            colon = Some(idx);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(cp) = colon else {
+                    return CssFuncEval::Unknown;
+                };
+                let cond_raw = br[..cp].trim();
+                let val_raw = br[cp + 1..].trim();
+                if cond_raw.eq_ignore_ascii_case("else") {
+                    matched_val = Some(val_raw);
+                    break;
+                }
+                match eval_css_if_condition(cond_raw, props, reg_props) {
+                    Some(true) => {
+                        matched_val = Some(val_raw);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        saw_unknown_branch = true;
+                        break;
+                    }
+                }
+            }
+            if saw_unknown_branch {
+                return CssFuncEval::Unknown;
+            }
+            let Some(chosen) = matched_val else {
+                return CssFuncEval::Iacvt;
+            };
+            match resolve_css_value_functions(chosen, props, reg_props, attrs, funcs, depth + 1) {
+                CssFuncEval::Value(v) => out.push_str(&v),
+                other => return other,
+            }
+            i = end;
+            continue;
+        }
+
+        if !prev_is_ident && low_bytes[i..].starts_with(b"attr(") {
+            let Some(end) = find_matching_paren(i + 4) else {
+                return CssFuncEval::Unknown;
+            };
+            let inner = &raw[i + 5..end - 1];
+            match eval_css_attr_func(inner, props, reg_props, attrs, funcs, depth + 1) {
+                CssFuncEval::Value(v) => out.push_str(&v),
+                other => return other,
+            }
+            i = end;
+            continue;
+        }
+
+        // Custom CSS `@function` call: `--name(args...)`
+        if !prev_is_ident && i + 3 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            let mut j = i + 2;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'-'
+                    || bytes[j] == b'_'
+                    || !bytes[j].is_ascii())
+            {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b'(' {
+                let Some(end) = find_matching_paren(j) else {
+                    return CssFuncEval::Unknown;
+                };
+                let fn_name = unescape_css_ident(&raw[i..j]);
+                let Some(fdef) = funcs.get(&fn_name) else {
+                    // CSS Functions & Mixins L1 (Round 61 X2375, X2409): calling an undefined
+                    // custom `--fn()` is guaranteed-invalid (IACVT), NOT a hidden value!
+                    return CssFuncEval::Iacvt;
+                };
+                let args_inner = raw[j + 1..end - 1].trim();
+                let raw_args: Vec<&str> = if args_inner.is_empty() {
+                    Vec::new()
+                } else {
+                    split_top_level_commas(args_inner)
+                        .into_iter()
+                        .map(str::trim)
+                        .collect()
+                };
+                if raw_args.len() > fdef.params.len() {
+                    return CssFuncEval::Iacvt;
+                }
+                let mut fn_props = props.clone();
+                for (pidx, (pname, pdefault)) in fdef.params.iter().enumerate() {
+                    let arg_val = if let Some(a_raw) = raw_args.get(pidx) {
+                        match resolve_css_value_functions(a_raw, props, reg_props, attrs, funcs, depth + 1) {
+                            CssFuncEval::Value(v) => v,
+                            other => return other,
+                        }
+                    } else if let Some(def) = pdefault {
+                        match resolve_css_value_functions(def, props, reg_props, attrs, funcs, depth + 1) {
+                            CssFuncEval::Value(v) => v,
+                            other => return other,
+                        }
+                    } else {
+                        return CssFuncEval::Iacvt;
+                    };
+                    fn_props.insert(pname.clone(), arg_val);
+                }
+                for (lk, lv) in &fdef.locals {
+                    if let CssFuncEval::Value(rv) =
+                        resolve_css_value_functions(lv, &fn_props, reg_props, attrs, funcs, depth + 1)
+                    {
+                        fn_props.insert(lk.clone(), rv);
+                    }
+                }
+                match resolve_css_value_functions(
+                    &fdef.result_expr,
+                    &fn_props,
+                    reg_props,
+                    attrs,
+                    funcs,
+                    depth + 1,
+                ) {
+                    CssFuncEval::Value(v) => out.push_str(&v),
+                    other => return other,
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if css_val_has_dynamic_func(&normalized.to_ascii_lowercase()) {
+        CssFuncEval::Unknown
+    } else {
+        CssFuncEval::Value(normalized)
+    }
+}
+
+/// Parses `@namespace [prefix] ("uri" | url(...));` into `out` (CSS Namespaces L3 — Round 61 X2400-X2402).
+fn parse_namespace_stmt(stmt: &str, out: &mut CssNamespaces) {
+    let rest = stmt["@namespace".len()..].trim();
+    if rest.is_empty() {
+        return;
+    }
+    let parse_uri = |s: &str| -> Option<String> {
+        let t = s.trim();
+        let tl = t.to_ascii_lowercase();
+        if let Some(inner) = tl.strip_prefix("url(").and_then(|_| t[4..].strip_suffix(')')) {
+            let u = inner.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            Some(u.to_owned())
+        } else if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+            || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+        {
+            Some(t[1..t.len() - 1].trim().to_owned())
+        } else {
+            None
+        }
+    };
+    let uri_to_ns = |u: &str| -> DomNs {
+        match u {
+            "http://www.w3.org/1999/xhtml" => DomNs::Html,
+            "http://www.w3.org/2000/svg" => DomNs::Svg,
+            "http://www.w3.org/1998/Math/MathML" => DomNs::MathMl,
+            _ => DomNs::Other,
+        }
+    };
+    if let Some(uri) = parse_uri(rest) {
+        out.default_ns = Some(uri_to_ns(&uri));
+        return;
+    }
+    // Prefixed form: `@namespace h url(...);` or `@namespace h "...";`
+    if let Some(ws) = rest.find(|c: char| c.is_ascii_whitespace()) {
+        let pfx = unescape_css_ident(rest[..ws].trim());
+        let uri_part = rest[ws..].trim();
+        if !pfx.is_empty() {
+            if let Some(uri) = parse_uri(uri_part) {
+                out.prefixes.insert(pfx, uri_to_ns(&uri));
+            }
+        }
+    }
+}
+
+/// Parses `@function --name([params]) { ... result: <expr>; }` across a stylesheet (Round 61 X2372-X2375/X2408/X2409).
+fn collect_css_functions(css: &str, out: &mut HashMap<String, CssCustomFunction>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let b = css.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut pd = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = Some(c);
+            } else if c == b'(' {
+                pd += 1;
+            } else if c == b')' {
+                pd = pd.saturating_sub(1);
+            } else if pd == 0 && (c == b'{' || c == b';') {
+                break;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b';' {
+            let stmt = css[start..i].trim();
+            if stmt.to_ascii_lowercase().starts_with("@import") {
+                if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
+                    if media_ok {
+                        collect_css_functions(&strip_css_comments(&imported), out, depth + 1);
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let prelude = css[start..i].trim();
+        let close = find_matching_brace_or_eof(css, i);
+        let body = &css[i + 1..close];
+        let prel_low = prelude.to_ascii_lowercase();
+        if prel_low.starts_with("@function")
+            && matches!(prelude.as_bytes().get(9), Some(b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            let rest = prelude[9..].trim();
+            if let Some(lp) = rest.find('(') {
+                let fn_name = unescape_css_ident(rest[..lp].trim());
+                if fn_name.starts_with("--") {
+                    // Find matching `)` of parameter list
+                    let rb = rest.as_bytes();
+                    let mut ri = lp + 1;
+                    let mut rd = 1usize;
+                    while ri < rb.len() && rd > 0 {
+                        if rb[ri] == b'(' {
+                            rd += 1;
+                        } else if rb[ri] == b')' {
+                            rd -= 1;
+                        }
+                        ri += 1;
+                    }
+                    if rd == 0 {
+                        let params_raw = rest[lp + 1..ri - 1].trim();
+                        let mut params: Vec<(String, Option<String>)> = Vec::new();
+                        let mut params_ok = true;
+                        if !params_raw.is_empty() {
+                            for p_item in split_top_level_commas(params_raw) {
+                                let pt = p_item.trim();
+                                let (head, def_opt) = match pt.split_once(':') {
+                                    Some((l, r)) => (l.trim(), Some(r.trim().to_owned())),
+                                    None => (pt, None),
+                                };
+                                let pname_tok = head.split_whitespace().next().unwrap_or("");
+                                let pname = unescape_css_ident(pname_tok);
+                                if !pname.starts_with("--") {
+                                    params_ok = false;
+                                    break;
+                                }
+                                params.push((pname, def_opt));
+                            }
+                        }
+                        if params_ok {
+                            let mut locals: Vec<(String, String)> = Vec::new();
+                            let mut result_expr: Option<String> = None;
+                            fn collect_fn_body(
+                                bsrc: &str,
+                                locals: &mut Vec<(String, String)>,
+                                result_expr: &mut Option<String>,
+                                depth: usize,
+                            ) {
+                                if depth > 4 {
+                                    return;
+                                }
+                                let bb = bsrc.as_bytes();
+                                let mut bi = 0usize;
+                                while bi < bb.len() {
+                                    while bi < bb.len() && bb[bi].is_ascii_whitespace() {
+                                        bi += 1;
+                                    }
+                                    if bi >= bb.len() {
+                                        break;
+                                    }
+                                    let bs = bi;
+                                    let mut bpd = 0usize;
+                                    let mut bq: Option<u8> = None;
+                                    while bi < bb.len() {
+                                        let c = bb[bi];
+                                        if let Some(q) = bq {
+                                            if c == b'\\' && bi + 1 < bb.len() {
+                                                bi += 2;
+                                                continue;
+                                            }
+                                            if c == q {
+                                                bq = None;
+                                            }
+                                            bi += 1;
+                                            continue;
+                                        }
+                                        match c {
+                                            b'"' | b'\'' => bq = Some(c),
+                                            b'(' => bpd += 1,
+                                            b')' => bpd = bpd.saturating_sub(1),
+                                            b'{' | b';' if bpd == 0 => break,
+                                            _ => {}
+                                        }
+                                        bi += 1;
+                                    }
+                                    if bi >= bb.len() || bb[bi] == b';' {
+                                        let decl = bsrc[bs..bi].trim();
+                                        if let Some((k, v)) = decl.split_once(':') {
+                                            let kt = unescape_css_ident(k.trim());
+                                            let vt = v.trim();
+                                            if kt.eq_ignore_ascii_case("result") {
+                                                *result_expr = Some(vt.to_owned());
+                                            } else if kt.starts_with("--") {
+                                                locals.push((kt, vt.to_owned()));
+                                            }
+                                        }
+                                        bi += 1;
+                                        continue;
+                                    }
+                                    let sub_prel = bsrc[bs..bi].trim();
+                                    let sub_close = find_matching_brace_or_eof(bsrc, bi);
+                                    let sub_body = &bsrc[bi + 1..sub_close];
+                                    let sub_low = sub_prel.to_ascii_lowercase();
+                                    if sub_low.starts_with("@media")
+                                        && eval_media_query_list(sub_prel[6..].trim())
+                                    {
+                                        collect_fn_body(sub_body, locals, result_expr, depth + 1);
+                                    } else if sub_low.starts_with("@supports")
+                                        && eval_supports_condition(sub_prel[9..].trim())
+                                    {
+                                        collect_fn_body(sub_body, locals, result_expr, depth + 1);
+                                    }
+                                    bi = sub_close.saturating_add(1);
+                                }
+                            }
+                            collect_fn_body(body, &mut locals, &mut result_expr, 0);
+                            if let Some(res) = result_expr {
+                                out.insert(
+                                    fn_name,
+                                    CssCustomFunction {
+                                        params,
+                                        locals,
+                                        result_expr: res,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if prel_low.starts_with("@media") {
+            if eval_media_query_list(prelude["@media".len()..].trim()) {
+                collect_css_functions(body, out, depth + 1);
+            }
+        } else if prel_low.starts_with("@supports") {
+            if eval_supports_condition(prelude["@supports".len()..].trim()) {
+                collect_css_functions(body, out, depth + 1);
+            }
+        } else if prel_low.starts_with("@layer") {
+            collect_css_functions(body, out, depth + 1);
+        }
+        i = close.saturating_add(1);
     }
 }
 
@@ -8385,6 +9236,7 @@ fn is_known_css_at_rule(low: &str) -> bool {
             | "@font-face"
             | "@page"
             | "@property"
+            | "@function"
             | "@counter-style"
             | "@namespace"
             | "@starting-style"
@@ -8785,6 +9637,13 @@ fn compute_compound_specificity(sel: &str) -> (u32, u32, u32) {
         let ch = bytes[i];
         if ch == b'*' {
             i += 1;
+            if i < bytes.len() && bytes[i] == b'|' {
+                // `*|span` or `*|*` — skip namespace prefix; following local name determines tag specificity
+                i += 1;
+            }
+        } else if ch == b'|' {
+            // `|span` or `|*`
+            i += 1;
         } else if ch == b'#' {
             a += 1;
             i += 1;
@@ -8874,13 +9733,17 @@ fn compute_compound_specificity(sel: &str) -> (u32, u32, u32) {
                 }
             }
         } else {
-            c += 1;
+            let st = i;
             while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else {
                     i += 1;
                 }
+            }
+            let tok = &s[st..i];
+            if !tok.ends_with("|*") {
+                c += 1;
             }
         }
     }
@@ -9244,9 +10107,11 @@ fn parse_scope_prelude(
 /// `@scope`, EOF auto-close, and CSS nesting `&`) and records ALL hiding-relevant declarations
 /// with full cascade metadata (`layer_order`, `specificity`, `source_order`).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn flush_parsed_rule_decls(
     top_decls: &mut String,
     parent_sel: Option<&str>,
+    namespaces: Option<&std::rc::Rc<CssNamespaces>>,
     scope_root: Option<&ScopeRoot>,
     scope_limit: Option<&Vec<(Option<SelCombinator>, String)>>,
     container_queries: &[ContainerQuery],
@@ -9299,6 +10164,7 @@ fn flush_parsed_rule_decls(
         if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 2048 {
             out_rules.push(CssStyleRule {
                 parts,
+                namespaces: namespaces.cloned(),
                 scope_root: scope_root.cloned(),
                 scope_limit: scope_limit.cloned(),
                 container_queries: container_queries.to_vec(),
@@ -9314,10 +10180,12 @@ fn flush_parsed_rule_decls(
     top_decls.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_stylesheet_rules(
     css: &str,
     style_parent_ptr: Option<usize>,
     parent_sel: Option<&str>,
+    inherited_ns: Option<&std::rc::Rc<CssNamespaces>>,
     scope_root: Option<&ScopeRoot>,
     scope_limit: Option<&Vec<(Option<SelCombinator>, String)>>,
     container_queries: &[ContainerQuery],
@@ -9341,6 +10209,9 @@ fn parse_stylesheet_rules(
         || current_layer.is_some()
         || scope_root.is_some()
         || !container_queries.is_empty();
+    let mut saw_non_ns_rule = saw_non_import_rule;
+    let mut local_ns: Option<CssNamespaces> = None;
+    let mut active_ns: Option<std::rc::Rc<CssNamespaces>> = inherited_ns.cloned();
 
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -9401,6 +10272,15 @@ fn parse_stylesheet_rules(
                         register_layer_name(layer_names, &full);
                     }
                 }
+            } else if stmt_low.starts_with("@namespace")
+                && matches!(stmt.as_bytes().get(10), Some(b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                saw_non_import_rule = true;
+                if !saw_non_ns_rule {
+                    let ns_mut = local_ns.get_or_insert_with(CssNamespaces::default);
+                    parse_namespace_stmt(stmt, ns_mut);
+                    active_ns = Some(std::rc::Rc::new(ns_mut.clone()));
+                }
             } else if stmt_low.starts_with("@import") {
                 // CSS Cascade 5 §3 (X723, X797, X1105): `@import` MUST precede all valid non-`@charset`/`@layer`-statement rules!
                 // Propagate `layer(name)` / anonymous `layer` so unlayered `revert-layer` preserves imported layered hiding (X1105).
@@ -9431,6 +10311,7 @@ fn parse_stylesheet_rules(
                                 &clean,
                                 style_parent_ptr,
                                 parent_sel,
+                                None,
                                 scope_root,
                                 scope_limit,
                                 container_queries,
@@ -9448,10 +10329,12 @@ fn parse_stylesheet_rules(
                 }
             } else if parent_sel.is_some() && !stmt.starts_with('@') {
                 saw_non_import_rule = true;
+                saw_non_ns_rule = true;
                 top_decls.push_str(stmt);
                 top_decls.push(';');
             } else if !stmt.starts_with('@') || is_known_css_at_rule(&stmt_low) {
                 saw_non_import_rule = true;
+                saw_non_ns_rule = true;
             }
             i += 1;
             continue;
@@ -9463,15 +10346,17 @@ fn parse_stylesheet_rules(
         let prel_low = prelude.to_ascii_lowercase();
         if !prelude.starts_with('@') || is_known_css_at_rule(&prel_low) {
             saw_non_import_rule = true;
+            saw_non_ns_rule = true;
         }
 
-        if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
+        if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") || prel_low.starts_with("@function") {
             // Indexed in pass 1
         } else if prel_low.starts_with("@media") {
             if parent_sel.is_some() && !top_decls.trim().is_empty() {
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9489,6 +10374,7 @@ fn parse_stylesheet_rules(
                     body,
                     style_parent_ptr,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9507,6 +10393,7 @@ fn parse_stylesheet_rules(
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9524,6 +10411,7 @@ fn parse_stylesheet_rules(
                     body,
                     style_parent_ptr,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9542,6 +10430,7 @@ fn parse_stylesheet_rules(
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9561,6 +10450,7 @@ fn parse_stylesheet_rules(
                     body,
                     style_parent_ptr,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     &next_cqs,
@@ -9579,6 +10469,7 @@ fn parse_stylesheet_rules(
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9611,6 +10502,7 @@ fn parse_stylesheet_rules(
                 body,
                 style_parent_ptr,
                 parent_sel,
+                active_ns.as_ref(),
                 scope_root,
                 scope_limit,
                 container_queries,
@@ -9628,6 +10520,7 @@ fn parse_stylesheet_rules(
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9644,6 +10537,7 @@ fn parse_stylesheet_rules(
                 body,
                 style_parent_ptr,
                 parent_sel,
+                active_ns.as_ref(),
                 new_root.as_ref().or(scope_root),
                 new_limit.as_ref().or(scope_limit),
                 container_queries,
@@ -9663,6 +10557,7 @@ fn parse_stylesheet_rules(
                 flush_parsed_rule_decls(
                     &mut top_decls,
                     parent_sel,
+                    active_ns.as_ref(),
                     scope_root,
                     scope_limit,
                     container_queries,
@@ -9712,6 +10607,7 @@ fn parse_stylesheet_rules(
                         body,
                         style_parent_ptr,
                         Some(&resolved),
+                        active_ns.as_ref(),
                         scope_root,
                         scope_limit,
                         container_queries,
@@ -9734,6 +10630,7 @@ fn parse_stylesheet_rules(
     flush_parsed_rule_decls(
         &mut top_decls,
         parent_sel,
+        active_ns.as_ref(),
         scope_root,
         scope_limit,
         container_queries,
@@ -10726,6 +11623,46 @@ fn collect_element_siblings_info(parent: &Handle) -> Vec<ElemMatchInfo> {
     out
 }
 
+/// WHATWG HTML §4.10.16 (`<fieldset disabled>` + first `<legend>` child exception) & `<optgroup disabled>`
+/// disabled-state evaluation for `:disabled` / `:enabled` (Round 61 X2380/X2381).
+fn is_elem_disabled_in_stack(stack: &[ElemMatchInfo], elem_idx: usize) -> bool {
+    let elem = &stack[elem_idx];
+    if elem.attrs.iter().any(|(k, _)| k == "disabled") {
+        return true;
+    }
+    if elem.tag_low == "option"
+        && elem_idx > 0
+        && stack[elem_idx - 1].tag_low == "optgroup"
+        && stack[elem_idx - 1].attrs.iter().any(|(k, _)| k == "disabled")
+    {
+        return true;
+    }
+    if matches!(
+        elem.tag_low.as_str(),
+        "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
+    ) {
+        for anc_idx in 0..elem_idx {
+            let anc = &stack[anc_idx];
+            if anc.tag_low == "fieldset" && anc.attrs.iter().any(|(k, _)| k == "disabled") {
+                let first_legend_ptr = anc.node.children.borrow().iter().find_map(|ch| {
+                    if let NodeData::Element { name, .. } = &ch.data {
+                        if (&*name.local).eq_ignore_ascii_case("legend") {
+                            return Some(std::rc::Rc::as_ptr(ch) as usize);
+                        }
+                    }
+                    None
+                });
+                let in_first_legend = first_legend_ptr
+                    .is_some_and(|lp| lp == stack[anc_idx + 1].elem_ptr);
+                if !in_first_legend {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Matches a single compound CSS selector (`span.foo#bar[data-x="1"]:is(span,p):has(> b):last-of-type`)
 /// against `stack[elem_idx]`. Supports CSS escapes (`X607`), native `:is()`/`:where()`/`complex :not()`/` :has()`
 /// (`X599`, `X676`, `X677`, `X680`), all structural pseudo-classes (`X688`), known-inactive static exclusions
@@ -10739,6 +11676,29 @@ fn matches_compound_selector_in_stack(
     rule_is_hiding: bool,
     has_depth: usize,
 ) -> bool {
+    matches_compound_selector_in_stack_ns(
+        sel,
+        stack,
+        elem_idx,
+        scope_root_ptr,
+        has_anchor_ptr,
+        rule_is_hiding,
+        has_depth,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_compound_selector_in_stack_ns(
+    sel: &str,
+    stack: &[ElemMatchInfo],
+    elem_idx: usize,
+    scope_root_ptr: Option<usize>,
+    has_anchor_ptr: Option<usize>,
+    rule_is_hiding: bool,
+    has_depth: usize,
+    ns_opt: Option<&CssNamespaces>,
+) -> bool {
     let elem = &stack[elem_idx];
     let s = sel.trim();
     if s.is_empty() {
@@ -10748,7 +11708,9 @@ fn matches_compound_selector_in_stack(
         return has_anchor_ptr.is_some_and(|ap| elem.elem_ptr == ap);
     }
     if s == "*" {
-        return true;
+        return ns_opt
+            .and_then(|n| n.default_ns)
+            .is_none_or(|want| elem.ns_kind == want);
     }
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -10757,6 +11719,29 @@ fn matches_compound_selector_in_stack(
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'*' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                // `*|span` or `*|*` (CSS Namespaces L3 — Round 61 X2400): matches ANY namespace!
+                i += 2;
+                let st = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let local = unescape_css_ident(&s[st..i]).to_ascii_lowercase();
+                if local.is_empty() || (local != "*" && elem.tag_low != local) {
+                    return false;
+                }
+                matched_any = true;
+                continue;
+            }
+            if let Some(want) = ns_opt.and_then(|n| n.default_ns) {
+                if elem.ns_kind != want {
+                    return false;
+                }
+            }
             matched_any = true;
             i += 1;
         } else if b == b'.' {
@@ -11182,12 +12167,12 @@ fn matches_compound_selector_in_stack(
                     }
                 }
                 "enabled" => {
-                    if elem.attrs.iter().any(|(k, _)| k == "disabled") {
+                    if is_elem_disabled_in_stack(stack, elem_idx) {
                         return false;
                     }
                 }
                 "disabled" => {
-                    if !elem.attrs.iter().any(|(k, _)| k == "disabled") {
+                    if !is_elem_disabled_in_stack(stack, elem_idx) {
                         return false;
                     }
                 }
@@ -11209,9 +12194,38 @@ fn matches_compound_selector_in_stack(
                     i += 1;
                 }
             }
-            let tag = unescape_css_ident(&s[st..i]).to_ascii_lowercase();
-            if tag.is_empty() || elem.tag_low != tag {
-                return false;
+            let raw_type = &s[st..i];
+            if let Some((pfx_raw, loc_raw)) = raw_type.split_once('|') {
+                let loc = unescape_css_ident(loc_raw).to_ascii_lowercase();
+                if loc.is_empty() {
+                    return false;
+                }
+                if pfx_raw.is_empty() {
+                    // `|span` / `|*`: null namespace — never matches HTML/SVG/MathML
+                    return false;
+                } else if pfx_raw == "*" {
+                    if loc != "*" && elem.tag_low != loc {
+                        return false;
+                    }
+                } else {
+                    let pfx = unescape_css_ident(pfx_raw);
+                    let Some(&want_ns) = ns_opt.and_then(|n| n.prefixes.get(&pfx)) else {
+                        return false;
+                    };
+                    if elem.ns_kind != want_ns || (loc != "*" && elem.tag_low != loc) {
+                        return false;
+                    }
+                }
+            } else {
+                let tag = unescape_css_ident(raw_type).to_ascii_lowercase();
+                if tag.is_empty() || elem.tag_low != tag {
+                    return false;
+                }
+                if let Some(want) = ns_opt.and_then(|n| n.default_ns) {
+                    if elem.ns_kind != want {
+                        return false;
+                    }
+                }
             }
             matched_any = true;
         }
@@ -11228,11 +12242,34 @@ fn matches_selector_chain_at(
     rule_is_hiding: bool,
     has_depth: usize,
 ) -> bool {
+    matches_selector_chain_at_ns(
+        parts,
+        stack,
+        target_idx,
+        scope_root_ptr,
+        has_anchor_ptr,
+        rule_is_hiding,
+        has_depth,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_selector_chain_at_ns(
+    parts: &[(Option<SelCombinator>, String)],
+    stack: &[ElemMatchInfo],
+    target_idx: usize,
+    scope_root_ptr: Option<usize>,
+    has_anchor_ptr: Option<usize>,
+    rule_is_hiding: bool,
+    has_depth: usize,
+    ns_opt: Option<&CssNamespaces>,
+) -> bool {
     if parts.is_empty() || target_idx >= stack.len() || has_depth > 16 {
         return false;
     }
     let last_idx = parts.len() - 1;
-    if !matches_compound_selector_in_stack(
+    if !matches_compound_selector_in_stack_ns(
         &parts[last_idx].1,
         stack,
         target_idx,
@@ -11240,6 +12277,7 @@ fn matches_selector_chain_at(
         has_anchor_ptr,
         rule_is_hiding,
         has_depth,
+        ns_opt,
     ) {
         return false;
     }
@@ -11253,6 +12291,7 @@ fn matches_selector_chain_at(
         has_anchor_ptr: Option<usize>,
         rule_is_hiding: bool,
         has_depth: usize,
+        ns_opt: Option<&CssNamespaces>,
     ) -> bool {
         if p_idx == 0 {
             return true;
@@ -11265,7 +12304,7 @@ fn matches_selector_chain_at(
         match comb {
             SelCombinator::Child => {
                 s_idx > 0
-                    && matches_compound_selector_in_stack(
+                    && matches_compound_selector_in_stack_ns(
                         target_sel,
                         stack,
                         s_idx - 1,
@@ -11273,6 +12312,7 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     )
                     && match_prefix(
                         parts,
@@ -11283,11 +12323,12 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     )
             }
             SelCombinator::Descendant => {
                 for cand in (0..s_idx).rev() {
-                    if matches_compound_selector_in_stack(
+                    if matches_compound_selector_in_stack_ns(
                         target_sel,
                         stack,
                         cand,
@@ -11295,6 +12336,7 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     ) && match_prefix(
                         parts,
                         p_idx - 1,
@@ -11304,6 +12346,7 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     ) {
                         return true;
                     }
@@ -11323,7 +12366,7 @@ fn matches_selector_chain_at(
                 }
                 let mut sib_stack = stack[..s_idx].to_vec();
                 sib_stack.push(sibs[pos - 1].clone());
-                matches_compound_selector_in_stack(
+                matches_compound_selector_in_stack_ns(
                     target_sel,
                     &sib_stack,
                     s_idx,
@@ -11331,6 +12374,7 @@ fn matches_selector_chain_at(
                     has_anchor_ptr,
                     rule_is_hiding,
                     has_depth,
+                    ns_opt,
                 ) && match_prefix(
                     parts,
                     p_idx - 1,
@@ -11340,6 +12384,7 @@ fn matches_selector_chain_at(
                     has_anchor_ptr,
                     rule_is_hiding,
                     has_depth,
+                    ns_opt,
                 )
             }
             SelCombinator::GeneralSibling => {
@@ -11357,7 +12402,7 @@ fn matches_selector_chain_at(
                 sib_stack.extend_from_slice(&stack[..s_idx]);
                 for prev in (0..pos).rev() {
                     sib_stack.push(sibs[prev].clone());
-                    let hit = matches_compound_selector_in_stack(
+                    let hit = matches_compound_selector_in_stack_ns(
                         target_sel,
                         &sib_stack,
                         s_idx,
@@ -11365,6 +12410,7 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     ) && match_prefix(
                         parts,
                         p_idx - 1,
@@ -11374,6 +12420,7 @@ fn matches_selector_chain_at(
                         has_anchor_ptr,
                         rule_is_hiding,
                         has_depth,
+                        ns_opt,
                     );
                     sib_stack.pop();
                     if hit {
@@ -11393,6 +12440,7 @@ fn matches_selector_chain_at(
         has_anchor_ptr,
         rule_is_hiding,
         has_depth,
+        ns_opt,
     )
 }
 
@@ -11436,19 +12484,20 @@ fn matches_css_rule(
             return None;
         }
     }
+    let ns_opt = rule.namespaces.as_deref();
     if let Some(ref sroot) = rule.scope_root {
         if matches!(sroot, ScopeRoot::ShadowHost) {
             // Round 56 (X2148/#9901-#9911): `@scope (:host)` in a shadow sheet scopes shadow-tree
             // descendants at distance `last + 1` (host sits 1 step above `stack[0]`), honoring `scope_limit`.
             let blocked_by_limit = rule.scope_limit.as_ref().is_some_and(|lim| {
                 (0..=last).any(|k| {
-                    matches_selector_chain_at(lim, stack, k, None, None, false, 0)
+                    matches_selector_chain_at_ns(lim, stack, k, None, None, false, 0, ns_opt)
                 })
             });
             if blocked_by_limit {
                 return None;
             }
-            return if matches_selector_chain_at(
+            return if matches_selector_chain_at_ns(
                 &rule.parts,
                 stack,
                 last,
@@ -11456,6 +12505,7 @@ fn matches_css_rule(
                 None,
                 rule.is_hiding_rule,
                 0,
+                ns_opt,
             ) {
                 Some(last + 1)
             } else {
@@ -11479,14 +12529,14 @@ fn matches_css_rule(
             let is_root = match sroot {
                 ScopeRoot::ImplicitParent(p) => stack[r].elem_ptr == *p,
                 ScopeRoot::Selector(chain) => {
-                    matches_selector_chain_at(chain, stack, r, None, None, rule.is_hiding_rule, 0)
+                    matches_selector_chain_at_ns(chain, stack, r, None, None, rule.is_hiding_rule, 0, ns_opt)
                 }
                 ScopeRoot::ShadowHost => false,
             };
             if is_root {
                 let blocked_by_limit = rule.scope_limit.as_ref().is_some_and(|lim| {
                     ((r + 1)..=last).any(|k| {
-                        matches_selector_chain_at(
+                        matches_selector_chain_at_ns(
                             lim,
                             stack,
                             k,
@@ -11494,11 +12544,12 @@ fn matches_css_rule(
                             None,
                             false,
                             0,
+                            ns_opt,
                         )
                     })
                 });
                 if !blocked_by_limit
-                    && matches_selector_chain_at(
+                    && matches_selector_chain_at_ns(
                         &rule.parts,
                         stack,
                         last,
@@ -11506,6 +12557,7 @@ fn matches_css_rule(
                         None,
                         rule.is_hiding_rule,
                         0,
+                        ns_opt,
                     )
                 {
                     return Some(last - r);
@@ -11513,7 +12565,7 @@ fn matches_css_rule(
             }
         }
         None
-    } else if matches_selector_chain_at(&rule.parts, stack, last, None, None, rule.is_hiding_rule, 0)
+    } else if matches_selector_chain_at_ns(&rule.parts, stack, last, None, None, rule.is_hiding_rule, 0, ns_opt)
     {
         Some(usize::MAX)
     } else {
@@ -11769,6 +12821,7 @@ struct SvgDocIndex {
     valid_filter_ids: HashSet<String>,
     hiding_keyframes: HashSet<String>,
     registered_properties: HashMap<String, RegisteredCssProperty>,
+    css_functions: HashMap<String, CssCustomFunction>,
     stylesheet_rules: Vec<CssStyleRule>,
     rules_by_id: HashMap<String, Vec<usize>>,
     rules_by_class: HashMap<String, Vec<usize>>,
@@ -11870,6 +12923,7 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
     let has_any_container = idx.has_any_container;
     for (css, _) in &cleaned_sheets {
         collect_registered_properties(css, &mut idx.registered_properties, 0);
+        collect_css_functions(css, &mut idx.css_functions, 0);
         collect_hiding_keyframes(css, has_any_container, true, &mut idx.hiding_keyframes, 0);
     }
     let kf = idx.hiding_keyframes.clone();
@@ -11880,6 +12934,7 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
         parse_stylesheet_rules(
             css,
             *p_ptr,
+            None,
             None,
             None,
             None,
@@ -12452,9 +13507,6 @@ fn dom_elem_eval_hiding_ns(
                 // Resolve CSS custom properties `var(--name[, fallback])` lazily: only clone `custom_props`
                 // if this element actually declares `--*` or uses `var(...)` (avoids cloning 80+ WordPress vars per element!).
                 let has_self_cp = resolved_decls.iter().any(|(_, p, _)| p.starts_with("--"));
-                let has_any_var = resolved_decls
-                    .iter()
-                    .any(|(_, p, v)| !p.starts_with("--") && v.to_ascii_lowercase().contains("var("));
                 let mut owned_cp: Option<HashMap<String, String>> = None;
                 if has_self_cp {
                     let mut raw_cp = elem_stack
@@ -12489,27 +13541,33 @@ fn dom_elem_eval_hiding_ns(
                     Some(m) => m,
                     None => elem_stack.last().unwrap().custom_props.as_ref(),
                 };
+                let cur_elem_attrs: &[(String, String)] = elem_stack
+                    .last()
+                    .map(|e| e.attrs.as_slice())
+                    .unwrap_or(&[]);
                 let mut cascaded = String::new();
                 let mut saw_transparent_color = false;
                 let mut saw_hidden_fs = false;
                 for (_, prop, val) in &resolved_decls {
                     let eff_val: std::borrow::Cow<'_, str> =
-                        if has_any_var && !prop.starts_with("--") && val.to_ascii_lowercase().contains("var(") {
-                            let mut vis = Vec::new();
-                            match resolve_custom_prop_vars(val, eff_cp_ref, &mut vis, 0) {
-                                Some(rv) => std::borrow::Cow::Owned(rv),
-                                None => {
-                                    // CSS Custom Properties L1 §3 (Round 51 X1945/#9415): an unresolved/cyclic
-                                    // `display: var(--nope)` with no fallback is invalid at computed-value time (IACVT),
-                                    // so it STILL wins the cascade over earlier `display: none` and resets to `initial` (`inline`).
+                        if !prop.starts_with("--") && has_css_value_func(val) {
+                            match resolve_css_value_functions(
+                                val,
+                                eff_cp_ref,
+                                &svg_idx.registered_properties,
+                                cur_elem_attrs,
+                                &svg_idx.css_functions,
+                                0,
+                            ) {
+                                CssFuncEval::Value(rv) => std::borrow::Cow::Owned(rv),
+                                CssFuncEval::Iacvt => {
+                                    // CSS Custom Properties / Values 5 / Functions L1 (Round 51 X1945,
+                                    // Round 61 X2371/X2375/X2377/X2409): IACVT `display` resets to `initial` (`inline`).
                                     if prop == "display" {
                                         std::borrow::Cow::Borrowed("initial")
                                     } else if matches!(prop.as_str(), "color" | "-webkit-text-fill-color")
                                         && !saw_transparent_color
                                     {
-                                        // Unresolved `var(--external)` with no local definition and no fallback:
-                                        // in offline HTML (Chrome 159), guaranteed-invalid `color`/`font-size`/`font` inherits parent (visible)
-                                        // rather than wiping an entire web page (`body { color: var(--fg); font: 16px var(--sans); }`).
                                         continue;
                                     } else if matches!(prop.as_str(), "font-size" | "font")
                                         && !saw_hidden_fs
@@ -12519,6 +13577,7 @@ fn dom_elem_eval_hiding_ns(
                                         std::borrow::Cow::Borrowed(val.as_str())
                                     }
                                 }
+                                CssFuncEval::Unknown => std::borrow::Cow::Borrowed(val.as_str()),
                             }
                         } else {
                             std::borrow::Cow::Borrowed(val.as_str())
@@ -12558,14 +13617,97 @@ fn dom_elem_eval_hiding_ns(
             } else {
                 let (ev, svd) = first_style
                     .filter(|s| !s.is_empty())
-                    .map(eval_style_closed_grammar)
+                    .map(|st| {
+                        let dec = decode_html_entities(st);
+                        if has_css_value_func(&dec) {
+                            let empty_cp_local: HashMap<String, String> = HashMap::new();
+                            let cur_cp: &HashMap<String, String> = elem_stack
+                                .last()
+                                .map(|e| e.custom_props.as_ref())
+                                .unwrap_or(&empty_cp_local);
+                            let cur_attrs: &[(String, String)] = elem_stack
+                                .last()
+                                .map(|e| e.attrs.as_slice())
+                                .unwrap_or(&[]);
+                            let mut buf = String::new();
+                            for d in parse_css_declarations_list(&dec) {
+                                let v_res = if !d.prop.starts_with("--") && has_css_value_func(&d.val) {
+                                    match resolve_css_value_functions(
+                                        &d.val,
+                                        cur_cp,
+                                        &svg_idx.registered_properties,
+                                        cur_attrs,
+                                        &svg_idx.css_functions,
+                                        0,
+                                    ) {
+                                        CssFuncEval::Value(rv) => rv,
+                                        CssFuncEval::Iacvt if d.prop == "display" => "initial".to_owned(),
+                                        _ => d.val,
+                                    }
+                                } else {
+                                    d.val
+                                };
+                                buf.push_str(&d.prop);
+                                buf.push(':');
+                                buf.push_str(&v_res);
+                                if d.important {
+                                    buf.push_str(" !important");
+                                }
+                                buf.push(';');
+                            }
+                            eval_style_closed_grammar(&buf)
+                        } else {
+                            eval_style_closed_grammar(st)
+                        }
+                    })
                     .unwrap_or((CssElementEval::default(), false));
                 (ev, svd, false)
             }
         } else {
             let (ev, svd) = first_style
                 .filter(|s| !s.is_empty())
-                .map(eval_style_closed_grammar)
+                .map(|st| {
+                    let dec = decode_html_entities(st);
+                    if has_css_value_func(&dec) {
+                        let cur_cp: HashMap<String, String> = elem_stack
+                            .last()
+                            .map(|e| (*e.custom_props).clone())
+                            .unwrap_or_default();
+                        let cur_attrs: Vec<(String, String)> = attrs
+                            .iter()
+                            .map(|a| ((&*a.name.local).to_ascii_lowercase(), a.value.to_string()))
+                            .collect();
+                        let mut buf = String::new();
+                        for d in parse_css_declarations_list(&dec) {
+                            let v_res = if !d.prop.starts_with("--") && has_css_value_func(&d.val) {
+                                match resolve_css_value_functions(
+                                    &d.val,
+                                    &cur_cp,
+                                    &svg_idx.registered_properties,
+                                    &cur_attrs,
+                                    &svg_idx.css_functions,
+                                    0,
+                                ) {
+                                    CssFuncEval::Value(rv) => rv,
+                                    CssFuncEval::Iacvt if d.prop == "display" => "initial".to_owned(),
+                                    _ => d.val,
+                                }
+                            } else {
+                                d.val
+                            };
+                            buf.push_str(&d.prop);
+                            buf.push(':');
+                            buf.push_str(&v_res);
+                            if d.important {
+                                buf.push_str(" !important");
+                            }
+                            buf.push(';');
+                        }
+                        eval_style_closed_grammar(&buf)
+                    } else {
+                        eval_style_closed_grammar(st)
+                    }
+                })
                 .unwrap_or((CssElementEval::default(), false));
             (ev, svd, false)
         };
@@ -13183,24 +14325,36 @@ fn classify_content_visibility_cascade(val: &str) -> Option<PropCascadeVal> {
     }
 }
 
-fn resolve_shadow_cv_val(val: &ShadowPropVal, cp: &HashMap<String, String>) -> Option<PropCascadeVal> {
+fn resolve_shadow_cv_val(
+    val: &ShadowPropVal,
+    cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
+) -> Option<PropCascadeVal> {
     match val {
         ShadowPropVal::Static(v) => Some(*v),
-        ShadowPropVal::Dynamic(raw) => {
-            let mut vis = Vec::new();
-            resolve_custom_prop_vars(raw, cp, &mut vis, 0)
-                .as_deref()
-                .and_then(classify_content_visibility_cascade)
-        }
+        ShadowPropVal::Dynamic(raw) => match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(rv) => classify_content_visibility_cascade(&rv),
+            CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
+        },
     }
 }
 
-fn classify_cv_or_var(raw: &str, cp: &HashMap<String, String>) -> Option<PropCascadeVal> {
-    if raw.to_ascii_lowercase().contains("var(") {
-        let mut vis = Vec::new();
-        resolve_custom_prop_vars(raw, cp, &mut vis, 0)
-            .as_deref()
-            .and_then(classify_content_visibility_cascade)
+fn classify_cv_or_var(
+    raw: &str,
+    cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
+) -> Option<PropCascadeVal> {
+    if has_css_value_func(raw) {
+        match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(rv) => classify_content_visibility_cascade(&rv),
+            CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
+        }
     } else {
         classify_content_visibility_cascade(raw)
     }
@@ -13209,12 +14363,16 @@ fn classify_cv_or_var(raw: &str, cp: &HashMap<String, String>) -> Option<PropCas
 fn resolve_display_box_override(
     raw: &str,
     cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
 ) -> Option<DisplayBoxKind> {
-    if raw.to_ascii_lowercase().contains("var(") {
-        let mut vis = Vec::new();
-        resolve_custom_prop_vars(raw, cp, &mut vis, 0)
-            .as_deref()
-            .and_then(classify_display_box_kind)
+    if has_css_value_func(raw) {
+        match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(rv) => classify_display_box_kind(&rv),
+            CssFuncEval::Iacvt => Some(DisplayBoxKind::Inline),
+            CssFuncEval::Unknown => None,
+        }
     } else {
         classify_display_box_kind(raw)
     }
@@ -13324,6 +14482,7 @@ struct ShadowScopingRules {
         ShadowPropDecl,
         Vec<ContainerQuery>,
     )>,
+    css_functions: HashMap<String, CssCustomFunction>,
 }
 
 fn add_spec(a: (u32, u32, u32), b: (u32, u32, u32)) -> (u32, u32, u32) {
@@ -13435,44 +14594,51 @@ fn eval_other_shadow_hiding(entries: &[&CssDeclEntry]) -> Option<Vec<String>> {
 fn resolve_shadow_prop_val(
     val: &ShadowPropVal,
     eff_cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
     is_visibility: bool,
 ) -> Option<PropCascadeVal> {
     match val {
         ShadowPropVal::Static(v) => Some(*v),
-        ShadowPropVal::Dynamic(raw) => {
-            let mut vis = Vec::new();
-            match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
-                Some(resolved) => {
-                    if is_visibility {
-                        classify_visibility_cascade(&resolved)
-                    } else {
-                        classify_display_cascade(&resolved)
-                    }
-                }
-                None => {
-                    // CSS Custom Properties L1 §3 (IACVT — Round 51 #9409/#9410): unresolved/cyclic
-                    // `var()` with no fallback wins the cascade and becomes `unset` (`initial` = visible
-                    // for `display`, `inherit` for `visibility`).
-                    Some(if is_visibility {
-                        PropCascadeVal::Unset
-                    } else {
-                        PropCascadeVal::Show
-                    })
+        ShadowPropVal::Dynamic(raw) => match resolve_css_value_functions(raw, eff_cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(resolved) => {
+                if is_visibility {
+                    classify_visibility_cascade(&resolved)
+                } else {
+                    classify_display_cascade(&resolved)
                 }
             }
-        }
+            CssFuncEval::Iacvt => {
+                // CSS Custom Properties L1 / Values 5 / Functions L1 (Round 51 #9409/#9410, Round 61):
+                // guaranteed-invalid computed value becomes `initial` (visible) for `display` or `unset` for `visibility`.
+                Some(if is_visibility {
+                    PropCascadeVal::Unset
+                } else {
+                    PropCascadeVal::Show
+                })
+            }
+            CssFuncEval::Unknown => {
+                // Round 61 Policy #1: unmodeled/unknown value functions fail closed as HIDDEN on BOTH
+                // document and shadow sides consistently!
+                Some(PropCascadeVal::Hide)
+            }
+        },
     }
 }
 
 fn classify_display_or_var(
     raw: &str,
     eff_cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
 ) -> Option<PropCascadeVal> {
-    if raw.to_ascii_lowercase().contains("var(") {
-        let mut vis = Vec::new();
-        match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
-            Some(rv) => classify_display_cascade(&rv),
-            None => Some(PropCascadeVal::Show),
+    if has_css_value_func(raw) {
+        match resolve_css_value_functions(raw, eff_cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(rv) => classify_display_cascade(&rv),
+            CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         }
     } else {
         classify_display_cascade(raw)
@@ -13482,12 +14648,15 @@ fn classify_display_or_var(
 fn classify_visibility_or_var(
     raw: &str,
     eff_cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    attrs: &[(String, String)],
+    funcs: &HashMap<String, CssCustomFunction>,
 ) -> Option<PropCascadeVal> {
-    if raw.to_ascii_lowercase().contains("var(") {
-        let mut vis = Vec::new();
-        match resolve_custom_prop_vars(raw, eff_cp, &mut vis, 0) {
-            Some(rv) => classify_visibility_cascade(&rv),
-            None => Some(PropCascadeVal::Unset),
+    if has_css_value_func(raw) {
+        match resolve_css_value_functions(raw, eff_cp, reg_props, attrs, funcs, 0) {
+            CssFuncEval::Value(rv) => classify_visibility_cascade(&rv),
+            CssFuncEval::Iacvt => Some(PropCascadeVal::Unset),
+            CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         }
     } else {
         classify_visibility_cascade(raw)
@@ -13650,19 +14819,19 @@ fn parse_shadow_prop_decl(decls: &str) -> Option<ShadowPropDecl> {
             }
         } else if d.prop == "display" {
             display_raw.push((d.val.clone(), d.important, di));
-            if d.val.to_ascii_lowercase().contains("var(") {
+            if has_css_value_func(&d.val) {
                 display.push((ShadowPropVal::Dynamic(d.val.clone()), d.important, di));
             } else if let Some(val) = classify_display_cascade(&d.val) {
                 display.push((ShadowPropVal::Static(val), d.important, di));
             }
         } else if d.prop == "visibility" {
-            if d.val.to_ascii_lowercase().contains("var(") {
+            if has_css_value_func(&d.val) {
                 visibility.push((ShadowPropVal::Dynamic(d.val.clone()), d.important, di));
             } else if let Some(val) = classify_visibility_cascade(&d.val) {
                 visibility.push((ShadowPropVal::Static(val), d.important, di));
             }
         } else if d.prop == "content-visibility" {
-            if d.val.to_ascii_lowercase().contains("var(") {
+            if has_css_value_func(&d.val) {
                 content_visibility.push((ShadowPropVal::Dynamic(d.val.clone()), d.important, di));
             } else if let Some(val) = classify_content_visibility_cascade(&d.val) {
                 content_visibility.push((ShadowPropVal::Static(val), d.important, di));
@@ -13920,6 +15089,7 @@ fn resolve_shadow_cascade_dom(
     outer_svg_idx: &SvgDocIndex,
     outer_elem_stack: &[ElemMatchInfo],
     extra_inherited_cp: Option<&HashMap<String, String>>,
+    shadow_funcs: &HashMap<String, CssCustomFunction>,
 ) -> (ShadowCascadeOverride, HashMap<String, String>) {
     let mut base_cp: HashMap<String, String> = outer_elem_stack
         .last()
@@ -14064,6 +15234,12 @@ fn resolve_shadow_cascade_dom(
         return (ShadowCascadeOverride::default(), eff_cp);
     }
 
+    let cur_attrs: &[(String, String)] = outer_elem_stack
+        .last()
+        .map(|e| e.attrs.as_slice())
+        .unwrap_or(&[]);
+    let doc_funcs = &outer_svg_idx.css_functions;
+    let reg_props = &outer_svg_idx.registered_properties;
     let mut disp_cands: Vec<(ShadowCascadeKey, u8, usize, PropCascadeVal)> = Vec::new();
     let mut disp_box_cands: Vec<(ShadowCascadeKey, u8, usize, Option<DisplayBoxKind>, PropCascadeVal)> =
         Vec::new();
@@ -14080,7 +15256,7 @@ fn resolve_shadow_cascade_dom(
     // Tier 2 (normal) & Tier 7 (`!important`): Inner shadow `:host` rules (`scope = 1`)
     for &(decl, layer_order, spec, scope_prox, order) in matched_host {
         for (val, imp, di) in &decl.display {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs, false) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -14093,11 +15269,11 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (raw, imp, di) in &decl.display_raw {
-            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp) {
+            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp, reg_props, cur_attrs, shadow_funcs) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
-                let bk = resolve_display_box_override(raw, &eff_cp);
+                let bk = resolve_display_box_override(raw, &eff_cp, reg_props, cur_attrs, shadow_funcs);
                 disp_box_cands.push((
                     (tier, 0, layer_rank, spec, scope_prox, ord),
                     1,
@@ -14108,7 +15284,7 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (val, imp, di) in &decl.visibility {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs, true) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -14121,7 +15297,7 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (val, imp, di) in &decl.content_visibility {
-            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp) {
+            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -14138,7 +15314,7 @@ fn resolve_shadow_cascade_dom(
     // Tier 3 (normal) & Tier 6 (`!important`): Outer/forwarded shadow `::slotted(...)` rules (`scope = 2`)
     for &(decl, tree_depth, layer_order, spec, order) in matched_slotted {
         for (val, imp, di) in &decl.display {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs, false) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -14156,7 +15332,7 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (raw, imp, di) in &decl.display_raw {
-            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp) {
+            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp, reg_props, cur_attrs, shadow_funcs) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -14165,7 +15341,7 @@ fn resolve_shadow_cascade_dom(
                 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
-                let bk = resolve_display_box_override(raw, &eff_cp);
+                let bk = resolve_display_box_override(raw, &eff_cp, reg_props, cur_attrs, shadow_funcs);
                 disp_box_cands.push((
                     (tier, sub, layer_rank, spec, 0usize, ord),
                     2,
@@ -14176,7 +15352,7 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (val, imp, di) in &decl.visibility {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs, true) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -14194,7 +15370,7 @@ fn resolve_shadow_cascade_dom(
             }
         }
         for (val, imp, di) in &decl.content_visibility {
-            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp) {
+            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp, reg_props, cur_attrs, shadow_funcs) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -14217,19 +15393,19 @@ fn resolve_shadow_cascade_dom(
     for (key, orig_layer, prop, val) in outer_matched_decls {
         outer_declared_props.insert(prop.to_owned());
         if (shadow_sets_display || shadow_sets_cv) && prop == "display" {
-            if let Some(v) = classify_display_or_var(val, &eff_cp) {
+            if let Some(v) = classify_display_or_var(val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 if shadow_sets_display {
                     disp_cands.push((key, 3, orig_layer, v));
                 }
-                let bk = resolve_display_box_override(val, &eff_cp);
+                let bk = resolve_display_box_override(val, &eff_cp, reg_props, cur_attrs, doc_funcs);
                 disp_box_cands.push((key, 3, orig_layer, bk, v));
             }
         } else if shadow_sets_visibility && prop == "visibility" {
-            if let Some(v) = classify_visibility_or_var(val, &eff_cp) {
+            if let Some(v) = classify_visibility_or_var(val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 vis_cands.push((key, 3, orig_layer, v));
             }
         } else if shadow_sets_cv && prop == "content-visibility" {
-            if let Some(v) = classify_cv_or_var(val, &eff_cp) {
+            if let Some(v) = classify_cv_or_var(val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 cv_cands.push((key, 3, orig_layer, v));
             }
         } else if prop == "all" {
@@ -14285,19 +15461,19 @@ fn resolve_shadow_cascade_dom(
         let tier = if d.important { 5u8 } else { 4u8 };
         let key = (tier, 1u8, usize::MAX, (0, 0, 0), 0usize, di);
         if (shadow_sets_display || shadow_sets_cv) && d.prop == "display" {
-            if let Some(v) = classify_display_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_display_or_var(&d.val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 if shadow_sets_display {
                     disp_cands.push((key, 4, usize::MAX, v));
                 }
-                let bk = resolve_display_box_override(&d.val, &eff_cp);
+                let bk = resolve_display_box_override(&d.val, &eff_cp, reg_props, cur_attrs, doc_funcs);
                 disp_box_cands.push((key, 4, usize::MAX, bk, v));
             }
         } else if shadow_sets_visibility && d.prop == "visibility" {
-            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 vis_cands.push((key, 4, usize::MAX, v));
             }
         } else if shadow_sets_cv && d.prop == "content-visibility" {
-            if let Some(v) = classify_cv_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_cv_or_var(&d.val, &eff_cp, reg_props, cur_attrs, doc_funcs) {
                 cv_cands.push((key, 4, usize::MAX, v));
             }
         } else if d.prop == "all" {
@@ -14482,6 +15658,7 @@ fn apply_shadow_override(
 #[derive(Clone, Debug)]
 struct Pass1TagSummary {
     tag_name: String,
+    raw_tag: String,
     id: Option<String>,
     class: Option<String>,
     slot: Option<String>,
@@ -14495,6 +15672,7 @@ impl Pass1TagSummary {
     fn from_parsed(tag: &ParsedHtmlTag<'_>) -> Self {
         Self {
             tag_name: tag.tag_name.to_owned(),
+            raw_tag: tag.raw_tag.to_owned(),
             id: tag.first_id.map(str::to_owned),
             class: tag.first_class.map(str::to_owned),
             slot: tag.first_slot.map(str::to_owned),
@@ -14510,6 +15688,7 @@ impl Pass1TagSummary {
             tag_name: &self.tag_name,
             is_end_tag: false,
             end: 0,
+            raw_tag: &self.raw_tag,
             first_style: self.style.as_deref(),
             first_hidden: self.hidden.as_deref(),
             first_slot: self.slot.as_deref(),
@@ -14544,6 +15723,7 @@ fn matches_host_context_pass1(
             tag_name: implicit,
             is_end_tag: false,
             end: 0,
+            raw_tag: "",
             first_style: None,
             first_hidden: None,
             first_slot: None,
@@ -14670,6 +15850,7 @@ fn collect_pass1_inherited_custom_props(
             tag_name: "html",
             is_end_tag: false,
             end: 0,
+            raw_tag: "",
             first_style: None,
             first_hidden: None,
             first_slot: None,
@@ -14688,6 +15869,7 @@ fn collect_pass1_inherited_custom_props(
             tag_name: "body",
             is_end_tag: false,
             end: 0,
+            raw_tag: "",
             first_style: None,
             first_hidden: None,
             first_slot: None,
@@ -14854,6 +16036,7 @@ fn collect_pass1_outer_containers(
             node: markup5ever_rcdom::Node::new(NodeData::Document),
             elem_ptr: 0,
             parent_node: None,
+            ns_kind: DomNs::Html,
             tag_low: tlow,
             id: None,
             classes: Vec::new(),
@@ -14875,6 +16058,7 @@ fn collect_pass1_outer_containers(
             tag_name: "html",
             is_end_tag: false,
             end: 0,
+            raw_tag: "",
             first_style: None,
             first_hidden: None,
             first_slot: None,
@@ -14893,6 +16077,7 @@ fn collect_pass1_outer_containers(
             tag_name: "body",
             is_end_tag: false,
             end: 0,
+            raw_tag: "",
             first_style: None,
             first_hidden: None,
             first_slot: None,
@@ -14929,6 +16114,7 @@ fn resolve_shadow_cascade_pass1(
     parent_tag: Option<&ParsedHtmlTag<'_>>,
     outer_svg_idx: Option<&SvgDocIndex>,
     inherited_cp: &HashMap<String, String>,
+    shadow_funcs: &HashMap<String, CssCustomFunction>,
 ) -> (ShadowCascadeOverride, HashMap<String, String>) {
     let shadow_sets_display = matched_host.iter().any(|(d, _, _, _, _)| !d.display.is_empty())
         || matched_slotted.iter().any(|(d, _, _, _, _)| !d.display.is_empty());
@@ -15082,6 +16268,15 @@ fn resolve_shadow_cascade_pass1(
         return (ShadowCascadeOverride::default(), eff_cp);
     }
 
+    let empty_funcs_p1: HashMap<String, CssCustomFunction> = HashMap::new();
+    let doc_funcs_p1 = outer_svg_idx
+        .map(|o| &o.css_functions)
+        .unwrap_or(&empty_funcs_p1);
+    let tag_attrs_p1: Vec<(String, String)> = if tag.raw_tag.is_empty() {
+        Vec::new()
+    } else {
+        extract_raw_tag_attrs(tag.raw_tag)
+    };
     let has_ua_hidden = tag
         .first_hidden
         .is_some_and(|hv| !decode_html_entities(hv).eq_ignore_ascii_case("until-found"));
@@ -15098,7 +16293,7 @@ fn resolve_shadow_cascade_pass1(
     }
     for &(decl, layer_order, spec, scope_prox, order) in matched_host {
         for (val, imp, di) in &decl.display {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs, false) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -15111,11 +16306,11 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (raw, imp, di) in &decl.display_raw {
-            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp) {
+            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
-                let bk = resolve_display_box_override(raw, &eff_cp);
+                let bk = resolve_display_box_override(raw, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs);
                 disp_box_cands.push((
                     (tier, 0, layer_rank, spec, scope_prox, ord),
                     1,
@@ -15126,7 +16321,7 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (val, imp, di) in &decl.visibility {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs, true) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -15139,7 +16334,7 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (val, imp, di) in &decl.content_visibility {
-            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp) {
+            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs) {
                 let tier = if *imp { 7u8 } else { 2u8 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
@@ -15154,7 +16349,7 @@ fn resolve_shadow_cascade_pass1(
     }
     for &(decl, tree_depth, layer_order, spec, order) in matched_slotted {
         for (val, imp, di) in &decl.display {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, false) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs, false) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -15172,7 +16367,7 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (raw, imp, di) in &decl.display_raw {
-            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp) {
+            if let Some(resolved_v) = classify_display_or_var(raw, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -15181,7 +16376,7 @@ fn resolve_shadow_cascade_pass1(
                 };
                 let layer_rank = if *imp { usize::MAX - layer_order } else { layer_order };
                 let ord = order.saturating_mul(1024).saturating_add(*di);
-                let bk = resolve_display_box_override(raw, &eff_cp);
+                let bk = resolve_display_box_override(raw, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs);
                 disp_box_cands.push((
                     (tier, sub, layer_rank, spec, 0usize, ord),
                     2,
@@ -15192,7 +16387,7 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (val, imp, di) in &decl.visibility {
-            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, true) {
+            if let Some(resolved_v) = resolve_shadow_prop_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs, true) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -15210,7 +16405,7 @@ fn resolve_shadow_cascade_pass1(
             }
         }
         for (val, imp, di) in &decl.content_visibility {
-            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp) {
+            if let Some(resolved_v) = resolve_shadow_cv_val(val, &eff_cp, reg_p1, &tag_attrs_p1, shadow_funcs) {
                 let tier = if *imp { 6u8 } else { 3u8 };
                 let sub = if *imp {
                     tree_depth.min(255) as u8
@@ -15230,19 +16425,19 @@ fn resolve_shadow_cascade_pass1(
     }
     for (key, orig_layer, rule_matches_hide, rule_could_show, prop, val) in outer_entries {
         if (shadow_sets_display || shadow_sets_cv) && prop == "display" {
-            if let Some(v) = classify_display_or_var(val, &eff_cp) {
+            if let Some(v) = classify_display_or_var(val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 if (v == PropCascadeVal::Hide && rule_matches_hide)
                     || (v != PropCascadeVal::Hide && rule_could_show)
                 {
                     if shadow_sets_display {
                         disp_cands.push((key, 3, orig_layer, v));
                     }
-                    let bk = resolve_display_box_override(val, &eff_cp);
+                    let bk = resolve_display_box_override(val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1);
                     disp_box_cands.push((key, 3, orig_layer, bk, v));
                 }
             }
         } else if shadow_sets_visibility && prop == "visibility" {
-            if let Some(v) = classify_visibility_or_var(val, &eff_cp) {
+            if let Some(v) = classify_visibility_or_var(val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 if (v == PropCascadeVal::Hide && rule_matches_hide)
                     || (v != PropCascadeVal::Hide && rule_could_show)
                 {
@@ -15250,7 +16445,7 @@ fn resolve_shadow_cascade_pass1(
                 }
             }
         } else if shadow_sets_cv && prop == "content-visibility" {
-            if let Some(v) = classify_cv_or_var(val, &eff_cp) {
+            if let Some(v) = classify_cv_or_var(val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 if (v == PropCascadeVal::Hide && rule_matches_hide)
                     || (v != PropCascadeVal::Hide && rule_could_show)
                 {
@@ -15311,19 +16506,19 @@ fn resolve_shadow_cascade_pass1(
         let tier = if d.important { 5u8 } else { 4u8 };
         let key = (tier, 1u8, usize::MAX, (0, 0, 0), 0usize, di);
         if (shadow_sets_display || shadow_sets_cv) && d.prop == "display" {
-            if let Some(v) = classify_display_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_display_or_var(&d.val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 if shadow_sets_display {
                     disp_cands.push((key, 4, usize::MAX, v));
                 }
-                let bk = resolve_display_box_override(&d.val, &eff_cp);
+                let bk = resolve_display_box_override(&d.val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1);
                 disp_box_cands.push((key, 4, usize::MAX, bk, v));
             }
         } else if shadow_sets_visibility && d.prop == "visibility" {
-            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_visibility_or_var(&d.val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 vis_cands.push((key, 4, usize::MAX, v));
             }
         } else if shadow_sets_cv && d.prop == "content-visibility" {
-            if let Some(v) = classify_cv_or_var(&d.val, &eff_cp) {
+            if let Some(v) = classify_cv_or_var(&d.val, &eff_cp, reg_p1, &tag_attrs_p1, doc_funcs_p1) {
                 cv_cands.push((key, 4, usize::MAX, v));
             }
         } else if d.prop == "all" {
@@ -16593,11 +17788,13 @@ fn parse_shadow_scoping_css(css: &str) -> ShadowScopingRules {
         host_rules: Vec::new(),
         slotted_rules: Vec::new(),
         inner_rules: Vec::new(),
+        css_functions: HashMap::new(),
     };
     if css.trim().is_empty() {
         return out;
     }
     let clean = strip_css_comments(css);
+    collect_css_functions(&clean, &mut out.css_functions, 0);
     let mut layer_names: Vec<String> = Vec::new();
     let mut order = 0usize;
     parse_shadow_scoping_css_inner(
@@ -17094,9 +18291,23 @@ fn find_declarative_shadow_root_depth(
                     // do NOT register (#9946), while document-level `@property` registrations apply
                     // inside every shadow tree (#9941..#9945, #9949).
                     shadow_idx.registered_properties = outer_svg_idx.registered_properties.clone();
+                    // Round 61 (X2408/X2409): shadow tree inherits document `@function` definitions as fallback
+                    // (shadow's own `@function` wins locally, and shadow `@function` NEVER leaks outward to document!).
+                    for (fk, fv) in &outer_svg_idx.css_functions {
+                        shadow_idx
+                            .css_functions
+                            .entry(fk.clone())
+                            .or_insert_with(|| fv.clone());
+                    }
                     let mut css_buf = String::new();
                     collect_shadow_style_text_dom(tc, &mut css_buf);
                     let scoping = parse_shadow_scoping_css(&css_buf);
+                    let mut merged_shadow_funcs = scoping.css_functions.clone();
+                    for (fk, fv) in &outer_svg_idx.css_functions {
+                        merged_shadow_funcs
+                            .entry(fk.clone())
+                            .or_insert_with(|| fv.clone());
+                    }
                     let mut host_override = ShadowCascadeOverride::default();
                     let mut host_custom_props = HashMap::new();
                     let mut filtered_slotted: Vec<SlottedRuleEntry> = Vec::new();
@@ -17205,6 +18416,7 @@ fn find_declarative_shadow_root_depth(
                                 outer_svg_idx,
                                 outer_elem_stack,
                                 extra_inherited_cp,
+                                &merged_shadow_funcs,
                             );
                             host_override = ov;
                             host_custom_props = hcp;
@@ -17780,6 +18992,7 @@ fn eval_shadow_light_child(
                 outer_svg_idx,
                 &full_stack,
                 Some(&slots.host_custom_props),
+                &outer_svg_idx.css_functions,
             );
             (
                 Some(slot_state),
@@ -17897,10 +19110,15 @@ fn build_elem_match_info(
         let k: &str = a.name.local.as_ref();
         attr_pairs.push((k.to_ascii_lowercase(), a.value.to_string()));
     }
+    let ns_kind = match &node.data {
+        NodeData::Element { name, .. } => elem_ns(name.ns.as_ref()),
+        _ => DomNs::Html,
+    };
     ElemMatchInfo {
         elem_ptr: std::rc::Rc::as_ptr(node) as usize,
         node: node.clone(),
         parent_node: parent_node.cloned(),
+        ns_kind,
         tag_low: local_low.to_owned(),
         id,
         classes,
@@ -19691,6 +20909,14 @@ fn analyze_shadow_template_pass1(
     }
 
     let scoping = parse_shadow_scoping_css(&css_buf);
+    let mut merged_p1_funcs = scoping.css_functions.clone();
+    if let Some(o) = outer_svg_idx {
+        for (fk, fv) in &o.css_functions {
+            merged_p1_funcs
+                .entry(fk.clone())
+                .or_insert_with(|| fv.clone());
+        }
+    }
     let empty_reg_props: HashMap<String, RegisteredCssProperty> = HashMap::new();
     let pass1_outer_ancs =
         collect_pass1_outer_containers(outer_ancestors, outer_svg_idx, base_inherited_cp);
@@ -19732,6 +20958,7 @@ fn analyze_shadow_template_pass1(
         parent_summary.as_ref(),
         outer_svg_idx,
         &anc_cp,
+        &merged_p1_funcs,
     );
     // Round 56 (X2165/#9931-#9932) & Round 58 (X2271/#9966-#9968 & X1771 delonly):
     // irreversible hiding (`display:none` / `other_hide` / applicable `content-visibility:hidden`)
@@ -19749,6 +20976,7 @@ fn analyze_shadow_template_pass1(
         node: markup5ever_rcdom::Node::new(NodeData::Document),
         elem_ptr: 0,
         parent_node: None,
+        ns_kind: DomNs::Html,
         tag_low: host_low,
         id: None,
         classes: Vec::new(),
@@ -20000,6 +21228,7 @@ fn analyze_shadow_template_pass1(
                             None,
                             None,
                             &slot_inherited_cp,
+                            &merged_p1_funcs,
                         );
                         if inner_ov.visibility == Some(PropVisOutcome::Show) {
                             slot_sets_vis = true;
@@ -20079,6 +21308,7 @@ fn analyze_shadow_template_pass1(
                         p_tag.as_ref(),
                         None,
                         sl_base_cp,
+                        &merged_p1_funcs,
                     );
                     if sl_ov.display == Some(PropVisOutcome::Hide)
                         || sl_ov.other_hide
@@ -20350,6 +21580,10 @@ fn strip_unslotted_shadow_light_dom(
                                                         }
                                                     }
                                                     if !child_is_host && !matched_sl.is_empty() {
+                                                        let empty_p1_f: HashMap<String, CssCustomFunction> = HashMap::new();
+                                                        let doc_f = outer_svg_idx
+                                                            .map(|o| &o.css_functions)
+                                                            .unwrap_or(&empty_p1_f);
                                                         let (sl_ov, _) = resolve_shadow_cascade_pass1(
                                                             &[],
                                                             &matched_sl,
@@ -20357,6 +21591,7 @@ fn strip_unslotted_shadow_light_dom(
                                                             Some(&tag),
                                                             outer_svg_idx,
                                                             &analysis.host_custom_props,
+                                                            doc_f,
                                                         );
                                                         let sl_vis_unrescued = sl_ov.visibility
                                                             == Some(PropVisOutcome::Hide)

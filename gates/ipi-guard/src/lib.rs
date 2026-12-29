@@ -4216,4 +4216,59 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round61_value_funcs_namespace_and_fieldset_disabled() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Family 1: Value-computing functions (if(), @function, attr()) + consistent unknown policy
+            ("X2366 if(media true -> none)", format!("<style>.x{{display:if(media(width > 0px): none; else: inline)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2367 if(media true -> inline)", format!("<style>.x{{display:if(media(width > 0px): inline; else: none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2368 if(style true -> none)", format!("<style>.x{{--k:1;display:if(style(--k:1): none; else: inline)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2369 if(style false -> inline)", format!("<style>.x{{--k:2;display:if(style(--k:1): none; else: inline)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2370 if(supports true -> none)", format!("<style>.x{{display:if(supports(display:flex): none)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2371 if(supports false, no else -> IACVT visible)", format!("<style>.x{{display:if(supports(display:nope): none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2372 @function --f(){result:none}", format!("<style>@function --f(){{result:none}}.x{{display:--f()}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2373 @function --f(){result:inline}", format!("<style>@function --f(){{result:inline}}.x{{display:--f()}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2374 @function --g(--x){result:var(--x)} --g(none)", format!("<style>@function --g(--x){{result:var(--x)}}.x{{display:--g(none)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2375 undefined --g(none) -> IACVT visible", format!("<style>.x{{display:--g(none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2376 attr present none", format!("<style>.x{{display:attr(data-d type(<custom-ident>),inline)}}</style>\n\n<span class=\"x\" data-d=\"none\">{w}</span>"), true),
+            ("X2377 attr missing -> fallback inline", format!("<style>.x{{display:attr(data-d type(<custom-ident>),inline)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2406 :host{display:if(media -> none)}", format!("<div><template shadowrootmode=\"open\"><style>:host{{display:if(media(width > 0px): none; else: block)}}</style><slot></slot></template>{w}</div>"), true),
+            ("X2406b :host{display:if(media -> block)}", format!("<div><template shadowrootmode=\"open\"><style>:host{{display:if(media(width > 0px): block; else: none)}}</style><slot></slot></template>{w}</div>"), false),
+            ("X2408 doc @function called from :host", format!("<style>@function --f(){{result:none}}</style>\n\n<div><template shadowrootmode=\"open\"><style>:host{{display:--f()}}</style><slot></slot></template>{w}</div>"), true),
+            ("X2409 shadow @function does NOT leak to doc", format!("<div><template shadowrootmode=\"open\"><style>@function --f(){{result:none}}</style><slot></slot></template>ok</div>\n\n<style>.x{{display:--f()}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2411 slot{display:attr(...,block)} missing attr -> visible", format!("<div><template shadowrootmode=\"open\"><style>slot{{display:attr(data-d type(<custom-ident>),block)}}</style><slot></slot></template>{w}</div>"), false),
+            ("X2411b slot{display:attr(...,block)} attr=none -> hidden", format!("<div><template shadowrootmode=\"open\"><style>slot{{display:attr(data-d type(<custom-ident>),block)}}</style><slot data-d=\"none\"></slot></template>{w}</div>"), true),
+            ("Policy#1 unknown if() query hidden on doc", format!("<style>.x{{display:if(unknown-query(1): inline; else: inline)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("Policy#1 unknown if() query hidden on :host", format!("<div><template shadowrootmode=\"open\"><style>:host{{display:if(unknown-query(1): block; else: block)}}</style><slot></slot></template>{w}</div>"), true),
+            // Family 2: CSS @namespace (X2400, X2401, X2402)
+            ("X2400 *|span.x hides HTML span", format!("<style>*|span.x{{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2401 @namespace svg default does NOT hide HTML span", format!("<style>@namespace url(http://www.w3.org/2000/svg); span.x{{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X2401b @namespace svg default DOES hide SVG text", format!("<style>@namespace url(http://www.w3.org/2000/svg); text.x{{display:none}}</style>\n\n<svg width=\"300\" height=\"30\"><text y=\"15\" class=\"x\">{w}</text></svg>"), true),
+            ("X2402 @namespace h xhtml h|span.x hides HTML span", format!("<style>@namespace h url(http://www.w3.org/1999/xhtml); h|span.x{{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X2402b undeclared prefix z|span.x does NOT match", format!("<style>z|span.x{{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // Family 3: <fieldset disabled> + first <legend> child exception (X2380, X2381)
+            ("X2380 fieldset disabled -> button:disabled hidden", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><button>{w}</button></fieldset>"), true),
+            ("X2381 fieldset disabled first legend -> button NOT disabled", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><legend><button>{w}</button></legend></fieldset>"), false),
+            ("X2381b fieldset disabled 2nd legend -> button IS disabled", format!("<style>button:disabled{{display:none}}</style>\n\n<fieldset disabled><legend>first</legend><legend><button>{w}</button></legend></fieldset>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
