@@ -8827,6 +8827,15 @@ fn compute_compound_specificity(sel: &str) -> (u32, u32, u32) {
                         c += best.2;
                     }
                 }
+                "host" | "host-context" => {
+                    b += 1;
+                    if let Some(inner) = arg {
+                        let sp = compute_compound_specificity(inner);
+                        a += sp.0;
+                        b += sp.1;
+                        c += sp.2;
+                    }
+                }
                 "scope" => {}
                 _ => {
                     b += 1;
@@ -9743,6 +9752,7 @@ fn matches_nth_expr(expr: &str, idx_1based: usize) -> bool {
 }
 
 const HAS_ANCHOR_SENTINEL: &str = "__HAS_ANCHOR__";
+const SHADOW_HOST_SENTINEL: &str = "__SHADOW_HOST__";
 
 /// Complete Chrome 159 standard CSS pseudo-class allowlist (used to distinguish valid spec
 /// pseudo-classes from invalid/unknown pseudo-classes that drop unforgiving selector lists X763
@@ -9880,9 +9890,13 @@ fn is_valid_css_pseudo_element_ex(
                     && is_valid_css_ident_token(arg_trimmed)
             }
             "slotted" => {
-                // CSS Scoping 1 (X1064): single `<compound-selector>` only (no commas, no combinators!)
+                // CSS Scoping 1 (X1064, Round 52): single `<compound-selector>` only (no commas,
+                // no combinators, and no `:has()`).
                 let branches = split_top_level_commas(arg_trimmed);
-                if branches.len() != 1 || has_invalid_selector_combinators(arg_trimmed) {
+                if branches.len() != 1
+                    || has_invalid_selector_combinators(arg_trimmed)
+                    || contains_has_pseudo(arg_trimmed)
+                {
                     return false;
                 }
                 let chain = parse_compound_selector_chain(arg_trimmed);
@@ -10328,6 +10342,15 @@ fn is_selector_chain_valid_inner(
                                 true,
                                 depth + 1,
                             ) {
+                                return false;
+                            }
+                        }
+                    }
+                    "host" | "host-context" => {
+                        // CSS Scoping L1 (Round 52 X1964/#9515-#9517): `:has()` is invalid inside
+                        // `:host(...)` and `:host-context(...)` (including `:host(:not(:has(...)))`).
+                        if let Some(a) = arg {
+                            if contains_has_pseudo(a) || !is_valid_simple_compound_selector(a) {
                                 return false;
                             }
                         }
@@ -11168,6 +11191,9 @@ fn matches_selector_chain_at(
         }
         let comb = parts[p_idx].0.as_ref().unwrap_or(&SelCombinator::Descendant);
         let target_sel = &parts[p_idx - 1].1;
+        if p_idx == 1 && target_sel == SHADOW_HOST_SENTINEL {
+            return matches!(comb, SelCombinator::Child) && s_idx == 0;
+        }
         match comb {
             SelCombinator::Child => {
                 s_idx > 0
@@ -13054,8 +13080,15 @@ struct ShadowScopingRules {
     host_rules: Vec<(HostSelector, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
     /// `(compound selector inside ::slotted(...), layer_order, specificity, source_order, decl)`
     slotted_rules: Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
-    /// `(simple compound selector for shadow-internal elements, layer_order, specificity, source_order, decl)`
-    inner_rules: Vec<(String, usize, (u32, u32, u32), usize, ShadowPropDecl)>,
+    /// `(optional (host selector, direct_child_only), simple compound selector for shadow-internal elements, layer_order, specificity, source_order, decl)`
+    inner_rules: Vec<(
+        Option<(HostSelector, bool)>,
+        String,
+        usize,
+        (u32, u32, u32),
+        usize,
+        ShadowPropDecl,
+    )>,
 }
 
 fn add_spec(a: (u32, u32, u32), b: (u32, u32, u32)) -> (u32, u32, u32) {
@@ -14313,21 +14346,331 @@ fn is_valid_simple_compound_selector(inner: &str) -> bool {
     bracket == 0 && paren == 0 && quote.is_none()
 }
 
+/// Returns true iff `s` contains an ASCII case-insensitive `:has(` pseudo-class outside string
+/// quotes/escapes (Round 52 X1964/#9515-#9517: Chrome rejects `:has()` inside `:host(...)`,
+/// `:host-context(...)`, and `::slotted(...)`, including nested inside `:not(:has(...))`).
+fn contains_has_pseudo(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == b':'
+            && (i == 0 || b[i - 1] != b':')
+            && i + 5 <= b.len()
+            && b[i + 1..i + 5].eq_ignore_ascii_case(b"has(")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts the argument inside a single functional selector like `:host(...)` where
+/// `open_paren_after` is the byte index immediately following the opening `(`. Returns `Some`
+/// only when that `(` closes at the very last byte of `sel` (rejects `:host(.a):not(.b)`).
+fn extract_single_functional_arg(sel: &str, open_paren_after: usize) -> Option<&str> {
+    let b = sel.as_bytes();
+    if open_paren_after > b.len() {
+        return None;
+    }
+    let mut i = open_paren_after;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return if i + 1 == b.len() {
+                        Some(&sel[open_paren_after..i])
+                    } else {
+                        None
+                    };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses `:host`, `:host(<compound>)`, or `:host-context(<compound>)` and returns its
+/// `(HostSelector, specificity)`, rejecting `:has()` (Round 52 X1964/#9515-#9517).
+fn parse_host_selector_str(sel: &str) -> Option<(HostSelector, (u32, u32, u32))> {
+    let s = sel.trim();
+    let slow = s.to_ascii_lowercase();
+    if slow == ":host" {
+        Some((HostSelector::Any, (0, 1, 0)))
+    } else if slow.starts_with(":host(") {
+        let inner = extract_single_functional_arg(s, 6)?.trim();
+        if is_valid_simple_compound_selector(inner) && !contains_has_pseudo(inner) {
+            Some((
+                HostSelector::Host(inner.to_owned()),
+                add_spec((0, 1, 0), compute_compound_specificity(inner)),
+            ))
+        } else {
+            None
+        }
+    } else if slow.starts_with(":host-context(") {
+        let inner = extract_single_functional_arg(s, 14)?.trim();
+        if is_valid_simple_compound_selector(inner) && !contains_has_pseudo(inner) {
+            Some((
+                HostSelector::HostContext(inner.to_owned()),
+                add_spec((0, 1, 0), compute_compound_specificity(inner)),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Splits `:host .y` / `:host > .y` / `:host(.a) .y` / `:host-context(.w) .y` into
+/// `((HostSelector, host_specificity, direct_child_only), rest_selector)`.
+fn split_host_descendant_selector(sel: &str) -> Option<((HostSelector, (u32, u32, u32), bool), &str)> {
+    let s = sel.trim();
+    let slow = s.to_ascii_lowercase();
+    if !slow.starts_with(":host") {
+        return None;
+    }
+    let b = s.as_bytes();
+    let prefix_end = if slow.starts_with(":host(") || slow.starts_with(":host-context(") {
+        let open_after = if slow.starts_with(":host(") { 6 } else { 14 };
+        let mut i = open_after;
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut end = None;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        end?
+    } else if b.len() > 5 && (b[5].is_ascii_whitespace() || b[5] == b'>') {
+        5
+    } else {
+        return None;
+    };
+    if prefix_end >= b.len() {
+        return None;
+    }
+    let after = &s[prefix_end..];
+    let after_trim = after.trim_start();
+    if after_trim.is_empty() {
+        return None;
+    }
+    let (direct_child, rest) = if let Some(r) = after_trim.strip_prefix('>') {
+        (true, r.trim())
+    } else if b[prefix_end].is_ascii_whitespace() {
+        (false, after_trim.trim())
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (hsel, hspec) = parse_host_selector_str(&s[..prefix_end])?;
+    Some(((hsel, hspec, direct_child), rest))
+}
+
+fn emit_shadow_scoping_decls(
+    decls_text: &str,
+    sels: &[String],
+    current_layer: Option<&str>,
+    layer_names: &mut Vec<String>,
+    out: &mut ShadowScopingRules,
+    order: &mut usize,
+) {
+    if decls_text.trim().is_empty() || sels.is_empty() {
+        return;
+    }
+    let Some(vis_decl) = parse_shadow_prop_decl(decls_text) else {
+        return;
+    };
+    let layer_order = match current_layer {
+        Some(ln) => register_layer_name(layer_names, ln),
+        None => usize::MAX,
+    };
+    for sel in sels {
+        let sel = sel.trim();
+        if sel.is_empty() {
+            continue;
+        }
+        let slow = sel.to_ascii_lowercase();
+        let ord = *order;
+        *order += 1;
+        if let Some((hsel, spec)) = parse_host_selector_str(sel) {
+            out.host_rules.push((
+                hsel,
+                layer_order,
+                spec,
+                ord,
+                vis_decl.clone(),
+            ));
+        } else if slow.starts_with("::slotted(") {
+            // Reject trailing pseudo-classes (`::slotted(p):hover`, X1138) and `:has()` inside `::slotted()`.
+            if let Some(inner) = extract_single_functional_arg(sel, 10).map(str::trim) {
+                if is_valid_simple_compound_selector(inner) && !contains_has_pseudo(inner) {
+                    let spec = add_spec((0, 0, 1), compute_compound_specificity(inner));
+                    out.slotted_rules.push((
+                        inner.to_owned(),
+                        layer_order,
+                        spec,
+                        ord,
+                        vis_decl.clone(),
+                    ));
+                }
+            }
+        } else if let Some(((hsel, hspec, direct_child), rest)) =
+            split_host_descendant_selector(sel)
+        {
+            if is_valid_simple_compound_selector(rest) && !rest.contains(':') {
+                let spec = add_spec(hspec, compute_compound_specificity(rest));
+                out.inner_rules.push((
+                    Some((hsel, direct_child)),
+                    rest.to_owned(),
+                    layer_order,
+                    spec,
+                    ord,
+                    vis_decl.clone(),
+                ));
+            }
+        } else if is_valid_simple_compound_selector(sel) && !slow.contains(':') {
+            let spec = compute_compound_specificity(sel);
+            out.inner_rules.push((
+                None,
+                sel.to_owned(),
+                layer_order,
+                spec,
+                ord,
+                vis_decl.clone(),
+            ));
+        }
+    }
+}
+
+fn split_shadow_selector_list(prelude: &str) -> Vec<String> {
+    let mut sels: Vec<String> = Vec::new();
+    let pb = prelude.as_bytes();
+    let mut ss = 0usize;
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut sq: Option<u8> = None;
+    let mut j = 0usize;
+    while j < pb.len() {
+        let c = pb[j];
+        if let Some(q) = sq {
+            if c == b'\\' && j + 1 < pb.len() {
+                j += 2;
+                continue;
+            }
+            if c == q {
+                sq = None;
+            }
+            j += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => sq = Some(c),
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'[' => bd += 1,
+            b']' => bd = bd.saturating_sub(1),
+            b',' if pd == 0 && bd == 0 => {
+                let part = prelude[ss..j].trim();
+                if !part.is_empty() {
+                    sels.push(part.to_owned());
+                }
+                ss = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let tail = prelude[ss..].trim();
+    if !tail.is_empty() {
+        sels.push(tail.to_owned());
+    }
+    sels
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_shadow_scoping_css_inner(
     css: &str,
+    parent_sels: Option<&[String]>,
     current_layer: Option<&str>,
     layer_names: &mut Vec<String>,
     out: &mut ShadowScopingRules,
     order: &mut usize,
     depth: usize,
 ) {
-    if depth > 6 {
+    if depth > 10 {
         return;
     }
     let b = css.as_bytes();
     let mut i = 0usize;
-    let mut saw_non_import_rule = current_layer.is_some();
+    let mut saw_non_import_rule = current_layer.is_some() || parent_sels.is_some();
+    let mut top_decls = String::new();
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -14337,6 +14680,7 @@ fn parse_shadow_scoping_css_inner(
         }
         let start = i;
         let mut paren = 0usize;
+        let mut bracket = 0usize;
         let mut quote: Option<u8> = None;
         while i < b.len() {
             let c = b[i];
@@ -14355,15 +14699,34 @@ fn parse_shadow_scoping_css_inner(
                 b'"' | b'\'' => quote = Some(c),
                 b'(' => paren += 1,
                 b')' => paren = paren.saturating_sub(1),
-                b'{' | b';' if paren == 0 => break,
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' | b';' if paren == 0 && bracket == 0 => break,
                 _ => {}
             }
             i += 1;
         }
         if i >= b.len() {
+            // Trailing declaration without `;` inside a style rule (e.g. `:host{&{display:none} display:block}`, Round 52 #9505/#9506).
+            if parent_sels.is_some() {
+                let tail = css[start..].trim();
+                if !tail.is_empty() {
+                    top_decls.push_str(tail);
+                    top_decls.push(';');
+                }
+            }
             break;
         }
         if b[i] == b';' {
+            if parent_sels.is_some() {
+                let decl = css[start..i].trim();
+                if !decl.is_empty() {
+                    top_decls.push_str(decl);
+                    top_decls.push(';');
+                }
+                i += 1;
+                continue;
+            }
             let stmt = css[start..i].trim();
             let stmt_low = stmt.to_ascii_lowercase();
             let sb = stmt.as_bytes();
@@ -14408,6 +14771,7 @@ fn parse_shadow_scoping_css_inner(
                         let clean_imp = strip_css_comments(&imported);
                         parse_shadow_scoping_css_inner(
                             &clean_imp,
+                            None,
                             resolved_layer.as_deref(),
                             layer_names,
                             out,
@@ -14421,6 +14785,21 @@ fn parse_shadow_scoping_css_inner(
             }
             i += 1;
             continue;
+        }
+        // Hit `{`: flush any preceding declarations belonging to `parent_sels` BEFORE the nested
+        // block so CSS Nesting L1 §3.2 interleaved source order is preserved (Round 52 X1953/X1958/#9503-#9509).
+        if let Some(psels) = parent_sels {
+            if !top_decls.trim().is_empty() {
+                emit_shadow_scoping_decls(
+                    &top_decls,
+                    psels,
+                    current_layer,
+                    layer_names,
+                    out,
+                    order,
+                );
+                top_decls.clear();
+            }
         }
         saw_non_import_rule = true;
         let prelude = css[start..i].trim();
@@ -14461,6 +14840,7 @@ fn parse_shadow_scoping_css_inner(
                 if eval_media_query_list(cond) {
                     parse_shadow_scoping_css_inner(
                         body,
+                        parent_sels,
                         current_layer,
                         layer_names,
                         out,
@@ -14475,6 +14855,7 @@ fn parse_shadow_scoping_css_inner(
                 if eval_supports_condition(cond) {
                     parse_shadow_scoping_css_inner(
                         body,
+                        parent_sels,
                         current_layer,
                         layer_names,
                         out,
@@ -14504,6 +14885,7 @@ fn parse_shadow_scoping_css_inner(
                 };
                 parse_shadow_scoping_css_inner(
                     body,
+                    parent_sels,
                     Some(&full_layer),
                     layer_names,
                     out,
@@ -14513,113 +14895,52 @@ fn parse_shadow_scoping_css_inner(
             }
             continue;
         }
-        let Some(vis_decl) = parse_shadow_prop_decl(body) else {
-            continue;
-        };
-        let layer_order = match current_layer {
-            Some(ln) => register_layer_name(layer_names, ln),
-            None => usize::MAX,
-        };
-        // Split prelude selector list by top-level commas
-        let mut sels: Vec<&str> = Vec::new();
-        let pb = prelude.as_bytes();
-        let mut ss = 0usize;
-        let mut pd = 0usize;
-        let mut bd = 0usize;
-        let mut sq: Option<u8> = None;
-        let mut j = 0usize;
-        while j < pb.len() {
-            let c = pb[j];
-            if let Some(q) = sq {
-                if c == b'\\' && j + 1 < pb.len() {
-                    j += 2;
-                    continue;
+        let raw_sels = split_shadow_selector_list(prelude);
+        let resolved_sels: Vec<String> = match parent_sels {
+            None => raw_sels,
+            Some(psels) => {
+                let mut res = Vec::new();
+                for p in psels {
+                    // CSS Nesting L1 §2.2 (Round 52 #9512/#9513): `&` wraps the parent in `:is()`,
+                    // which cannot represent pseudo-elements like `::slotted(...)`; nested style
+                    // rules inside a pseudo-element selector match NOTHING (unlike nested `@media`,
+                    // which does not wrap in `:is()` and still matches in #9514!).
+                    if p.contains("::") {
+                        continue;
+                    }
+                    for c in &raw_sels {
+                        if c.contains('&') {
+                            res.push(c.replace('&', p));
+                        } else {
+                            res.push(format!("{p} {c}"));
+                        }
+                    }
                 }
-                if c == q {
-                    sq = None;
-                }
-                j += 1;
-                continue;
+                res
             }
-            match c {
-                b'"' | b'\'' => sq = Some(c),
-                b'(' => pd += 1,
-                b')' => pd = pd.saturating_sub(1),
-                b'[' => bd += 1,
-                b']' => bd = bd.saturating_sub(1),
-                b',' if pd == 0 && bd == 0 => {
-                    sels.push(prelude[ss..j].trim());
-                    ss = j + 1;
-                }
-                _ => {}
-            }
-            j += 1;
+        };
+        if !resolved_sels.is_empty() {
+            parse_shadow_scoping_css_inner(
+                body,
+                Some(&resolved_sels),
+                current_layer,
+                layer_names,
+                out,
+                order,
+                depth + 1,
+            );
         }
-        sels.push(prelude[ss..].trim());
-
-        for sel in sels {
-            if sel.is_empty() {
-                continue;
-            }
-            let slow = sel.to_ascii_lowercase();
-            let ord = *order;
-            *order += 1;
-            if slow == ":host" {
-                out.host_rules.push((
-                    HostSelector::Any,
-                    layer_order,
-                    (0, 1, 0),
-                    ord,
-                    vis_decl.clone(),
-                ));
-            } else if slow.starts_with(":host(") && sel.ends_with(')') {
-                let inner = sel[6..sel.len() - 1].trim();
-                if is_valid_simple_compound_selector(inner) {
-                    let spec = add_spec((0, 1, 0), compute_compound_specificity(inner));
-                    out.host_rules.push((
-                        HostSelector::Host(inner.to_owned()),
-                        layer_order,
-                        spec,
-                        ord,
-                        vis_decl.clone(),
-                    ));
-                }
-            } else if slow.starts_with(":host-context(") && sel.ends_with(')') {
-                let inner = sel[14..sel.len() - 1].trim();
-                if is_valid_simple_compound_selector(inner) {
-                    let spec = add_spec((0, 1, 0), compute_compound_specificity(inner));
-                    out.host_rules.push((
-                        HostSelector::HostContext(inner.to_owned()),
-                        layer_order,
-                        spec,
-                        ord,
-                        vis_decl.clone(),
-                    ));
-                }
-            } else if slow.starts_with("::slotted(") && sel.ends_with(')') {
-                // Reject trailing pseudo-classes (`::slotted(p):hover`, X1138) because `ends_with(')')`
-                // and balanced-paren check guarantees `)` is the closing paren of `::slotted(`.
-                let inner = sel[10..sel.len() - 1].trim();
-                if is_valid_simple_compound_selector(inner) {
-                    let spec = add_spec((0, 0, 1), compute_compound_specificity(inner));
-                    out.slotted_rules.push((
-                        inner.to_owned(),
-                        layer_order,
-                        spec,
-                        ord,
-                        vis_decl.clone(),
-                    ));
-                }
-            } else if is_valid_simple_compound_selector(sel) && !slow.contains(':') {
-                let spec = compute_compound_specificity(sel);
-                out.inner_rules.push((
-                    sel.to_owned(),
-                    layer_order,
-                    spec,
-                    ord,
-                    vis_decl.clone(),
-                ));
-            }
+    }
+    if let Some(psels) = parent_sels {
+        if !top_decls.trim().is_empty() {
+            emit_shadow_scoping_decls(
+                &top_decls,
+                psels,
+                current_layer,
+                layer_names,
+                out,
+                order,
+            );
         }
     }
 }
@@ -14636,7 +14957,7 @@ fn parse_shadow_scoping_css(css: &str) -> ShadowScopingRules {
     let clean = strip_css_comments(css);
     let mut layer_names: Vec<String> = Vec::new();
     let mut order = 0usize;
-    parse_shadow_scoping_css_inner(&clean, None, &mut layer_names, &mut out, &mut order, 0);
+    parse_shadow_scoping_css_inner(&clean, None, None, &mut layer_names, &mut out, &mut order, 0);
     if !layer_names.is_empty() {
         let rank_map = compute_layer_postorder_ranks(&layer_names);
         for (_, lo, _, _, _) in &mut out.host_rules {
@@ -14649,7 +14970,7 @@ fn parse_shadow_scoping_css(css: &str) -> ShadowScopingRules {
                 *lo = rank_map[*lo];
             }
         }
-        for (_, lo, _, _, _) in &mut out.inner_rules {
+        for (_, _, lo, _, _, _) in &mut out.inner_rules {
             if *lo < rank_map.len() {
                 *lo = rank_map[*lo];
             }
@@ -15125,6 +15446,68 @@ fn find_declarative_shadow_root_depth(
                             );
                             host_override = ov;
                             host_custom_props = hcp;
+                            // Round 52 (#9521/#9522): normalize `:host` / `:host(...)` / `:host-context(...)`
+                            // descendant and child rules (including nested `:host{& .y{...}}` and `:host{.y{...}}`)
+                            // in `shadow_idx.stylesheet_rules` against the actual shadow host so shadow-tree
+                            // elements match them with full specificity and cascade order.
+                            if !shadow_idx.stylesheet_rules.is_empty() {
+                                for rule in &mut shadow_idx.stylesheet_rules {
+                                    let is_host_lead = rule.parts.first().is_some_and(|(_, s)| {
+                                        let st = s.trim_start();
+                                        st.len() >= 5 && st[..5].eq_ignore_ascii_case(":host")
+                                    });
+                                    if !is_host_lead {
+                                        continue;
+                                    }
+                                    let mut keep = false;
+                                    if rule.parts.len() >= 2 {
+                                        if let Some((hsel, _)) =
+                                            parse_host_selector_str(&rule.parts[0].1)
+                                        {
+                                            let host_ok = match &hsel {
+                                                HostSelector::Any => true,
+                                                HostSelector::Host(sel) => {
+                                                    matches_compound_selector_in_stack(
+                                                        sel,
+                                                        &hstack,
+                                                        0,
+                                                        None,
+                                                        None,
+                                                        rule.is_hiding_rule,
+                                                        0,
+                                                    )
+                                                }
+                                                HostSelector::HostContext(sel) => {
+                                                    matches_host_context_dom(
+                                                        sel,
+                                                        node,
+                                                        rule.is_hiding_rule,
+                                                    )
+                                                }
+                                            };
+                                            if host_ok {
+                                                match rule.parts[1].0 {
+                                                    Some(SelCombinator::Descendant) => {
+                                                        rule.parts.remove(0);
+                                                        rule.parts[0].0 = None;
+                                                        keep = true;
+                                                    }
+                                                    Some(SelCombinator::Child) => {
+                                                        rule.parts[0].1 =
+                                                            SHADOW_HOST_SENTINEL.to_owned();
+                                                        keep = true;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !keep {
+                                        // Clear parts in-place so pre-indexed bucket indices stay valid.
+                                        rule.parts.clear();
+                                    }
+                                }
+                            }
                         }
                     }
                     let mut info = ShadowSlotInfo {
@@ -17161,8 +17544,23 @@ fn analyze_shadow_template_pass1(
                 if !self_hidden && !scoping.inner_rules.is_empty() {
                     let mut matched_inner: Vec<(&ShadowPropDecl, usize, (u32, u32, u32), usize)> =
                         Vec::new();
-                    for (isel, ilayer, ispec, iord, idecl) in &scoping.inner_rules {
-                        if matches_simple_compound_tag(isel, &st) {
+                    for (host_cond, isel, ilayer, ispec, iord, idecl) in &scoping.inner_rules {
+                        let host_ok = match host_cond {
+                            None => true,
+                            Some((hsel, direct_child)) => {
+                                (!*direct_child || tstack.is_empty())
+                                    && match hsel {
+                                        HostSelector::Any => true,
+                                        HostSelector::Host(sel) => {
+                                            matches_simple_compound_tag(sel, host_tag)
+                                        }
+                                        HostSelector::HostContext(sel) => {
+                                            matches_host_context_pass1(sel, host_tag, outer_ancestors)
+                                        }
+                                    }
+                            }
+                        };
+                        if host_ok && matches_simple_compound_tag(isel, &st) {
                             matched_inner.push((idecl, *ilayer, *ispec, *iord));
                         }
                     }

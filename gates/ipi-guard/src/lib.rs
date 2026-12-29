@@ -3656,4 +3656,67 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn round52_shadow_nesting_and_host_has() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let hs = |css: &str| format!("<div>{}<span>{w}</span></div>", t(&format!("<style>{css}</style>{s}")));
+        let st = |css: &str| format!("<div>{}</div>", t(&format!("<style>{css}</style><span class=\"y\">{w}</span>")));
+
+        // Visible cases in open-probe-52b (9502, 9503, 9505, 9508, 9511, 9513, 9515, 9517, 9518)
+        let keep_cases = [
+            ("9502 shadow :host{&{block}}", h1(":host{&{display:block}}")),
+            ("9503 / X1953 shadow :host{none; &{block}}", h1(":host{display:none; &{display:block}}")),
+            ("9505 shadow :host{&{none} block}", h1(":host{&{display:none} display:block}")),
+            ("9508 shadow :host{none; @media all{block}}", h1(":host{display:none; @media all{display:block}}")),
+            ("9511 shadow :host{@media not all{none}}", h1(":host{@media not all{display:none}}")),
+            ("9513 shadow ::slotted(span){&{none}}", hs("::slotted(span){&{display:none}}")),
+            ("9515 / X1964 shadow :host(:has(span)){none}", hs(":host(:has(span)){display:none}")),
+            ("9517 shadow :host(:not(:has(span))){none}", hs(":host(:not(:has(span))){display:none}")),
+            ("9518 shadow tree .y{none; &{inline}}", st(".y{display:none; &{display:inline}}")),
+            ("extra :host(.nope){.y{none}} on plain div", st(":host(.nope){.y{display:none}}")),
+            ("extra :host > .y on nested span", format!("<div>{}</div>", t(&format!("<style>:host > .y{{display:none}}</style><p><span class=\"y\">{w}</span></p>")))),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-52b (9501, 9504, 9506, 9507, 9509, 9510, 9512, 9514, 9516, 9519, 9520, 9521, 9522)
+        let hide_cases = [
+            ("9501 / X1952 shadow :host{&{none}}", h1(":host{&{display:none}}")),
+            ("9504 shadow :host{block; &{none}}", h1(":host{display:block; &{display:none}}")),
+            ("9506 / X1958 shadow :host{&{block} none}", h1(":host{&{display:block} display:none}")),
+            ("9507 / X1955 shadow :host{@media all{none}}", h1(":host{@media all{display:none}}")),
+            ("9509 shadow :host{@media all{block} none}", h1(":host{@media all{display:block} display:none}")),
+            ("9510 shadow :host{@supports (display:grid){none}}", h1(":host{@supports (display:grid){display:none}}")),
+            ("9512 shadow ::slotted(span){none; &{inline}}", hs("::slotted(span){display:none; &{display:inline}}")),
+            ("9514 shadow ::slotted(span){@media all{none}}", hs("::slotted(span){@media all{display:none}}")),
+            ("9516 shadow :host{none} :host(:has(span)){block}", hs(":host{display:none} :host(:has(span)){display:block}")),
+            ("9519 shadow tree .y{&{none}}", st(".y{&{display:none}}")),
+            ("9520 shadow tree .y{inline; @media all{none}}", st(".y{display:inline; @media all{display:none}}")),
+            ("9521 shadow :host{& .y{none}}", st(":host{& .y{display:none}}")),
+            ("9522 shadow :host{.y{none}}", st(":host{.y{display:none}}")),
+            ("extra :host(.hit){.y{none}} on div.hit", format!("<div class=\"hit\">{}</div>", t(&format!("<style>:host(.hit){{.y{{display:none}}}}</style><span class=\"y\">{w}</span>")))),
+            ("extra :host > .y on direct child", st(":host > .y{display:none}")),
+            ("extra :host{.y{none}} hiding slot wrapper", format!("<div>{}{w}</div>", t("<style>:host{.y{display:none}}</style><div class=\"y\"><slot></slot></div>"))),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }
