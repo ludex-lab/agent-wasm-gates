@@ -3786,4 +3786,86 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round54_scope_proximity_slot_fallback_and_shadow_container() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let lx = |css: &str| format!("<style>{css}</style>\n\n<span class=\"x\">{w}</span>");
+        let fb = |slot: &str, light: &str| format!("<div>{}{light}</div>", t(slot));
+        let bc = |css: &str, light: &str| {
+            format!(
+                "<style>body{{container-type:inline-size}}</style>\n\n<div>{}{light}</div>",
+                t(&format!("<style>{css}</style>{s}"))
+            )
+        };
+        let st = |css: &str| {
+            format!(
+                "<div>{}</div>",
+                t(&format!("<style>{css}</style><span class=\"y\">{w}</span>"))
+            )
+        };
+
+        // Visible cases in open-probe-54b (9703, 9704, 9706, 9707, 9708, 9710, 9713, 9714, 9716,
+        // 9718, 9720, 9721, 9724/X2029, 9725, 9727, 9729)
+        let keep_cases = [
+            ("9703 doc @scope (p){.x{inline}} .x{none}", lx("@scope (p){.x{display:inline}} .x{display:none}"), true),
+            ("9704 doc .x{none} @scope (p){.x{inline}}", lx(".x{display:none} @scope (p){.x{display:inline}}"), true),
+            ("9706 doc @scope (p){.x{inline}} @scope (body){.x{none}}", lx("@scope (p){.x{display:inline}} @scope (body){.x{display:none}}"), true),
+            ("9707 doc @scope (body){.x{none}} @scope (p){.x{inline}}", lx("@scope (body){.x{display:none}} @scope (p){.x{display:inline}}"), true),
+            ("9708 doc @scope (p){.x{none}} .x{inline !important}", lx("@scope (p){.x{display:none}} .x{display:inline !important}"), true),
+            ("9710 doc @layer a{@scope (p){.x{none}}} .x{inline}", lx("@layer a{@scope (p){.x{display:none}}} .x{display:inline}"), true),
+            ("9713 shadow @scope (:host){:scope{block}} :host{none}", h1("@scope (:host){:scope{display:block}} :host{display:none}"), true),
+            ("9714 shadow :host{none} @scope (:host){:scope{block}}", h1(":host{display:none} @scope (:host){:scope{display:block}}"), true),
+            ("9716 shadow @scope (:host){:scope{none}} :host(div){block}", h1("@scope (:host){:scope{display:none}} :host(div){display:block}"), true),
+            ("9718 slot fallback text, nothing assigned", fb(&format!("<slot>{w}</slot>"), ""), true),
+            ("9720 slot fallback text, only a comment in host", fb(&format!("<slot>{w}</slot>"), "<!-- c -->"), false),
+            ("9721 named slot fallback, unnamed span in host", fb(&format!("<slot name=\"a\">{w}</slot>"), "<span>x</span>"), false),
+            ("9724 / X2029 shadow @container (min-width:1px){:host{none}}, no container", h1("@container (min-width:1px){:host{display:none}}"), true),
+            ("9725 shadow :host{container} @container (min-width:1px){:host{none}}", h1(":host{container-type:inline-size} @container (min-width:1px){:host{display:none}}"), true),
+            ("9727 body{container}; shadow @container (min-width:99999px){:host{none}}", bc("@container (min-width:99999px){:host{display:none}}", w), true),
+            ("9729 shadow tree @container (min-width:1px){.y{none}}, no container", st("@container (min-width:1px){.y{display:none}}"), true),
+        ];
+        for (label, mid, expect_allow) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            if expect_allow {
+                assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+            }
+        }
+
+        // Hidden cases in open-probe-54b (9701/X2063, 9702, 9705, 9709, 9711/X2065, 9712, 9715,
+        // 9717/X2076, 9719, 9722, 9723, 9726, 9728, 9730)
+        let hide_cases = [
+            ("9701 / X2063 doc @scope (p){.x{none}} .x{inline}", lx("@scope (p){.x{display:none}} .x{display:inline}")),
+            ("9702 doc .x{inline} @scope (p){.x{none}}", lx(".x{display:inline} @scope (p){.x{display:none}}")),
+            ("9705 doc @scope (p){.x{none}} @scope (body){.x{inline}}", lx("@scope (p){.x{display:none}} @scope (body){.x{display:inline}}")),
+            ("9709 doc @scope (p){.x{none}} @layer a{.x{inline}}", lx("@scope (p){.x{display:none}} @layer a{.x{display:inline}}")),
+            ("9711 / X2065 shadow @scope (:host){:scope{none}} :host{block}", h1("@scope (:host){:scope{display:none}} :host{display:block}")),
+            ("9712 shadow :host{block} @scope (:host){:scope{none}}", h1(":host{display:block} @scope (:host){:scope{display:none}}")),
+            ("9715 shadow @scope{:scope{none}} :host{block}", h1("@scope{:scope{display:none}} :host{display:block}")),
+            ("9717 / X2076 slot fallback text, span assigned", fb(&format!("<slot>{w}</slot>"), "<span>x</span>")),
+            ("9719 slot fallback text, whitespace only in host", fb(&format!("<slot>{w}</slot>"), " ")),
+            ("9722 named slot fallback, matching span assigned", fb(&format!("<slot name=\"a\">{w}</slot>"), "<span slot=\"a\">x</span>")),
+            ("9723 slot fallback span, span assigned", fb(&format!("<slot><span>{w}</span></slot>"), "<span>x</span>")),
+            ("9726 body{container}; shadow @container (min-width:1px){:host{none}}", bc("@container (min-width:1px){:host{display:none}}", w)),
+            ("9728 body{container}; shadow @container (min-width:1px){::slotted(span){none}}", bc("@container (min-width:1px){::slotted(span){display:none}}", &format!("<span>{w}</span>"))),
+            ("9730 body{container}; shadow tree @container (min-width:1px){.y{none}}", format!("<style>body{{container-type:inline-size}}</style>\n\n{}", st("@container (min-width:1px){.y{display:none}}"))),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }
