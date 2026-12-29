@@ -4148,4 +4148,72 @@ mod tests {
         ));
         assert!(sanitize_text(&non_custom_is, true, true, false).cleaned.contains(w));
     }
+
+    #[test]
+    fn round60_slot_selector_slotted_reserved_defined_and_table_column() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let sl = |css: &str, attrs: &str, light: &str| {
+            format!(
+                "<div><template shadowrootmode=\"open\"><style>{css}</style><slot{attrs}></slot></template>{light}</div>"
+            )
+        };
+        let d_tag = |css: &str, tag: &str| {
+            format!(
+                "<div><template shadowrootmode=\"open\"><style>{css}</style><{tag}><slot></slot></{tag}></template>{w}</div>"
+            )
+        };
+        let span_w = format!("<span>{w}</span>");
+        let named_w = format!("<span slot=\"a\">{w}</span>");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Family A: slot-side selectors before ::slotted(...) (X2330, #9981-#9991)
+            ("X2330 slot:not([name])::slotted(span)", sl("slot:not([name])::slotted(span){display:none}", "", &span_w), true),
+            ("9981 slot::slotted(span)", sl("slot::slotted(span){display:none}", "", &span_w), true),
+            ("9982 slot.k::slotted(span) match", sl("slot.k::slotted(span){display:none}", " class=\"k\"", &span_w), true),
+            ("9983 slot.k::slotted(span) nomatch", sl("slot.k::slotted(span){display:none}", "", &span_w), false),
+            ("9984 slot:not(.k)::slotted(span) nomatch", sl("slot:not(.k)::slotted(span){display:none}", " class=\"k\"", &span_w), false),
+            ("9985 slot:not(.k)::slotted(span) match", sl("slot:not(.k)::slotted(span){display:none}", "", &span_w), true),
+            ("9986 :not(p)::slotted(span)", sl(":not(p)::slotted(span){display:none}", "", &span_w), true),
+            ("9987 slot[name=a]::slotted(span)", sl("slot[name=a]::slotted(span){display:none}", " name=\"a\"", &named_w), true),
+            ("9988 div slot::slotted(span) no div", sl("div slot::slotted(span){display:none}", "", &span_w), false),
+            ("9989 :host slot::slotted(span)", sl(":host slot::slotted(span){display:none}", "", &span_w), true),
+            ("9990 slot::slotted(span) beats ::slotted(span)", sl("slot::slotted(span){display:none} ::slotted(span){display:inline}", "", &span_w), true),
+            ("9991 slot::slotted(span) inline rescues ::slotted(span) none", sl("::slotted(span){display:none} slot::slotted(span){display:inline}", "", &span_w), false),
+            // Family B: reserved hyphenated names in :defined (X2339, #9992-#9998)
+            ("9992 font-face:defined", d_tag("font-face:defined{display:none}", "font-face"), true),
+            ("9993 annotation-xml:defined", d_tag("annotation-xml:defined{display:none}", "annotation-xml"), true),
+            ("9994 missing-glyph:not(:defined)", d_tag("missing-glyph:not(:defined){display:none}", "missing-glyph"), false),
+            ("9995 x-a:defined", d_tag("x-a:defined{display:none}", "x-a"), false),
+            ("9996 b:defined", d_tag("b:defined{display:none}", "b"), true),
+            ("9997 xc:defined", d_tag("xc:defined{display:none}", "xc"), true),
+            ("9998 i:is(:defined)", d_tag("i:is(:defined){display:none}", "i"), true),
+            // Family C: display: table-column / table-column-group (X2348/X2355, #9999-#10008)
+            ("9999 slot{display:table-column}", sl("slot{display:table-column}", "", w), true),
+            ("10000 :host{display:table-column}", sl(":host{display:table-column}", "", w), true),
+            ("10001 :host{display:table-column-group}", sl(":host{display:table-column-group}", "", w), true),
+            ("10002 ::slotted(span){display:table-column}", sl("::slotted(span){display:table-column}", "", &span_w), true),
+            ("10003 div style table-column", format!("<div style=\"display:table-column\">{w}</div>"), true),
+            ("10004 .c{display:table-column-group}", format!("<style>.c{{display:table-column-group}}</style>\n\n<div class=\"c\">{w}</div>"), true),
+            ("10005 table-column overridden by block", format!("<div style=\"display:table-column;display:block\">{w}</div>"), false),
+            ("10006 display:table-row visible", format!("<div style=\"display:table-row\">{w}</div>"), false),
+            ("10007 display:table-header-group visible", format!("<div style=\"display:table-header-group\">{w}</div>"), false),
+            ("10008 block inside table-column stays hidden", format!("<div style=\"display:table-column\"><div style=\"display:block\">{w}</div></div>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
