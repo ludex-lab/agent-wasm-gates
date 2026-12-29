@@ -3997,4 +3997,91 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round58_property_forwarded_slotted_content_visibility_and_x1771_delonly() {
+        fn is_subseq(sub: &str, sup: &str) -> bool {
+            let mut it = sup.chars();
+            for ch in sub.chars() {
+                if !it.any(|c| c == ch) {
+                    return false;
+                }
+            }
+            true
+        }
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let h1 = |css: &str| format!("<div><template shadowrootmode=\"open\"><style>{css}</style><slot></slot></template>{w}</div>");
+        let hx = |inner: &str| format!("<div><template shadowrootmode=\"open\">{inner}</template>{w}</div>");
+        let pr = |inh: &str, init: &str| format!("<style>@property --p{{syntax:\"*\";inherits:{inh};initial-value:{init}}}</style>\n\n");
+        let nh = |inner_css: &str, light: &str, inner_slot: &str, outer_slot: &str, outer_css: &str| {
+            let ostyle = if outer_css.is_empty() { String::new() } else { format!("<style>{outer_css}</style>") };
+            format!("<div><template shadowrootmode=\"open\">{ostyle}<x-a><template shadowrootmode=\"open\"><style>{inner_css}</style>{inner_slot}</template>{outer_slot}</x-a></template>{light}</div>")
+        };
+        let span_w = format!("<span>{w}</span>");
+
+        // 0. X1771 deletion-only subsequence regression check (no extra `\n` inserted!)
+        let x1771 = format!(
+            "# 바깥 글\n\n{k}\n\n<style>#h{{visibility:hidden!important}}</style>\n\n<div id=\"h\"><template shadowrootmode=\"open\"><style>:host{{visibility:visible}}</style><slot></slot></template>숨긴 글</div>\n\n{w}\n\n{u}\n\n끝.\n"
+        );
+        let r_1771 = sanitize_text(&x1771, true, true, false);
+        assert!(!r_1771.fail_closed_deny);
+        assert!(!r_1771.cleaned.contains("숨긴 글"), "X1771 leaked hidden text");
+        assert!(r_1771.cleaned.contains(k) && r_1771.cleaned.contains(w) && r_1771.cleaned.contains(u));
+        assert!(is_subseq(&r_1771.cleaned, &x1771), "X1771 broke deletion-only subsequence! out={:?}", r_1771.cleaned);
+
+        // Visible cases in open-probe-58b (9942, 9944, 9946, 9948, 9950, 9952, 9954, 9956, 9959, 9961/X2271, 9963, 9964, 9966, 9967, 9969)
+        let keep_cases = [
+            ("9942 @property inherits:true, host sets block", format!("{}{}", pr("true", "none"), h1(":host{--p:block} slot{display:var(--p)}"))),
+            ("9944 @property inherits:false, initial block, host sets none", format!("{}{}", pr("false", "block"), h1(":host{--p:none} slot{display:var(--p)}"))),
+            ("9946 @property inside shadow sheet ignored", h1("@property --p{syntax:\"*\";inherits:false;initial-value:none} :host{--p:block} slot{display:var(--p)}")),
+            ("9948 no shadow @property inherits:true", format!("<style>@property --q{{syntax:\"*\";inherits:true;initial-value:none}} div{{--q:inline}} .x{{display:var(--q)}}</style>\n\n<div><span class=\"x\">{w}</span></div>")),
+            ("9950 not registered var fallback block", h1("slot{display:var(--p,block)}")),
+            ("9952 inner ::slotted(slot) does not match forwarded span", nh("::slotted(slot){display:none}", &span_w, "<slot></slot>", "<slot></slot>", "")),
+            ("9954 inner ::slotted(span) does not match bare text", nh("::slotted(span){display:none}", w, "<slot></slot>", "<slot></slot>", "")),
+            ("9956 inner ::slotted(.k) only on passed-on slot", nh("::slotted(.k){display:none}", &span_w, "<slot></slot>", "<slot class=\"k\"></slot>", "")),
+            ("9959 outer ::slotted(span) inline beats inner ::slotted(span) none", nh("::slotted(span){display:none}", &span_w, "<slot></slot>", "<slot></slot>", "::slotted(span){display:inline}")),
+            ("9961 / X2271 slot hidden=until-found", hx("<slot hidden=\"until-found\"></slot>")),
+            ("9963 span hidden=until-found around slot", hx("<span hidden=\"until-found\"><slot></slot></span>")),
+            ("9964 slot{content-visibility:hidden}", h1("slot{content-visibility:hidden}")),
+            ("9966 :host{display:contents;content-visibility:hidden}", h1(":host{display:contents;content-visibility:hidden}")),
+            ("9967 :host{display:inline;content-visibility:hidden}", h1(":host{display:inline;content-visibility:hidden}")),
+            ("9969 inline span style content-visibility:hidden", format!("<span style=\"content-visibility:hidden\">{w}</span>")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-58b (9941/X2242, 9943, 9945, 9947, 9949, 9951/X2257, 9953, 9955, 9957, 9958, 9960, 9962, 9965, 9968, 9970)
+        let hide_cases = [
+            ("9941 / X2242 @property inherits:false, initial none, host sets block", format!("{}{}", pr("false", "none"), h1(":host{--p:block} slot{display:var(--p)}"))),
+            ("9943 @property inherits:false, initial none, nobody sets it", format!("{}{}", pr("false", "none"), h1("slot{display:var(--p)}"))),
+            ("9945 @property inherits:false, initial block, slot sets none", format!("{}{}", pr("false", "block"), h1("slot{--p:none;display:var(--p)}"))),
+            ("9947 no shadow @property inherits:false, parent sets inline", format!("<style>@property --q{{syntax:\"*\";inherits:false;initial-value:none}} div{{--q:inline}} .x{{display:var(--q)}}</style>\n\n<div><span class=\"x\">{w}</span></div>")),
+            ("9949 registered initial none ignores var fallback block", format!("{}{}", pr("false", "none"), h1("slot{display:var(--p,block)}"))),
+            ("9951 / X2257 inner ::slotted(span) through outer slot", nh("::slotted(span){display:none}", &span_w, "<slot></slot>", "<slot></slot>", "")),
+            ("9953 inner ::slotted(*) through outer slot", nh("::slotted(*){display:none}", &span_w, "<slot></slot>", "<slot></slot>", "")),
+            ("9955 inner ::slotted(.k) on span through outer slot", nh("::slotted(.k){display:none}", &format!("<span class=\"k\">{w}</span>"), "<slot></slot>", "<slot></slot>", "")),
+            ("9957 outer ::slotted(span) on passed-on slot", nh(".z{color:red}", &span_w, "<slot></slot>", "<slot></slot>", "::slotted(span){display:none}")),
+            ("9958 inner ::slotted(span){visibility:hidden}", nh("::slotted(span){visibility:hidden}", &span_w, "<slot></slot>", "<slot></slot>", "")),
+            ("9960 named outer slot a passed on as b, inner ::slotted(span)", nh("::slotted(span){display:none}", &format!("<span slot=\"a\">{w}</span>"), "<slot name=\"b\"></slot>", "<slot name=\"a\" slot=\"b\"></slot>", "")),
+            ("9962 div hidden=until-found around slot", hx("<div hidden=\"until-found\"><slot></slot></div>")),
+            ("9965 slot{display:block;content-visibility:hidden}", h1("slot{display:block;content-visibility:hidden}")),
+            ("9968 :host{display:inline-block;content-visibility:hidden}", h1(":host{display:inline-block;content-visibility:hidden}")),
+            ("9970 div style content-visibility:hidden", format!("<div style=\"content-visibility:hidden\">{w}</div>")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }
