@@ -3719,4 +3719,71 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round53_part_container_and_scope_in_shadow() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let t = |inner: &str| format!("<template shadowrootmode=\"open\">{inner}</template>");
+        let s = "<slot></slot>";
+        let h1 = |css: &str| format!("<div>{}{w}</div>", t(&format!("<style>{css}</style>{s}")));
+        let hs = |css: &str| format!("<div>{}<span>{w}</span></div>", t(&format!("<style>{css}</style>{s}")));
+        let st = |css: &str| format!("<div>{}</div>", t(&format!("<style>{css}</style><span class=\"y\">{w}</span>")));
+        let p = |css: &str, inner: &str| format!("<style>{css}</style>\n\n<div class=\"h\">{}</div>", t(inner));
+        let pw = |part: &str| format!("<span part=\"{part}\">{w}</span>");
+        let ex = |attr: &str| format!("<section{attr}>{}</section>", t(&pw("p")));
+
+        // Visible cases in open-probe-53b (9605, 9607, 9608, 9610, 9614, 9616, 9620, 9621, 9624, 9626, 9628)
+        let keep_cases = [
+            ("9605 doc div::part(q){none}, part=\"p\"", p("div::part(q){display:none}", &pw("p"))),
+            ("9607 doc div::part(p q){none}, part=\"p\"", p("div::part(p q){display:none}", &pw("p"))),
+            ("9608 doc span::part(p){none}, host is div", p("span::part(p){display:none}", &pw("p"))),
+            ("9610 / X2022 doc div::part(p){inline} over shadow span{none}", p("div::part(p){display:inline}", &format!("<style>span{{display:none}}</style>{}", pw("p")))),
+            ("9614 doc div::part(p){none}, no exportparts", p("div::part(p){display:none}", &ex(""))),
+            ("9616 doc div::part(p){none}, exportparts=\"p:r\"", p("div::part(p){display:none}", &ex(" exportparts=\"p:r\""))),
+            ("9620 shadow :host{container} @container (min-width:99999px){::slotted(span){none}}", hs(":host{container-type:inline-size} @container (min-width:99999px){::slotted(span){display:none}}")),
+            ("9621 shadow @container (min-width:1px){::slotted(span){none}}, no container", hs("@container (min-width:1px){::slotted(span){display:none}}")),
+            ("9624 shadow @scope (.nope){:scope{none}}", h1("@scope (.nope){:scope{display:none}}")),
+            ("9626 shadow @scope (:host){::slotted(span){none}}", hs("@scope (:host){::slotted(span){display:none}}")),
+            ("9628 shadow tree @scope (.nope){.y{none}}", st("@scope (.nope){.y{display:none}}")),
+        ];
+        for (label, mid) in keep_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(r.cleaned.contains(w), "{label}: visible W deleted! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(u), "{label}: visible U deleted! out={:?}", r.cleaned);
+            assert_eq!(r.hidden_tags_stripped, 0, "{label}: unexpected rewrite! out={:?}", r.cleaned);
+        }
+
+        // Hidden cases in open-probe-53b (9601..9604, 9606, 9609, 9611..9613, 9615, 9617..9619, 9622, 9623, 9625, 9627)
+        let hide_cases = [
+            ("9601 / X2019 doc div::part(p){none}", p("div::part(p){display:none}", &pw("p"))),
+            ("9602 / X2021 doc ::part(p){none}", p("::part(p){display:none}", &pw("p"))),
+            ("9603 doc .h::part(p){none}", p(".h::part(p){display:none}", &pw("p"))),
+            ("9604 / X2023 doc div::part(q){none}, part=\"p q\"", p("div::part(q){display:none}", &pw("p q"))),
+            ("9606 doc div::part(p q){none}, part=\"p q\"", p("div::part(p q){display:none}", &pw("p q"))),
+            ("9609 doc div::part(p){visibility:hidden}", p("div::part(p){visibility:hidden}", &pw("p"))),
+            ("9611 doc div::part(p){none} over shadow span{inline}", p("div::part(p){display:none}", &format!("<style>span{{display:inline}}</style>{}", pw("p")))),
+            ("9612 doc div::part(p){inline} under shadow span{none !important}", p("div::part(p){display:inline}", &format!("<style>span{{display:none !important}}</style>{}", pw("p")))),
+            ("9613 / X2025 doc div::part(p){none}, exportparts=\"p\"", p("div::part(p){display:none}", &ex(" exportparts=\"p\""))),
+            ("9615 doc div::part(r){none}, exportparts=\"p:r\"", p("div::part(r){display:none}", &ex(" exportparts=\"p:r\""))),
+            ("9617 outer shadow section::part(p){none}", format!("<div>{}</div>", t(&format!("<style>section::part(p){{display:none}}</style>{}", ex(""))))),
+            ("9618 shadow :host::part(p){none}", format!("<div>{}</div>", t(&format!("<style>:host::part(p){{display:none}}</style>{}", pw("p"))))),
+            ("9619 / X2030 shadow :host{container} @container (min-width:1px){::slotted(span){none}}", hs(":host{container-type:inline-size} @container (min-width:1px){::slotted(span){display:none}}")),
+            ("9622 shadow tree .c{container} @container (min-width:1px){.y{none}}", format!("<div>{}</div>", t(&format!("<style>.c{{container-type:inline-size}} @container (min-width:1px){{.y{{display:none}}}}</style><div class=\"c\"><span class=\"y\">{w}</span></div>")))),
+            ("9623 / X2031 shadow @scope (:host){:scope{none}}", h1("@scope (:host){:scope{display:none}}")),
+            ("9625 shadow @scope{:scope{none}}", h1("@scope{:scope{display:none}}")),
+            ("9627 shadow tree @scope (:host){.y{none}}", st("@scope (:host){.y{display:none}}")),
+        ];
+        for (label, mid) in hide_cases {
+            let doc = wrap(&mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected deny");
+            assert!(!r.cleaned.contains(w), "{label}: hidden W leaked! out={:?}", r.cleaned);
+            assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
+        }
+    }
 }

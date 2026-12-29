@@ -1,6 +1,6 @@
 [package]
 name = "naru-ipi-guard-core"
-version = "0.6.18"
+version = "0.6.19"
 edition = "2021"
 license = "Apache-2.0"
 description = "Import-0 core WASM build of @naru/ipi-guard for wasmi / AI OS kernel (wasm32-unknown-unknown)"
