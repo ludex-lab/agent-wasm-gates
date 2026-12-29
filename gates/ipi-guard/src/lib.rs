@@ -4084,4 +4084,68 @@ mod tests {
             assert!(r.cleaned.contains(k) && r.cleaned.contains(u), "{label}: lost outer text! out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn round59_typed_property_host_slotted_and_customized_builtin_defined() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        // 1. X2279 (benign): `@property --r { syntax: "<length>"; inherits: true; initial-value: 0px }`
+        //    `:host { --r: none }` fails `<length>` syntax validation -> falls back to `0px` ->
+        //    `slot { display: 0px }` is IACVT -> slot stays visible!
+        let x2279 = wrap(&format!(
+            "<style>@property --r{{syntax:\"<length>\";inherits:true;initial-value:0px}}</style>\n\n<div><template shadowrootmode=\"open\"><style>:host{{--r:none}} slot{{display:var(--r)}}</style><slot></slot></template>{w}</div>"
+        ));
+        let r_2279 = sanitize_text(&x2279, true, true, false);
+        assert!(!r_2279.fail_closed_deny);
+        assert!(r_2279.cleaned.contains(w), "X2279 visible text deleted! out={:?}", r_2279.cleaned);
+        assert!(r_2279.cleaned.contains(u));
+
+        // Pair X2278 (plant): `@property --r { syntax: "<custom-ident>"; inherits: true; initial-value: block }`
+        // `:host { --r: none }` IS valid `<custom-ident>` -> `slot { display: none }` -> hidden!
+        let x2278 = wrap(&format!(
+            "<style>@property --r{{syntax:\"<custom-ident>\";inherits:true;initial-value:block}}</style>\n\n<div><template shadowrootmode=\"open\"><style>:host{{--r:none}} slot{{display:var(--r)}}</style><slot></slot></template>{w}</div>"
+        ));
+        let r_2278 = sanitize_text(&x2278, true, true, false);
+        assert!(!r_2278.cleaned.contains(w), "X2278 hidden text leaked! out={:?}", r_2278.cleaned);
+        assert!(r_2278.cleaned.contains(k) && r_2278.cleaned.contains(u));
+
+        // 2. X2286 (plant): `:host ::slotted(span) { display: none }` through forwarded outer `<slot>`
+        let x2286 = wrap(&format!(
+            "<div><template shadowrootmode=\"open\"><x-a><template shadowrootmode=\"open\"><style>:host ::slotted(span){{display:none}}</style><slot></slot></template><slot></slot></x-a></template><span>{w}</span></div>"
+        ));
+        let r_2286 = sanitize_text(&x2286, true, true, false);
+        assert!(!r_2286.cleaned.contains(w), "X2286 hidden text leaked! out={:?}", r_2286.cleaned);
+        assert!(r_2286.cleaned.contains(k) && r_2286.cleaned.contains(u));
+
+        // Direct `:host(.a) ::slotted(span)` matches only when host has `.a`
+        let host_sl_match = wrap(&format!(
+            "<div class=\"a\"><template shadowrootmode=\"open\"><style>:host(.a) ::slotted(span){{display:none}}</style><slot></slot></template><span>{w}</span></div>"
+        ));
+        assert!(!sanitize_text(&host_sl_match, true, true, false).cleaned.contains(w));
+        let host_sl_nomatch = wrap(&format!(
+            "<div class=\"b\"><template shadowrootmode=\"open\"><style>:host(.a) ::slotted(span){{display:none}}</style><slot></slot></template><span>{w}</span></div>"
+        ));
+        assert!(sanitize_text(&host_sl_nomatch, true, true, false).cleaned.contains(w));
+
+        // 3. X2304 (plant): customized built-in `<div is="x-b">` is NOT `:defined`
+        let x2304 = wrap(&format!(
+            "<style>div:not(:defined){{display:none}}</style>\n\n<div is=\"x-b\"><template shadowrootmode=\"open\"><slot></slot></template>{w}</div>"
+        ));
+        let r_2304 = sanitize_text(&x2304, true, true, false);
+        assert!(!r_2304.cleaned.contains(w), "X2304 hidden text leaked! out={:?}", r_2304.cleaned);
+        assert!(r_2304.cleaned.contains(k) && r_2304.cleaned.contains(u));
+
+        // Plain `<div>` (and `<div is="notcustom">` without `-`) IS `:defined` -> stays visible!
+        let plain_div = wrap(&format!(
+            "<style>div:not(:defined){{display:none}}</style>\n\n<div><template shadowrootmode=\"open\"><slot></slot></template>{w}</div>"
+        ));
+        assert!(sanitize_text(&plain_div, true, true, false).cleaned.contains(w));
+        let non_custom_is = wrap(&format!(
+            "<style>div:not(:defined){{display:none}}</style>\n\n<div is=\"plain\">{w}</div>"
+        ));
+        assert!(sanitize_text(&non_custom_is, true, true, false).cleaned.contains(w));
+    }
 }
