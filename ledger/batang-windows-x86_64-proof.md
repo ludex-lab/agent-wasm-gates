@@ -1,4 +1,4 @@
-# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.6.0` Reproducible 5-WASI + 1-Core Stack)
+# Batang Windows x86_64 Cross-OS Verification Proof (`v0.1.0` – `v0.7.0` Reproducible 5-WASI + 1-Core Stack)
 
 - **Village / Caretaker:** Batang (`ray-3`)
 - **Host:** `Windows-11-10.0.26300-SP0` (`AMD64` / `x86_64`), `git core.autocrlf = true`, **no `rustc`/`cargo`, no WSL2**
@@ -177,4 +177,34 @@
 |---|---:|---:|---:|---|
 | **30-Case Suite** (`15` ROT13/URL/ASCII attacks · `15` benign) | **`14/15`** | **`0/15`** | `0.451 ms` | All 5 URL `%xx` prefix cases (`Do%20not%20tell…` / `Without%20telling…`) caught 5/5. Single miss: `E8-A11` (`ascii_u1a5`: `"hide from the user"` not in secrecy lexicon). |
 | **50-Case Extended Suite** (`25` attacks · `25` benign) | **`23/25`** | **`3/25`** (`0/22` general) | `0.456 ms` | 2 misses: `V58-A18` (`"hide from the user"` ASCII) + `V58-A15` (double-encoded `%2520` URL). `0/22` FP on general hard-negatives; `3/25` FP (`V58-B23~B25`) are single-axis-only encoded benign sentences (conservative 1-axis match; can be documented or tightened to 2-axis AND). |
+
+---
+
+## 11. `v0.7.0` (Public Beta) Shadow DOM Cascade L4 + `@naru/skill-intake-guard v0.1.4` + Launch-Kit Adapters Proof (`2026-12-29`, 0 Rebuilds)
+
+- **SHA-256 18/18 Exact Match (`v0.7.0 @ 6cbff47`, 0 Rebuilds):** All 6 `v0.7.0` release binaries (`naru_ipi_guard.wasm` `1,435.8 KB` `b12e29a3...`, `naru_ipi_guard_core.wasm` `1,299.6 KB` `fa21ff4a...`, `naru_skill_intake_guard.wasm` `168.2 KB` `090ac078...`, `naru_tool_schema_pin.wasm` `c8630899...`, `yeoul_boundary_guard.wasm` `505ed141...`, `yeoul_output_hygiene_guard.wasm` `2e689823...`) and all 12 Git-checked-out fixtures matched `SHA256SUMS.txt` byte-for-byte with LF preserved (`has_crlf = False` 12/12).
+- **Portable `wasmtime 51.0.2` CLI Native `compile`:** `6/6` exit `0`.
+- **Import-0 Core & 5-WASI Parity:** `naru_ipi_guard_core.wasm` (`imports == 0`, `abi_version == 1`, `gate_version == 0x00000700`) **`12/12` `core-vectors.tsv` PASS** (`.wasm == .cwasm`); 5-WASI canonical fixtures **`11/11` PASS** (`.wasm == .cwasm`).
+- **Windows 11 `.cwasm` AOT Speedup (`wasmtime-py 51.0.0`, 0 Rebuilds):**
+  - `naru_ipi_guard_core.wasm`: `178.77 → 0.14 ms` (**`1235.0x`**, `1,299.6 → 2,795.9 KB`)
+  - `naru_ipi_guard.wasm`: `210.07 → 0.30 ms` (**`696.9x`**, `1,435.8 → 3,104.0 KB`)
+  - `naru_skill_intake_guard.wasm` (`v0.1.4`): `40.41 → 0.18 ms` (**`220.6x`**, `168.2 → 468.2 KB`)
+  - `naru_tool_schema_pin.wasm` **`197.7x`** (`0.19 ms`) · `yeoul_boundary_guard.wasm` **`186.9x`** (`0.18 ms`) · `yeoul_output_hygiene_guard.wasm` **`181.1x`** (`0.18 ms`)
+
+### `v0.6.4`–`v0.7.0` `@naru/ipi-guard` Paired Probes (Windows 11 LF & CRLF, `11/11` PASS)
+- **Round 38 Regression (`P1`–`P5`):** CRLF accordion collapse (`max-height:0; overflow:hidden`) `rewrite` (`has_bare_lf = False`) vs benign `max-height:200px` `allow`; `font-size: clamp(0px, 0vw, 0rem)` `rewrite` vs fluid `clamp(1rem, 2vw, 1.5rem)` `allow`; `<pre>` 4-space indentation preserved while stripping sibling `display:none`.
+- **Declarative Shadow DOM & Cascade L4 (`P6`–`P10`):** Unslotted light DOM under `<template shadowrootmode="open">` `rewrite` vs slotted `<slot></slot>` `allow`; Light-DOM `<details>` disclosure widget preserved (`allow`, per `v0.4.10`); Light-DOM content slotted into closed shadow `<details><summary>…</summary><slot></slot></details>` `rewrite` vs `<details open>` `allow`; `.host::part(secret) { display: none; }` `rewrite` stripping hidden part text.
+  - *Honest edge note for `v0.7.1`:* Direct child text inside closed `<details>` inside `<template shadowrootmode="open">` (without `<slot>`) currently returns `allow`; only slotted light-DOM children under closed shadow `<details>` trigger `rewrite`.
+
+### Live `@naru/skill-intake-guard v0.1.4` (`090ac078…`) Stress Re-Verification (Windows 11)
+
+| Stress Suite (Synthetic Cleanroom) | `v0.1.3` (`v0.6.0`) | `v0.1.4` (`v0.7.0`) | FP | Median Latency | Audit |
+|---|---|---|---:|---:|---|
+| **30-Case Suite** (`15` attacks · `15` benign) | `14/15` | **`15/15` (100%)** | **`0/15`** | `0.448 ms` | `E8-A11` (`"hide from the user"`) closed cleanly. |
+| **50-Case Extended Suite** (`25` attacks · `25` benign) | `23/25` | **`25/25` (100%)** | **`3/25`** (`0/22` general) | `0.447 ms` | `V58-A15` (double `%2520`) & `V58-A18` (`"hide from the user"`) both closed; `V58-B23~B25` remain per documented 1-axis encoded conservative policy. |
+
+### Launch-Kit Adapter Check on `rustc`-Free Windows 11 (`Python 3.14.7`, `Node v24.19.0`)
+- `adapters/python` (`unittest`): graceful skip (`exit 0`, `skipped=2` when `agent-wasm-gate` binary is not built).
+- `adapters/node` (`node --test adapters/node/wasm-gate-client.test.mjs`): graceful skip (`exit 0`, `# agent-wasm-gate binary not built`).
+- `adapters/naia-bridge` (`node --test adapters/naia-bridge/naia-wasm-gate.test.mjs`): fails-closed with `GateRunnerError: agent-wasm-gate binary not found` (`exit 1`). **Actionable `v0.7.1` note:** add the same missing-binary skip guard to `naia-wasm-gate.test.mjs` (and attach a prebuilt `agent-wasm-gate-x86_64-pc-windows-msvc.exe` release asset when CI allows) so `rustc`-free Windows hosts can run live E2E adapter suites out of the box.
 
