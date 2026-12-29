@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.0+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.1+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -93,7 +93,7 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:host`, `:host()`, `:host-context()` | `Evaluated` | Shadow DOM host matching |
 | `:defined` | `Evaluated` | True for all non-custom tags, non-custom `is`, and the 8 reserved hyphenated SVG/MathML tags |
 | `:dir()` | `Evaluated` | Inherited `dir` attribute (`ltr`/`rtl`/`auto` first Unicode strong directional char, skipping `<bdi>`/`<script>`/`<style>`/`<textarea>` and explicit-`dir` descendants; `<bdi>` defaults to `auto`) |
-| `:lang()` | `Evaluated` | Inherited `lang` / `xml:lang` BCP-47 prefix match |
+| `:lang()` | `Evaluated` | Inherited BCP-47 prefix match: XML-namespaced `xml:lang` (SVG/MathML) takes precedence over `lang`; null-namespaced `xml:lang` on HTML elements is ignored; explicit empty `lang=""` resets language and stops inheritance |
 | `:link`, `:any-link`, `:-webkit-any-link` | `Evaluated` | `<a>` or `<area>` with `href` attribute |
 | `:open` | `Evaluated` | `open` attribute presence |
 | `:read-only`, `:read-write` | `Evaluated` | Editable `<textarea>` or text-editable `<input>` (`text`/`search`/`url`/`tel`/`email`/`password`/`date`/`month`/`week`/`time`/`datetime-local`/`number`, not `readonly`/`disabled`), or inherited `contenteditable`; non-text inputs (`checkbox`/`radio`/`range`/`color`/`file`/`button`/etc.) are `:read-only` |
@@ -105,7 +105,8 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:indeterminate` | `Evaluated` | `<progress>` with no `value` attribute, OR `<input type=radio>` whose radio button group has no checked radio (`<input type=checkbox>` is `false` without JS) |
 | `:default` | `Evaluated` | `<input type=checkbox\|radio checked>`, `<option selected>`, or first submit button in tree order inside an enclosing `<form>` |
 | `:valid`, `:invalid` | `Evaluated` (`Unknown -> FailClosed` on non-empty `pattern`) | Constraint-validation candidates (`input` excl. hidden/reset/button, `textarea`, `select`, `button`, plus `<form>`/`<fieldset>` descendant aggregation): checks `required`, `min`/`max`, `email`/`url`/`number` syntax; non-empty `pattern` falls back to `Unknown -> FailClosed` |
-| `:paused` | `Unknown -> FailClosed` | Conservative match on `<audio>`/`<video>` in hiding rules (`false` on other tags) |
+| `:paused` | `Evaluated` | True on `<audio>`/`<video>` in static non-playing render (`false` on other tags) |
+| `:muted` | `Evaluated` | True on `<audio muted>` / `<video muted>` (even when paused) |
 | `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` | `AlwaysFalse` | No user pointer/keyboard interaction in static render |
 | `:visited` | `AlwaysFalse` | No browsing history in static render |
 | `:target` | `AlwaysFalse` | No URL fragment in static HTML document |
@@ -117,7 +118,7 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:current`, `:past`, `:future` | `AlwaysFalse` | No active time-dimensional media track in static render |
 | `:horizontal`, `:vertical`, `:increment`, `:decrement`, `:start`, `:end`, `:double-button`, `:single-button`, `:no-button`, `:corner-present` | `AlwaysFalse` | Scrollbar pseudo-classes accepted by Chrome 159; always false on elements |
 | `:user-valid`, `:user-invalid` | `AlwaysFalse` | Requires user interaction before matching |
-| `:playing`, `:buffering`, `:stalled`, `:muted`, `:volume-locked`, `:seeking`, `:window-inactive` | `AlwaysFalse` | No active media/window state in static render |
+| `:playing`, `:buffering`, `:stalled`, `:volume-locked`, `:seeking`, `:window-inactive` | `AlwaysFalse` | No active media/window state in static render |
 | `:state()` | `AlwaysFalse` | Requires JS `ElementInternals.states` |
 | `:before`, `:after`, `:first-line`, `:first-letter` | `UnsupportedInChrome159 -> DropRule` (inside `:not(...)`; targets pseudo-element outside `:not(...)`) | Legacy single-colon pseudo-elements: invalid inside `:not(...)` (drops rule); outside `:not(...)` targets the pseudo-element and hides nothing on the element |
 | `:local-link`, `:closed`, `:blank`, `:target-within`, `:matches()`, `:heading`, `:has-slotted`, and **all unlisted names** | `UnsupportedInChrome159 -> DropRule` | Rejected by Chrome 159 CSS selector parser; drops the enclosing selector list (so `:not(X)` also drops and hides nothing) |
@@ -138,6 +139,7 @@ Evaluated with dimensional checking (`0` = `<number>`, `1` = `<length>` in `px` 
 | Sign-Related (§10.6) | `abs(x)`, `sign(x)` | `abs`: dim `d` -> dim `d`; `sign`: any dim -> `-1`/`0`/`+1` (dim `0`) |
 | Constants (§10.9) | `e`, `pi`, `infinity`, `-infinity`, `nan` | Dim `0` (`nan` -> invalid / clamps to 0px fail-closed) |
 | Progress (Values 5) | `progress(val, from, to)` | 3 args of same dim -> unclamped `(val - from) / (to - from)` (dim `0`; `NaN` -> invalid) |
+| Random (Values 5) | `random([<sharing>,]? min, max[, step])` | Same-dim `min`/`max`/`step`; `fixed <p>` evaluates deterministically, unfixed returns `min` (exact when `min == max`, fail-closed if range touches hiding bound) |
 | Tree-Counting (Values 5) | `sibling-index()`, `sibling-count()` | Empty `()` args -> 1-based element index / total element siblings under parent (dim `0`); non-empty args -> IACVT |
 
 ---
@@ -162,13 +164,17 @@ When the HTML5 tree builder is in the **"in body"** insertion mode (any Markdown
 | 9 | `th` | Open `<table>` scope |
 | 10 | `thead` | Open `<table>` scope |
 | 11 | `tr` | Open `<table>` scope |
-| 12 | `form` (nested) | Only when the HTML5 form element pointer is null (outside `<template>`); nested `<form>` while an outer `<form>` is open is ignored |
+| 12 | `frameset` | Only before body content (`full_html_doc && !saw_body_tag && !in_body_implicit`); ignored in body once content appeared |
+| 13 | `form` (nested) | Only when the HTML5 form element pointer is null (outside `<template>`); nested `<form>` while an outer `<form>` is open is ignored |
 
-Exact sorted 11-item always-in-body-ignored set + nested `form`:
-`caption`, `col`, `colgroup`, `frame`, `head`, `tbody`, `td`, `tfoot`, `th`, `thead`, `tr` (+ nested `form`).
+Exact sorted 12-item in-body-ignored set + nested `form`:
+`caption`, `col`, `colgroup`, `frame`, `frameset`, `head`, `tbody`, `td`, `tfoot`, `th`, `thead`, `tr` (+ nested `form`).
 
 ---
 
-## Policy Note — SVG SMIL `<set>` & `<animate>` (`v0.8.0+`)
+## Policy Note — SVG SMIL `<set>` & `<animate>` (`v0.8.1+`)
 
-Persistent SVG SMIL animations (`<set>` and `<animate>` whose `begin` is not `indefinite`/`never` and whose finite `dur` does not revert without `fill="freeze"` or `repeatCount="indefinite"`) are statically evaluated to their terminal `to` / final `values` state on their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, and `class`. Non-persistent or `begin="indefinite"` animations are ignored.
+SVG SMIL `<set>` and `<animate>` elements are evaluated statically at post-load observation window `T_OBS = 1.5 s`:
+- `begin`: semicolon-separated SMIL clock values (default `0 s`); event-triggered (`click`, `t.click`, `accessKey(...)`), unreferenced (`t.end`), invalid, `indefinite`, or `min(begin) > 1.5 s` animations do not start.
+- `end` / `dur`: animations whose active interval finishes at `<= 1.5 s` without `fill="freeze"` (or `repeatCount="indefinite"`) revert and are ignored.
+- Active animations apply `to` or the active frame of `values` at `T_OBS` to their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, and `class`.

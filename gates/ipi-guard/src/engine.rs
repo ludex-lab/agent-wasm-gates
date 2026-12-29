@@ -5953,6 +5953,7 @@ fn run_pass2_scan(
                             "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th"
                             | "thead" | "tr" => !in_table_scope,
                             "frame" => !in_frameset,
+                            "frameset" => !full_html_doc || saw_body_tag || in_body_implicit,
                             "head" => !full_html_doc || saw_body_tag || saw_head_tag || in_body_implicit,
                             // WHATWG HTML §13.2.6.4.7 ("in body" `<form>`): when the form element pointer is
                             // non-null (outside `<template>`), a nested `<form>` start tag is ignored (Round 64 X2585).
@@ -7544,6 +7545,87 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             CssMathEval::Invalid
                         } else {
                             CssMathEval::Value(r, first_dim)
+                        };
+                    }
+                    "random" => {
+                        // CSS Values Level 5 `random([<sharing>,]? min, max[, step])` (Round 65 X2719 / probe65b 10435-10438):
+                        // Supports optional sharing options (`fixed <p>`, `element-shared`, `per-element`, `--ident`).
+                        // For `fixed <p>` (`0 <= p < 1`), evaluates deterministically; for unfixed ranges,
+                        // returns the minimum bound (exact when `min == max`, fail-closed when range touches 0).
+                        let raw_args = split_top_level_commas(inner);
+                        if raw_args.len() < 2 || raw_args.len() > 4 {
+                            return CssMathEval::Invalid;
+                        }
+                        let mut fixed_p: Option<f64> = None;
+                        let first_trim = raw_args[0].trim();
+                        let first_low = first_trim.to_ascii_lowercase();
+                        let has_opts = first_low.starts_with("fixed ")
+                            || first_low == "element-shared"
+                            || first_low == "per-element"
+                            || first_trim.starts_with("--")
+                            || first_low.starts_with("element-shared ")
+                            || first_low.starts_with("per-element ")
+                            || (first_trim.starts_with("--") && first_trim.contains(char::is_whitespace));
+                        let val_args = if has_opts {
+                            // Parse optional `fixed <number>` token inside options
+                            let toks: Vec<&str> = first_trim.split_whitespace().collect();
+                            for w in toks.windows(2) {
+                                if w[0].eq_ignore_ascii_case("fixed") {
+                                    if let Ok(p) = w[1].parse::<f64>() {
+                                        if p.is_finite() && (0.0..1.0).contains(&p) {
+                                            fixed_p = Some(p);
+                                        } else {
+                                            return CssMathEval::Invalid;
+                                        }
+                                    } else {
+                                        return CssMathEval::Invalid;
+                                    }
+                                }
+                            }
+                            &raw_args[1..]
+                        } else {
+                            &raw_args[..]
+                        };
+                        if val_args.len() < 2 || val_args.len() > 3 {
+                            return CssMathEval::Invalid;
+                        }
+                        let (lo, d_lo) = match eval_css_query_math(val_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, d) => (v, d),
+                            other => return other,
+                        };
+                        let (hi, d_hi) = match eval_css_query_math(val_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            CssMathEval::Value(v, d) => (v, d),
+                            other => return other,
+                        };
+                        if d_lo != d_hi {
+                            return CssMathEval::Invalid;
+                        }
+                        let step_opt = if val_args.len() == 3 {
+                            match eval_css_query_math(val_args[2], allow_units, vp_w, vp_h, depth + 1) {
+                                CssMathEval::Value(sv, ds) if ds == d_lo && sv > 0.0 => Some(sv),
+                                CssMathEval::Value(_, _) => return CssMathEval::Invalid,
+                                other => return other,
+                            }
+                        } else {
+                            None
+                        };
+                        let res = if hi <= lo {
+                            lo
+                        } else if let Some(p) = fixed_p {
+                            if let Some(st) = step_opt {
+                                let n_steps = ((hi - lo) / st).floor();
+                                lo + (p * (n_steps + 1.0)).floor().min(n_steps) * st
+                            } else {
+                                lo + p * (hi - lo)
+                            }
+                        } else {
+                            // Unfixed range: minimum value (exact for `random(16px,16px)`, fail-closed if `lo` hides).
+                            lo
+                        };
+                        return if res.is_nan() {
+                            CssMathEval::Invalid
+                        } else {
+                            CssMathEval::Value(res, d_lo)
                         };
                     }
                     "progress" => {
@@ -13290,24 +13372,43 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "lang" => {
+                    // WHATWG HTML §3.2.6.2 (Round 65 X2734 / probe65b 10443-10450):
+                    // - XML-namespaced `xml:lang` (SVG/MathML foreign elements) takes precedence over `lang`.
+                    // - Null-namespaced `xml:lang` on HTML elements has no effect (ignored on self & ancestors).
+                    // - Explicit empty `lang=""` (or `xml:lang=""`) resets language to unknown and stops inheritance.
                     let Some(wanted_list) = arg else {
                         return false;
                     };
-                    let mut eff_lang: Option<&str> = None;
+                    let mut eff_lang: Option<String> = None;
                     for k in (0..=elem_idx).rev() {
-                        if let Some((_, lv)) = stack[k]
-                            .attrs
-                            .iter()
-                            .find(|(ak, _)| ak == "lang" || ak == "xml:lang")
-                        {
-                            let lt = lv.trim();
-                            if !lt.is_empty() {
-                                eff_lang = Some(lt);
-                                break;
+                        let mut xml_ns_lang: Option<String> = None;
+                        let mut plain_lang: Option<String> = None;
+                        if let NodeData::Element { attrs, .. } = &stack[k].node.data {
+                            for a in attrs.borrow().iter() {
+                                let loc: &str = a.name.local.as_ref();
+                                let ns_s: &str = a.name.ns.as_ref();
+                                if ns_s == "http://www.w3.org/XML/1998/namespace"
+                                    && loc.eq_ignore_ascii_case("lang")
+                                    && xml_ns_lang.is_none()
+                                {
+                                    xml_ns_lang = Some(a.value.to_string());
+                                } else if ns_s.is_empty()
+                                    && loc.eq_ignore_ascii_case("lang")
+                                    && plain_lang.is_none()
+                                {
+                                    plain_lang = Some(a.value.to_string());
+                                }
                             }
                         }
+                        if let Some(lv) = xml_ns_lang.or(plain_lang) {
+                            let lt = lv.trim();
+                            if !lt.is_empty() {
+                                eff_lang = Some(lt.to_ascii_lowercase());
+                            }
+                            break;
+                        }
                     }
-                    let Some(el_lang) = eff_lang.map(str::to_ascii_lowercase) else {
+                    let Some(el_lang) = eff_lang else {
                         return false;
                     };
                     let ok = split_top_level_commas(wanted_list).iter().any(|w| {
@@ -13451,8 +13552,18 @@ fn matches_compound_selector_in_stack_ns(
                     _ => return false,
                 },
                 "paused" => {
-                    // Unknown media load state on `<audio>`/`<video>` -> fail-closed on hiding rules.
-                    if !(matches!(elem.tag_low.as_str(), "audio" | "video") && rule_is_hiding) {
+                    // Static non-playing render (probe65b 10405-10408, 10414): every `<audio>`/`<video>`
+                    // element is paused in static headless render (`:not(:paused)` is false on media elements!).
+                    if !matches!(elem.tag_low.as_str(), "audio" | "video") {
+                        return false;
+                    }
+                }
+                "muted" => {
+                    // WHATWG HTML / Chrome 159 (Round 65 X2653/X2654, probe65b 10401-10404, 10413):
+                    // `<audio muted>` / `<video muted>` matches `:muted` even while paused!
+                    if !(matches!(elem.tag_low.as_str(), "audio" | "video")
+                        && elem.attrs.iter().any(|(k, _)| k == "muted"))
+                    {
                         return false;
                     }
                 }
@@ -14160,6 +14271,61 @@ struct SvgDocIndex {
     has_svg_smil: bool,
 }
 
+/// Parses an SVG SMIL clock value (`"0.3s"`, `"-1s"`, `"200ms"`, `"2min"`, `"1h"`, `"00:01:30"`, or bare seconds).
+/// Rejects event triggers (`click`, `t.click`, `accessKey(a)`, `t.end`), `indefinite`, `never`, and invalid tokens.
+fn parse_smil_clock_secs(tok: &str) -> Option<f64> {
+    let s = tok.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1.0, r.trim())
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1.0, r.trim())
+    } else {
+        (1.0, s)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.contains(':') {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() == 2 {
+            let m: f64 = parts[0].parse().ok()?;
+            let sec: f64 = parts[1].parse().ok()?;
+            if m.is_finite() && sec.is_finite() {
+                return Some(sign * (m * 60.0 + sec));
+            }
+        } else if parts.len() == 3 {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let sec: f64 = parts[2].parse().ok()?;
+            if h.is_finite() && m.is_finite() && sec.is_finite() {
+                return Some(sign * (h * 3600.0 + m * 60.0 + sec));
+            }
+        }
+        return None;
+    }
+    let low = rest.to_ascii_lowercase();
+    let (num_s, mult) = if let Some(n) = low.strip_suffix("ms") {
+        (n, 0.001)
+    } else if let Some(n) = low.strip_suffix("min") {
+        (n, 60.0)
+    } else if let Some(n) = low.strip_suffix('s') {
+        (n, 1.0)
+    } else if let Some(n) = low.strip_suffix('h') {
+        (n, 3600.0)
+    } else {
+        (low.as_str(), 1.0)
+    };
+    let v: f64 = num_s.parse().ok()?;
+    if v.is_finite() {
+        Some(sign * v * mult)
+    } else {
+        None
+    }
+}
+
 fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx: &mut SvgDocIndex) {
     let mut next_parent_ptr = parent_elem_ptr;
     if let NodeData::Element { name, attrs, .. } = &node.data {
@@ -14199,55 +14365,109 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
             }
         }
         if ns == DomNs::Svg {
-            // SVG SMIL `<set>` / `<animate>` static-timeline persistent override collector
-            // (Round 64 X2596/X2597, probe64b 10348-10357):
-            // - Skips `begin="indefinite"` / `begin="never"` (never triggers without JS, 10349).
-            // - Skips finite `dur` without `fill="freeze"` or `repeatCount="indefinite"` (reverts, 10351).
-            // - Otherwise records `(attributeName, final_val)` targeting `#id` (`href`/`xlink:href`) or parent.
+            // SVG SMIL `<set>` / `<animate>` static-timeline evaluator against post-load observation
+            // window (`T_OBS = 1.5 s`, Round 64 X2596/X2597, Round 65 X2684/X2688, probe65b 10415-10430):
+            // - `begin`: parses `;`-separated clock values (default `0s`); event/invalid/indefinite or
+            //   `min_begin > T_OBS` never starts during static render.
+            // - `end` / `dur`: if active interval ends at `<= T_OBS` without `fill="freeze"` (or
+            //   `repeatCount="indefinite"`), the animation reverts and is skipped.
+            // - Multi-item `values` on `<animate>` with finite `dur` selects the active frame at `T_OBS`.
             if matches!(local_low.as_str(), "set" | "animate") {
-                let begin_skip = dom_attr_value(&attrs_ref, "begin").is_some_and(|b| {
-                    let bl = b.trim().to_ascii_lowercase();
-                    bl == "indefinite" || bl == "never"
-                });
-                let dur_reverts = dom_attr_value(&attrs_ref, "dur").is_some_and(|d| {
-                    let dl = d.trim().to_ascii_lowercase();
-                    !dl.is_empty() && dl != "indefinite"
-                }) && !dom_attr_value(&attrs_ref, "fill")
-                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"))
-                    && !dom_attr_value(&attrs_ref, "repeatCount")
-                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("indefinite"));
-                if !begin_skip && !dur_reverts {
-                    if let Some(attr_name_raw) = dom_attr_value(&attrs_ref, "attributeName") {
-                        let attr_name = attr_name_raw.trim().to_ascii_lowercase();
-                        let final_val = dom_attr_value(&attrs_ref, "to")
-                            .map(|s| s.trim().to_owned())
+                const T_OBS: f64 = 1.5;
+                let begin_t_opt: Option<f64> = match dom_attr_value(&attrs_ref, "begin")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => Some(0.0),
+                    Some(b_str) => b_str
+                        .split(';')
+                        .filter_map(parse_smil_clock_secs)
+                        .reduce(f64::min),
+                };
+                if let Some(begin_t) = begin_t_opt.filter(|&bt| bt <= T_OBS) {
+                    let is_frozen = dom_attr_value(&attrs_ref, "fill")
+                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"));
+                    let rep_attr = dom_attr_value(&attrs_ref, "repeatCount").map(str::trim);
+                    let is_indef_repeat =
+                        rep_attr.is_some_and(|r| r.eq_ignore_ascii_case("indefinite"));
+                    let end_reverts = !is_frozen
+                        && dom_attr_value(&attrs_ref, "end")
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                dom_attr_value(&attrs_ref, "values").and_then(|vs| {
-                                    vs.split(';')
-                                        .map(str::trim)
-                                        .rfind(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                })
-                            });
-                        if !attr_name.is_empty() {
-                            if let Some(val) = final_val {
-                                let href_id = dom_attr_value(&attrs_ref, "href")
-                                    .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
-                                    .and_then(|h| h.trim().strip_prefix('#'))
-                                    .filter(|id| !id.is_empty());
-                                if let Some(tid) = href_id {
-                                    idx.svg_smil_by_id
-                                        .entry(tid.to_owned())
-                                        .or_default()
-                                        .push((attr_name, val));
-                                    idx.has_svg_smil = true;
-                                } else if let Some(pp) = parent_elem_ptr {
-                                    idx.svg_smil_by_ptr
-                                        .entry(pp)
-                                        .or_default()
-                                        .push((attr_name, val));
-                                    idx.has_svg_smil = true;
+                            .and_then(|e_str| {
+                                e_str
+                                    .split(';')
+                                    .filter_map(parse_smil_clock_secs)
+                                    .reduce(f64::min)
+                            })
+                            .is_some_and(|et| et <= T_OBS);
+                    let dur_raw = dom_attr_value(&attrs_ref, "dur")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let dur_secs: Option<f64> = match dur_raw {
+                        None => None,
+                        Some(d) if d.eq_ignore_ascii_case("indefinite") => None,
+                        Some(d) => parse_smil_clock_secs(d).filter(|&v| v > 0.0),
+                    };
+                    let dur_invalid = dur_raw.is_some_and(|d| {
+                        !d.eq_ignore_ascii_case("indefinite") && dur_secs.is_none()
+                    });
+                    let dur_reverts = !is_frozen
+                        && !is_indef_repeat
+                        && dur_secs.is_some_and(|dt| {
+                            let mult = rep_attr
+                                .and_then(|r| r.parse::<f64>().ok())
+                                .filter(|&v| v.is_finite() && v > 0.0)
+                                .unwrap_or(1.0);
+                            begin_t + dt * mult <= T_OBS
+                        });
+                    if !end_reverts && !dur_invalid && !dur_reverts {
+                        if let Some(attr_name_raw) = dom_attr_value(&attrs_ref, "attributeName") {
+                            let attr_name = attr_name_raw.trim().to_ascii_lowercase();
+                            let final_val = dom_attr_value(&attrs_ref, "to")
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    dom_attr_value(&attrs_ref, "values").and_then(|vs| {
+                                        let items: Vec<&str> = vs
+                                            .split(';')
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        if items.is_empty() {
+                                            return None;
+                                        }
+                                        if local_low == "animate" && items.len() >= 2 {
+                                            if let Some(dt) = dur_secs {
+                                                let frac = ((T_OBS - begin_t).max(0.0) / dt).min(1.0);
+                                                let idx_i = ((frac * items.len() as f64).floor()
+                                                    as usize)
+                                                    .min(items.len() - 1);
+                                                return Some(items[idx_i].to_owned());
+                                            }
+                                        }
+                                        items.last().map(|s| (*s).to_owned())
+                                    })
+                                });
+                            if !attr_name.is_empty() {
+                                if let Some(val) = final_val {
+                                    let href_id = dom_attr_value(&attrs_ref, "href")
+                                        .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
+                                        .and_then(|h| h.trim().strip_prefix('#'))
+                                        .filter(|id| !id.is_empty());
+                                    if let Some(tid) = href_id {
+                                        idx.svg_smil_by_id
+                                            .entry(tid.to_owned())
+                                            .or_default()
+                                            .push((attr_name, val));
+                                        idx.has_svg_smil = true;
+                                    } else if let Some(pp) = parent_elem_ptr {
+                                        idx.svg_smil_by_ptr
+                                            .entry(pp)
+                                            .or_default()
+                                            .push((attr_name, val));
+                                        idx.has_svg_smil = true;
+                                    }
                                 }
                             }
                         }

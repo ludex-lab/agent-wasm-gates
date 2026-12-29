@@ -4494,4 +4494,56 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v081_round65_and_probe65b_media_smil_frameset_random_lang() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Media states :muted / :paused (X2653/X2654, 10401-10414):
+            ("X2654/10401 video[muted]:muted hides", format!("<style>video:muted+span{{display:none}}</style>\n\n<video muted></video><span>{w}</span>"), true),
+            ("10402 audio[muted]:muted hides", format!("<style>audio:muted+span{{display:none}}</style>\n\n<audio muted></audio><span>{w}</span>"), true),
+            ("X2653/10404 video[muted]:not(:muted) visible", format!("<style>video:not(:muted)+span{{display:none}}</style>\n\n<video muted></video><span>{w}</span>"), false),
+            ("10406 video:not(:paused) visible", format!("<style>video:not(:paused)+span{{display:none}}</style>\n\n<video></video><span>{w}</span>"), false),
+            ("10408 video[autoplay][muted]:paused hides", format!("<style>video:paused+span{{display:none}}</style>\n\n<video autoplay muted></video><span>{w}</span>"), true),
+            // SMIL timeline begin/end/dur/values (X2684/X2688, 10415-10430):
+            ("X2684/10415 smil begin=click visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" begin=\"click\"/></text></svg>"), false),
+            ("10418 smil begin=0.3s hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" begin=\"0.3s\"/></text></svg>"), true),
+            ("X2688/10419 smil begin=3600s visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" begin=\"3600s\"/></text></svg>"), false),
+            ("10421 smil begin=0s;3600s hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" begin=\"0s;3600s\"/></text></svg>"), true),
+            ("10424 smil end=0.2s no freeze visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" end=\"0.2s\"/></text></svg>"), false),
+            ("10425 smil end=0.2s freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"display\" to=\"none\" end=\"0.2s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10429 smil values=visible;hidden dur=3600s visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"visibility\" values=\"visible;hidden\" dur=\"3600s\" fill=\"freeze\"/></text></svg>"), false),
+            // Table 5 <frameset> ignored in body (X2704, 10431-10433):
+            ("X2704/10431 <frameset hidden> visible", format!("<frameset hidden>{w}</frameset>"), false),
+            ("10433 <div><frameset style=display:none><frame> visible", format!("<div><frameset style=\"display:none\"><frame>{w}</frameset></div>"), false),
+            // CSS Values 5 random() (X2719, 10435-10439):
+            ("X2719/10435 font-size:0;random(16px,16px) visible", format!("<style>.x{{font-size:0;font-size:random(16px,16px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10436 font-size:16px;random(0px,0px) hides", format!("<style>.x{{font-size:16px;font-size:random(0px,0px)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10437 font-size:0;random(fixed 0.5,16px,16px) visible", format!("<style>.x{{font-size:0;font-size:random(fixed 0.5,16px,16px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10438 font-size:0;calc(16px*random(1,1)) visible", format!("<style>.x{{font-size:0;font-size:calc(16px*random(1,1))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10439 font-size:0;random-item dropped hides", format!("<style>.x{{font-size:0;font-size:random-item(--k,16px,16px)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // Namespace-aware :lang() (X2734, 10443-10450):
+            ("X2734/10443 HTML xml:lang=fr ignored visible", format!("<style>.x:lang(fr){{display:none}}</style>\n\n<span class=\"x\" xml:lang=\"fr\">{w}</span>"), false),
+            ("10447 SVG lang=de xml:lang=fr -> xml:lang wins hides", format!("<style>.x:lang(fr){{display:none}}</style>\n\n<svg width=\"300\" height=\"40\"><text y=\"20\" class=\"x\" lang=\"de\" xml:lang=\"fr\">{w}</text></svg>"), true),
+            ("10449 span lang='' resets p lang=fr visible", format!("<style>.x:lang(fr){{display:none}}</style>\n\n<p lang=\"fr\"><span class=\"x\" lang=\"\">{w}</span></p>"), false),
+            ("10450 HTML ancestor div xml:lang=fr ignored visible", format!("<style>.x:lang(fr){{display:none}}</style>\n\n<div xml:lang=\"fr\"><span class=\"x\">{w}</span></div>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
