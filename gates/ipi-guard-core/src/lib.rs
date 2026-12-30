@@ -12,8 +12,8 @@ use std::cell::UnsafeCell;
 
 /// ABI version 1.
 const ABI_VERSION: u32 = 1;
-/// Gate version encoded as `(major << 16) | (minor << 8) | patch` -> `0.8.3` = `0x0000_0803`.
-const GATE_VERSION: u32 = (0 << 16) | (8 << 8) | 3;
+/// Gate version encoded as `(major << 16) | (minor << 8) | patch` -> `0.8.4` = `0x0000_0804`.
+const GATE_VERSION: u32 = (0 << 16) | (8 << 8) | 4;
 
 /// Flags bitmask for `inspect(ptr, len, flags)`. Pass `0` for standard defaults.
 const FLAG_NO_PRESERVE_CODE_FENCES: u32 = 1 << 0;

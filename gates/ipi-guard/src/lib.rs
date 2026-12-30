@@ -4707,4 +4707,77 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v084_round68_and_probe68b_all_six_families_and_svg_scale() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let kh = "@keyframes h{from,to{display:none}}";
+        let kf = "@keyframes f{from{font-size:0}to{font-size:90px}}";
+        let cases: &[(&str, String, bool)] = &[
+            // A: :placeholder-shown number non-numeric value & unknown type (X3227, X3229, 10575-10576)
+            ("X3227 number non-numeric value hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"number\" placeholder=\"p\" value=\"abc\"><span>{w}</span>"), true),
+            ("X3229 unknown type=foo hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"foo\" placeholder=\"p\"><span>{w}</span>"), true),
+            // B: zero length with non-length / unknown units (X3270-X3287, 10583-10593)
+            ("X3270 font-size:0x visible", format!("<style>.x{{font-size:0x}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3271 font-size:0fr visible", format!("<style>.x{{font-size:0fr}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3275 font-size:0deg visible", format!("<style>.x{{font-size:0deg}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3285 font-size:0vm visible", format!("<style>.x{{font-size:0vm}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10592 font-size:0cqi hides", format!("<style>.x{{font-size:0cqi}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // C: Static SVG transform-origin, transform-box, translate vs transform, text-anchor, tspan, dominant-baseline, scale (X3302-X3341, X3503)
+            ("X3302 rotate(180) transform-origin=150 15 visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"rotate(180)\" transform-origin=\"150 15\">{w}</text></svg>"), false),
+            ("X3305 transform-box:fill-box transform-origin:center visible", format!("<style>text{{transform:rotate(180deg);transform-box:fill-box;transform-origin:center}}</style>\n\n<svg width=\"300\" height=\"40\"><text y=\"20\">{w}</text></svg>"), false),
+            ("X3314 transform attr + style translate:0px hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"translate(1000)\" style=\"translate:0px\">{w}</text></svg>"), true),
+            ("10602 transform=-500 + style translate:0 500px visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"translate(0 -500)\" style=\"translate:0 500px\">{w}</text></svg>"), false),
+            ("X3321 text x=0 style text-anchor:end hides", format!("<svg width=\"300\" height=\"40\"><text x=\"0\" y=\"20\" style=\"text-anchor:end\">{w}</text></svg>"), true),
+            ("X3322 g style text-anchor:end text x=300 visible", format!("<style>g{{text-anchor:end}}</style>\n\n<svg width=\"300\" height=\"40\"><g><text x=\"300\" y=\"20\">{w}</text></g></svg>"), false),
+            ("X3323 g text-anchor=end text no x hides", format!("<svg width=\"300\" height=\"40\"><g text-anchor=\"end\"><text y=\"20\">{w}</text></g></svg>"), true),
+            ("X3332 text y=500 tspan y=20 visible", format!("<svg width=\"300\" height=\"40\"><text y=\"500\"><tspan y=\"20\">{w}</tspan></text></svg>"), false),
+            ("X3341 text y=40 dominant-baseline=hanging hides", format!("<svg width=\"300\" height=\"40\"><text y=\"40\" dominant-baseline=\"hanging\">{w}</text></svg>"), true),
+            ("X3503 g scale(2) text y=30 hides", format!("<svg width=\"300\" height=\"40\"><g transform=\"scale(2)\"><text y=\"30\">{w}</text></g></svg>"), true),
+            ("10619 g scale(1.5) text y=20 visible", format!("<svg width=\"300\" height=\"40\"><g transform=\"scale(1.5)\"><text y=\"20\">{w}</text></g></svg>"), false),
+            // D: SMIL additive=sum, repeatDur, max, animateMotion rotate, syncbase begin, dur-less to-only (X3345-X3375)
+            ("X3345 base translate(1000) + sum -1000 visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"translate(1000)\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" from=\"-1000\" to=\"-1000\" dur=\"99s\" additive=\"sum\"/></text></svg>"), false),
+            ("X3351 repeatDur=99s hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" values=\"1000;1000\" dur=\"1s\" repeatDur=\"99s\"/></text></svg>"), true),
+            ("X3355 max=0.1s visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" values=\"1000;1000\" dur=\"99s\" max=\"0.1s\"/></text></svg>"), false),
+            ("X3367 animateMotion rotate=auto upward hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion path=\"M0 0 L0 -1\" rotate=\"auto\" dur=\"1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("X3373 set syncbase begin=a.end hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set id=\"s68\" attributeName=\"x\" to=\"0\" begin=\"0s\" dur=\"0.1s\"/><set attributeName=\"y\" to=\"900\" begin=\"s68.end\"/></text></svg>"), true),
+            ("X3375 animate to-only no dur visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"y\" to=\"900\"/></text></svg>"), false),
+            ("10640 animate from=to dur=0s freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"y\" from=\"900\" to=\"900\" dur=\"0s\" fill=\"freeze\"/></text></svg>"), true),
+            // E: content: IACVT var(), @property, -webkit-cross-fade arity, if(), url(var()) (X3385-X3402)
+            ("X3385 cyclic var resets content visible", format!("<style>.x{{--a:var(--b);--b:var(--a);content:url(\"data:,\");content:var(--a)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3386 undefined var resets content visible", format!("<style>.x{{content:url(\"data:,\");content:var(--undefined)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3387 empty var resets content visible", format!("<style>.x{{--c: ;content:url(\"data:,\");content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3390 typed length @property resets content visible", format!("<style>@property --p{{syntax:\"<length>\";inherits:false;initial-value:0px}}.x{{content:url(\"data:,\");content:var(--p)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3393 empty -webkit-cross-fade() visible", format!("<style>.x{{content:-webkit-cross-fade()}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3401 content:if(style(--a:1):url;else:none) hides", format!("<style>.x{{--a:1;content:if(style(--a:1):url(\"data:,\");else:none)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3402 content:url(var(--u)) visible", format!("<style>.x{{--u:\"data:,\";content:url(var(--u))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // F: keyframes !important, case-sensitive name, per-keyframe timing, linear(), timeline, composition, transition-property, @starting-style cascade (X3427-X3460)
+            ("X3427 keyframes display:none!important dropped visible", format!("<style>@keyframes k{{from,to{{display:none!important}}}}.x{{animation:k 99s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3429 keyframes h vs animation H visible", format!("<style>{kh}.x{{animation:H 99s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10659 keyframes Hh vs animation Hh hides", format!("<style>@keyframes Hh{{from,to{{display:none}}}}.x{{animation:Hh 99s}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3432 keyframe timing step-end hides", format!("<style>@keyframes k{{from{{font-size:0;animation-timing-function:step-end}}to{{font-size:90px}}}}.x{{animation:k 99s}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3436 linear(0,0 99%,1) hides", format!("<style>{kf}.x{{animation:f 99s linear(0,0 99%,1)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3444 animation-timeline:scroll() visible", format!("<style>{kh}.x{{animation:h 99s;animation-timeline:scroll()}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3446 animation-composition:add visible", format!("<style>{kf}.x{{font-size:16px;animation:f 99s step-end;animation-composition:add}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3452 transition-property:none hides", format!("<style>.x{{font-size:0;transition:font-size 99s step-end;transition-property:none}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3459 @starting-style lower specificity hides", format!("<style>.x{{font-size:0;transition:font-size 99s step-end}}@starting-style{{span{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3460 @starting-style earlier source order hides", format!("<style>@starting-style{{.x{{font-size:16px}}}}.x{{font-size:0;transition:font-size 99s step-end}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }

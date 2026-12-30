@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.3+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.4+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -175,7 +175,7 @@ Exact sorted 12-item in-body-ignored set + nested `form`:
 
 ---
 
-## Policy Note — SVG SMIL, 2D SVG Geometry, Real-Element `content:`, & CSS Animations/Transitions (`v0.8.3+`)
+## Policy Note — SVG SMIL, 2D SVG Geometry, Real-Element `content:`, & CSS Animations/Transitions (`v0.8.4+`)
 
 - **`:placeholder-shown`**: matches `<input>` (text-like types) and `<textarea>` whenever the `placeholder` attribute is **present** (including empty `placeholder=""`) and the control value is empty.
 - **CSS Values 4 `clamp()` & viewport units**: `clamp(none, val, hi)` / `clamp(lo, val, none)` / `clamp(none, val, none)` treat `none` on the min/max bound as unbounded; longest length suffixes (`svmin`/`lvmin`/`dvmin`/`vmin`, `svh`/`lvh`/`dvh`/`vh`, etc.) are matched before shorter suffixes (`in`, `vh`, `vw`).
