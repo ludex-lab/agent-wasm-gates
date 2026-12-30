@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.2+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.3+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -175,11 +175,13 @@ Exact sorted 12-item in-body-ignored set + nested `form`:
 
 ---
 
-## Policy Note — SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`) & Real-Element `content:` (`v0.8.2+`)
+## Policy Note — SVG SMIL, 2D SVG Geometry, Real-Element `content:`, & CSS Animations/Transitions (`v0.8.3+`)
 
-- **SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`)**: evaluated statically at post-load observation window `T_OBS = 1.5 s`:
-  - `begin`: semicolon-separated SMIL clock values (default `0 s`); event-triggered (`click`, `t.click`, `accessKey(...)`), unreferenced (`t.end`), invalid, `indefinite`, or `min(begin) > 1.5 s` animations do not start.
-  - `end` / `dur`: animations whose active interval finishes at `<= 1.5 s` without `fill="freeze"` (or `repeatCount="indefinite"`) revert and are ignored.
-  - Active animations evaluate `to`, `by`, `from`+`to`, `values`, or `path` at `T_OBS` and apply to their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, `class`, `x`/`y`/`dx`/`dy`, `transform` (`scale`/`translate`), and motion translation.
-  - Both SMIL translations and static CSS `translate` / `transform: translate(...)` on SVG elements compose into the SVG `<text>`/`<tspan>` position and clip against the enclosing `<svg>` viewport (unless `overflow: visible`).
-- **Real-element `content:` replacement (CSS Content Level 3)**: on non-pseudo-element rules (pseudo-elements like `::before`/`::after` never match DOM elements), a `content:` declaration whose value (before optional `/ <alt>`) is a **single `<image>` function** (`url(...)`, `image-set(...)`, `linear-gradient(...)`, etc., including broken `url("data:,")`) replaces the element's DOM contents and hides its text/descendants; strings (`"a"`, `"a" / "b"`), `normal`, and multi-item lists (`url(...) "a"`) do not replace element contents.
+- **`:placeholder-shown`**: matches `<input>` (text-like types) and `<textarea>` whenever the `placeholder` attribute is **present** (including empty `placeholder=""`) and the control value is empty.
+- **CSS Values 4 `clamp()` & viewport units**: `clamp(none, val, hi)` / `clamp(lo, val, none)` / `clamp(none, val, none)` treat `none` on the min/max bound as unbounded; longest length suffixes (`svmin`/`lvmin`/`dvmin`/`vmin`, `svh`/`lvh`/`dvh`/`vh`, etc.) are matched before shorter suffixes (`in`, `vh`, `vw`).
+- **SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`) & 2D SVG geometry**: evaluated statically at post-load observation window `T_OBS = 1.5 s`:
+  - `transform` can ONLY be animated by `<animateTransform>` (`<animate attributeName="transform">` and `<set attributeName="transform">` are no-ops).
+  - `<animateMotion>` supports `<mpath href="#id"/>` (no-op if target `#id` is missing) and `keyPoints`/`keyTimes`/`calcMode`.
+  - Full 2D affine matrices (`translate`, `scale`, `rotate(deg [cx cy])`, `skewX`, `skewY`, `matrix`) from SVG attributes, SMIL, and CSS stylesheets (`transform`/`translate`/`rotate`/`scale`) compose across `<g>` and `<text>`/`<tspan>`, resolve `%` coordinates and `text-anchor`, and clip against enclosing and nested `<svg>` viewports (unless `overflow: visible`).
+- **Real-element `content:` replacement (CSS Content Level 3)**: resolves CSS custom properties (`var(--c)`, `var(--none, fallback)`) before checking single `<image>` replacement; unprefixed `cross-fade()` is dropped (not supported in Chrome 159), while `-webkit-cross-fade()` replaces element contents.
+- **CSS Animations 1 & Transitions 2 (`@starting-style`)**: evaluated at `T_OBS = 1.5 s` with delay, duration, iteration-count, direction, fill-mode (`none`/`forwards`/`backwards`/`both`), play-state (`running`/`paused`), timing-function (`linear`/`ease`/`steps(...)`), CSS Display 4 / Visibility discrete visible-wins interpolation during `(0, 1)`, linear `font-size`/`opacity` interpolation, and `@starting-style` before-change transitions (`allow-discrete`, `visibility`, `font-size`, `opacity`).

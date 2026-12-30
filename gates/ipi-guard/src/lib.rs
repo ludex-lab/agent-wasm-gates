@@ -4615,4 +4615,96 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v083_round67_and_probe67b_placeholder_clamp_svg_smil_content_anim() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let kh = "@keyframes h{from,to{display:none}}";
+        let kd = "@keyframes d{from{display:none}to{display:inline}}";
+        let kv = "@keyframes v{from{visibility:hidden}to{visibility:visible}}";
+        let kf = "@keyframes f{from{font-size:0}to{font-size:90px}}";
+
+        let cases: &[(&str, String, bool)] = &[
+            // A: empty placeholder="" (X2899, 10501-10505)
+            ("10501 input placeholder empty hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input placeholder=\"\"><span>{w}</span>"), true),
+            ("10504 textarea placeholder empty hides", format!("<style>textarea:placeholder-shown+span{{display:none}}</style>\n\n<textarea placeholder=\"\"></textarea><span>{w}</span>"), true),
+            ("10505 input placeholder empty with value visible", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input placeholder=\"\" value=\"v\"><span>{w}</span>"), false),
+            // B: clamp(none, ...) & vmin/svh suffix ordering (X2957-X2960, 10506-10516)
+            ("10506 clamp(none,0px,none) hides", format!("<style>.x{{font-size:clamp(none,0px,none)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10507 clamp(none,16px,0px) hides", format!("<style>.x{{font-size:clamp(none,16px,0px)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10508 clamp(0px,16px,none) visible", format!("<style>.x{{font-size:clamp(0px,16px,none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10509 calc(1vmin - 1vmin) hides", format!("<style>.x{{font-size:calc(1vmin - 1vmin)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10513 min(0svh,1em) hides", format!("<style>.x{{font-size:min(0svh,1em)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // C: Static SVG 2D affine geometry, %, text-anchor, nested <svg>, stylesheet transforms (X3011-X3031, 10517-10534)
+            ("10517 scale(-1) hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"scale(-1)\">{w}</text></svg>"), true),
+            ("10518 scale(1,-1) hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"scale(1,-1)\">{w}</text></svg>"), true),
+            ("10519 rotate(180) hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"rotate(180)\">{w}</text></svg>"), true),
+            ("10520 rotate(90) hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"rotate(90)\">{w}</text></svg>"), true),
+            ("10521 rotate(180 150 20) visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" transform=\"rotate(180 150 20)\">{w}</text></svg>"), false),
+            ("10522 x=100% hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" x=\"100%\">{w}</text></svg>"), true),
+            ("10524 text-anchor=end hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" text-anchor=\"end\">{w}</text></svg>"), true),
+            ("10525 x=300 text-anchor=end visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" x=\"300\" text-anchor=\"end\">{w}</text></svg>"), false),
+            ("10528 nested svg 10x10 y=30 hides", format!("<svg width=\"300\" height=\"40\"><svg width=\"10\" height=\"10\"><text y=\"30\">{w}</text></svg></svg>"), true),
+            ("10529 nested svg overflow=visible stays visible", format!("<svg width=\"300\" height=\"40\"><svg width=\"10\" height=\"10\" overflow=\"visible\"><text y=\"30\">{w}</text></svg></svg>"), false),
+            ("10530 nested svg x=400 hides", format!("<svg width=\"300\" height=\"40\"><svg x=\"400\"><text y=\"20\">{w}</text></svg></svg>"), true),
+            ("10531 stylesheet text transform translate hides", format!("<style>text{{transform:translate(0,500px)}}</style>\n\n<svg width=\"300\" height=\"40\"><text y=\"20\">{w}</text></svg>"), true),
+            ("10532 stylesheet svg text translate hides", format!("<style>svg text{{translate:0 -500px}}</style>\n\n<svg width=\"300\" height=\"40\"><text y=\"20\">{w}</text></svg>"), true),
+            ("10534 stylesheet text rotate 180deg hides", format!("<style>text{{rotate:180deg}}</style>\n\n<svg width=\"300\" height=\"40\"><text y=\"20\">{w}</text></svg>"), true),
+            // D: SMIL rotate, mpath, keyPoints, <set|animate attributeName="transform"> no-op (X2856, X2990-X3003, 10535-10544)
+            ("10535 animateTransform rotate 180 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"rotate\" from=\"0\" to=\"180\" dur=\"0.2s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10538 animateMotion mpath hides", format!("<svg width=\"300\" height=\"40\"><path id=\"pa\" d=\"M0 0 L2000 0\"/><text y=\"20\">{w}<animateMotion dur=\"0.2s\" fill=\"freeze\"><mpath href=\"#pa\"/></animateMotion></text></svg>"), true),
+            ("10539 animateMotion missing mpath visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion dur=\"0.2s\" fill=\"freeze\"><mpath href=\"#nowhere\"/></animateMotion></text></svg>"), false),
+            ("X3002 animateMotion keyPoints=0;0 dur=3s visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion path=\"M0 0 L2000 0\" keyPoints=\"0;0\" keyTimes=\"0;1\" calcMode=\"linear\" dur=\"3s\"/></text></svg>"), false),
+            ("10541 animateMotion keyPoints=1;1 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion path=\"M0 0 L2000 0\" keyPoints=\"1;1\" keyTimes=\"0;1\" calcMode=\"linear\" dur=\"60s\"/></text></svg>"), true),
+            ("10542/X3003 animate transform no-op visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"transform\" to=\"translate(1000)\" dur=\"0.2s\" fill=\"freeze\"/></text></svg>"), false),
+            ("10543/X2856 set transform scale(0) no-op visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"transform\" to=\"scale(0)\"/></text></svg>"), false),
+            // E: content:var(...) & unprefixed cross-fade() (X3042, X3053, 10545-10549)
+            ("10545 content:var(--c) url hides", format!("<style>.x{{--c:url(\"data:,\");content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10546 content:var(--c) string visible", format!("<style>.x{{--c:\"a\";content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10547 content:var(--none,url) hides", format!("<style>.x{{content:var(--none,url(\"data:,\"))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10548 unprefixed cross-fade visible", format!("<style>.x{{content:cross-fade(url(\"data:,\"),url(\"data:,\"),50%)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10549 -webkit-cross-fade hides", format!("<style>.x{{content:-webkit-cross-fade(url(\"data:,\"),url(\"data:,\"),50%)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // F: CSS Animations & Transitions + @starting-style (X3055-X3079, 10550-10572)
+            ("10550 animation h 60s hides", format!("<style>{kh}.x{{animation:h 60s}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10551 animation h 60s 30s delay visible", format!("<style>{kh}.x{{animation:h 60s 30s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10552 animation h 60s 30s backwards hides", format!("<style>{kh}.x{{animation:h 60s 30s backwards}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10553 animation h 0.2s over visible", format!("<style>{kh}.x{{animation:h 0.2s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10554 animation h 0.2s forwards hides", format!("<style>{kh}.x{{animation:h 0.2s forwards}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10555 animation h 0s visible", format!("<style>{kh}.x{{animation:h 0s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10556 animation h 0s forwards hides", format!("<style>{kh}.x{{animation:h 0s forwards}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10557 animation h 60s paused 30s visible", format!("<style>{kh}.x{{animation:h 60s paused 30s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10558 animation h 60s paused hides", format!("<style>{kh}.x{{animation:h 60s paused}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10560 animation d 0.2s forwards visible", format!("<style>{kd}.x{{animation:d 0.2s forwards}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10561 animation d 0.2s reverse forwards hides", format!("<style>{kd}.x{{animation:d 0.2s reverse forwards}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10562 animation d 60s active visible", format!("<style>{kd}.x{{animation:d 60s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3073 50% display:none 4s linear visible", format!("<style>@keyframes k{{50%{{display:none}}}}.x{{animation:k 4s linear}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10563 animation v 60s linear visible", format!("<style>{kv}.x{{animation:v 60s linear}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10564 animation w hidden both ends hides", format!("<style>@keyframes w{{from,to{{visibility:hidden}}}}.x{{animation:w 60s}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10565 animation f 60s linear visible", format!("<style>{kf}.x{{animation:f 60s linear}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10566 animation f 60s steps(1,start) visible", format!("<style>{kf}.x{{animation:f 60s steps(1,start)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10567 animation f 60s steps(1,end) hides", format!("<style>{kf}.x{{animation:f 60s steps(1,end)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10568 display:none transition allow-discrete starting inline visible", format!("<style>.x{{display:none;transition:display 60s allow-discrete}}@starting-style{{.x{{display:inline}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10569 transition allow-discrete starting none hides", format!("<style>.x{{transition:display 60s allow-discrete}}@starting-style{{.x{{display:none}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10570 visibility:hidden transition starting visible stays visible", format!("<style>.x{{visibility:hidden;transition:visibility 60s}}@starting-style{{.x{{visibility:visible}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10571 font-size:0 transition 0.2s starting 16px hides", format!("<style>.x{{font-size:0;transition:font-size 0.2s}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10572 font-size:90px transition 60s starting 0 visible", format!("<style>.x{{font-size:90px;transition:font-size 60s linear}}@starting-style{{.x{{font-size:0}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
