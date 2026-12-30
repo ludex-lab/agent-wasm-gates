@@ -853,7 +853,7 @@ fn split_css_important(s: &str) -> (&str, bool) {
     (t, false)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 enum CssFontSizeSpec {
     /// Not specified, CSS-wide `inherit`/`unset`/`revert`/`revert-layer`, known non-length unit
     /// (`fr`/`deg`/`s`/`hz`/`dpi`/`x`), or invalid CSS syntax. Keeps parent's `current_px`.
@@ -874,6 +874,10 @@ enum CssFontSizeSpec {
     Viewport(f64),
     /// CSS `font-size: math`: scales parent font size by `0.71^math_depth`.
     Math,
+    /// Allowlisted CSS Values 4 math expression containing parent- or root-relative units
+    /// (`em`, `%`, `rem`, etc.), evaluated against inherited `(current_px, root_px)` in `DomHideState::step`
+    /// (Round 66 `X2784` / `probe66b` 10451–10460).
+    MathExpr(String),
     /// Unrecognized contiguous alphabetic unit on `font-size` (outside Chrome 159's 50 length
     /// + 13 non-length units): fails closed per README contract (Round 25 §3 #1).
     OutOfGrammar,
@@ -2111,21 +2115,74 @@ fn css_expr_has_parent_relative_unit(s: &str) -> bool {
     false
 }
 
-/// - `max(...)`: any deterministic arg `>= 1px` guarantees visibility.
-/// - `min(...)`: ALL args deterministic `>= 1px` guarantees visibility (e.g. `min(14px, 20px)` X485).
-/// - Allowlisted CSS Values 4 math (`calc(1rem + .5vw)`, `clamp(1rem, 2.5vw, 2rem)` — Round 38 X1325/X1326/X1383/X1384)
-///   evaluated at the published `800×600` baseline viewport (`1rem = 16px`, `1vw = 8px`) when free of parent-relative units.
-fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFontSizeSpec> {
+/// True iff `s` contains a root-relative CSS font unit (`rem`, `rex`, `rch`, `rcap`, `ric`, `rlh`).
+fn css_expr_has_root_relative_unit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let ustart = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > ustart {
+                let u = s[ustart..i].to_ascii_lowercase();
+                if matches!(u.as_str(), "rem" | "rex" | "rch" | "rcap" | "ric" | "rlh") {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Result of evaluating a dynamic CSS Values 4 math declaration on `font-size`:
+/// - `Spec`: valid `<length>` / `<length-percentage>` (including computed-value `NaN` clamped to `0px`, `10234..10239`).
+/// - `DropInvalid`: parse-time syntax or dimensional type error (e.g. `16px * asin(0)` = length×angle,
+///   Round 66 `X2791` / `probe66b` 10461–10464) -> Chrome drops the declaration instead of hiding.
+/// - `OutOfGrammar`: unrecognized CSS function outside Table 4 -> fail-closed.
+enum FsMathDecl {
+    Spec(CssFontSizeSpec),
+    DropInvalid,
+    OutOfGrammar,
+}
+
+/// Evaluates CSS Values 4 math expressions on `font-size` (`calc`, `min`, `max`, `clamp`, trig/inverse-trig,
+/// mixed `px`/`em`/`%`/`rem` units — Round 26/27/28/38/62/63/66 `X2784`/`X2791`, `probe66b` 10451–10468).
+fn eval_css_font_size_math_decl(val: &str, plain_grammar: bool) -> FsMathDecl {
     if !plain_grammar {
-        return None;
+        return FsMathDecl::OutOfGrammar;
     }
     let s = val.trim();
+    match eval_css_query_math_ctx(s, true, 800.0, 600.0, Some((16.0, 16.0)), 0) {
+        CssMathEval::Value(px, (1, 0)) => {
+            if css_expr_has_parent_relative_unit(s) || css_expr_has_root_relative_unit(s) {
+                return FsMathDecl::Spec(CssFontSizeSpec::MathExpr(s.to_owned()));
+            }
+            if px.is_nan() || px < 1.0 {
+                return FsMathDecl::Spec(CssFontSizeSpec::AbsolutePx(0.0));
+            }
+            return FsMathDecl::Spec(CssFontSizeSpec::AbsolutePx(px));
+        }
+        CssMathEval::Value(_, _) | CssMathEval::Invalid => {
+            // Parse-time dimensional mismatch (e.g., `calc(16px * asin(0))` -> dim `(1, 1)`) or invalid
+            // syntax inside an allowlisted CSS math function: Chrome drops the declaration.
+            return FsMathDecl::DropInvalid;
+        }
+        CssMathEval::Unmodeled => {}
+    }
+    // Fallback for unmodeled inner subexpressions when an outer `clamp`/`max`/`min` still guarantees visibility.
     if let Some(inner) = s.strip_prefix("clamp(").and_then(|x| x.strip_suffix(')')) {
         let args = split_top_level_commas(inner);
         if args.len() == 3 {
             if let CssFontSizeSpec::AbsolutePx(min_px) = eval_css_font_size_spec(args[0], true) {
                 if min_px >= 1.0 {
-                    return Some(CssFontSizeSpec::AbsolutePx(min_px));
+                    return FsMathDecl::Spec(CssFontSizeSpec::AbsolutePx(min_px));
                 }
             }
         }
@@ -2140,7 +2197,7 @@ fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFo
             }
         }
         if let Some(px) = best {
-            return Some(CssFontSizeSpec::AbsolutePx(px));
+            return FsMathDecl::Spec(CssFontSizeSpec::AbsolutePx(px));
         }
     } else if let Some(inner) = s.strip_prefix("min(").and_then(|x| x.strip_suffix(')')) {
         let args = split_top_level_commas(inner);
@@ -2159,20 +2216,121 @@ fn eval_css_clamp_or_max_visible(val: &str, plain_grammar: bool) -> Option<CssFo
             }
             if all_visible {
                 if let Some(px) = smallest {
-                    return Some(CssFontSizeSpec::AbsolutePx(px));
+                    return FsMathDecl::Spec(CssFontSizeSpec::AbsolutePx(px));
                 }
             }
         }
     }
-    if !css_expr_has_parent_relative_unit(s) {
-        if let CssMathEval::Value(px, 1) = eval_css_query_length_checked(s, 800.0, 600.0) {
-            if px >= 1.0 {
-                return Some(CssFontSizeSpec::AbsolutePx(px));
-            }
-            return Some(CssFontSizeSpec::AbsolutePx(0.0));
-        }
+    FsMathDecl::OutOfGrammar
+}
+
+/// Evaluates a stored `CssFontSizeSpec::MathExpr` at actual `(parent_px, root_px)`.
+/// Computed-value `NaN` or negative sizes clamp to `0.0` per CSS Values 4.
+fn eval_font_size_math_px(expr: &str, parent_px: f64, root_px: f64) -> f64 {
+    match eval_css_query_math_ctx(expr, true, 800.0, 600.0, Some((parent_px, root_px)), 0) {
+        CssMathEval::Value(px, (1, 0)) if !px.is_nan() => px.max(0.0),
+        _ => 0.0,
     }
-    None
+}
+
+/// Returns true iff a real-element CSS `content:` declaration replaces the element's DOM contents
+/// in Chrome 159 (CSS Content Level 3: single `<image>` token, optionally followed by `/ <alt>`,
+/// NOT strings `"a"` or multi-item lists `url(...) "a"` — Round 66 `X2857` / `probe66b` 10491–10500).
+fn css_content_replaces_element(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut slash_pos: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'/' && depth == 0 {
+            slash_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let head = match slash_pos {
+        Some(pos) => val[..pos].trim(),
+        None => val.trim(),
+    };
+    let Some(open) = head.find('(') else {
+        return false;
+    };
+    if !head.ends_with(')') {
+        return false;
+    }
+    let fn_name = head[..open].trim().to_ascii_lowercase();
+    if !matches!(
+        fn_name.as_str(),
+        "url"
+            | "src"
+            | "image-set"
+            | "-webkit-image-set"
+            | "linear-gradient"
+            | "radial-gradient"
+            | "conic-gradient"
+            | "repeating-linear-gradient"
+            | "repeating-radial-gradient"
+            | "repeating-conic-gradient"
+            | "-webkit-linear-gradient"
+            | "-webkit-radial-gradient"
+            | "-webkit-gradient"
+            | "cross-fade"
+            | "-webkit-cross-fade"
+            | "image"
+            | "paint"
+    ) {
+        return false;
+    }
+    // Verify the single `<image>` function's matching `)` is the VERY last byte (rejects `url(...) "a"` #10499).
+    let hb = head.as_bytes();
+    let mut d = 0usize;
+    let mut q: Option<u8> = None;
+    let mut j = open;
+    while j < hb.len() {
+        let b = hb[j];
+        if let Some(qc) = q {
+            if b == b'\\' && j + 1 < hb.len() {
+                j += 2;
+                continue;
+            }
+            if b == qc {
+                q = None;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            q = Some(b);
+        } else if b == b'(' {
+            d += 1;
+        } else if b == b')' {
+            d = d.saturating_sub(1);
+            if d == 0 {
+                return j + 1 == hb.len();
+            }
+        }
+        j += 1;
+    }
+    false
 }
 
 /// Returns true iff a CSS/SVG `clip-path` collapses the rendered box (`inset(>=50%)`, `circle(0)`,
@@ -2495,6 +2653,11 @@ struct CssElementEval {
     overflow_clips_y: bool,
     /// True iff hiding was triggered because a hiding-relevant CSS declaration fell outside the closed grammar.
     out_of_grammar: bool,
+    /// Active SVG SMIL overrides for `(x, y, dx, dy)` on `<text>` / `<tspan>` (Round 66 `X2849` / `probe66b` 10477–10481).
+    svg_smil_xy: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    /// Active 2D translation `(tx, ty)` in SVG user units from CSS/SVG `transform`/`translate` + SMIL
+    /// `<animateTransform>`/`<animateMotion>` (Round 66 `X2846`/`X2848`/`X2850` / `probe66b` 10473–10490).
+    svg_2d_translate: (f64, f64),
 }
 
 impl CssElementEval {
@@ -2507,8 +2670,8 @@ impl CssElementEval {
         if z < 0.0625 {
             return true;
         }
-        let px = match self.fs {
-            CssFontSizeSpec::AbsolutePx(px) => px,
+        let px = match &self.fs {
+            CssFontSizeSpec::AbsolutePx(px) => *px,
             CssFontSizeSpec::Rem(k) => 16.0 * k,
             CssFontSizeSpec::Em(k) => 16.0 * k,
             CssFontSizeSpec::Viewport(k) => 3.2 * k,
@@ -2516,6 +2679,7 @@ impl CssElementEval {
                 let d = self.math_depth_delta.map(|(_, v)| v.max(0)).unwrap_or(0);
                 16.0 * 0.71_f64.powi(d.min(64))
             }
+            CssFontSizeSpec::MathExpr(expr) => eval_font_size_math_px(expr, 16.0, 16.0),
             CssFontSizeSpec::OutOfGrammar => 0.0,
             CssFontSizeSpec::Inherit => 16.0,
         };
@@ -2865,6 +3029,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let mut max_hzero_imp: Option<bool> = None;
     let mut ov_clip_norm: Option<bool> = None;
     let mut ov_clip_imp: Option<bool> = None;
+    let mut content_hide_norm: Option<bool> = None;
+    let mut content_hide_imp: Option<bool> = None;
     let mut has_important_hide = false;
 
     let mut saw_hiding_candidate = false;
@@ -3094,6 +3260,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                             mask_hide_norm = Some(false);
                             clip_hide_norm = Some(false);
                             flt_hide_norm = Some(false);
+                            content_hide_norm = Some(false);
                             inset_l_norm = Some(false);
                             inset_r_norm = Some(false);
                             inset_t_norm = Some(false);
@@ -3347,16 +3514,35 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                     if css_val_has_dynamic_func(val) {
                         if css_val_has_chrome159_unsupported_func(val) {
                             // Chrome 159 drops unsupported functions like `inherit(--s)` / `calc-size()` (X2605 / probe64b 10378).
-                        } else if let Some(vis_spec) =
-                            eval_css_clamp_or_max_visible(val, val_plain && prop_plain)
-                        {
-                            if is_imp {
-                                fs_imp = Some(vis_spec);
-                            } else {
-                                fs_norm = Some(vis_spec);
-                            }
                         } else {
-                            out_of_grammar = true;
+                            match eval_css_font_size_math_decl(val, val_plain && prop_plain) {
+                                FsMathDecl::Spec(vis_spec) => {
+                                    let hides_at_default = match &vis_spec {
+                                        CssFontSizeSpec::AbsolutePx(px) => *px < 1.0,
+                                        CssFontSizeSpec::MathExpr(expr) => {
+                                            eval_font_size_math_px(expr, 16.0, 16.0) < 1.0
+                                        }
+                                        _ => false,
+                                    };
+                                    if hides_at_default {
+                                        saw_hiding_candidate = true;
+                                        if is_imp {
+                                            has_important_hide = true;
+                                        }
+                                    }
+                                    if is_imp {
+                                        fs_imp = Some(vis_spec);
+                                    } else {
+                                        fs_norm = Some(vis_spec);
+                                    }
+                                }
+                                FsMathDecl::DropInvalid => {
+                                    // Parse-time CSS Values 4 type error (e.g. `16px * asin(0)`): Chrome drops the declaration.
+                                }
+                                FsMathDecl::OutOfGrammar => {
+                                    out_of_grammar = true;
+                                }
+                            }
                         }
                     } else if val_plain
                         && prop_plain
@@ -3385,6 +3571,36 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                                     fs_norm = Some(other);
                                 }
                             }
+                        }
+                    }
+                }
+                "content" => {
+                    // CSS Content Level 3 (Round 66 `X2857` / `probe66b` 10491–10500): on a real element
+                    // (pseudo-element rules like `::before` never reach here), a single `<image>` value
+                    // replaces the element's DOM contents; strings or multi-item lists do not.
+                    if css_content_replaces_element(val) {
+                        saw_hiding_candidate = true;
+                        if is_imp {
+                            content_hide_imp = Some(true);
+                            has_important_hide = true;
+                        } else {
+                            content_hide_norm = Some(true);
+                        }
+                    } else if matches!(
+                        val,
+                        "normal"
+                            | "none"
+                            | "initial"
+                            | "unset"
+                            | "revert"
+                            | "revert-layer"
+                            | "revert-rule"
+                            | "inherit"
+                    ) {
+                        if is_imp {
+                            content_hide_imp = Some(false);
+                        } else {
+                            content_hide_norm = Some(false);
                         }
                     }
                 }
@@ -3871,6 +4087,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         || mask_hide_imp.or(mask_hide_norm) == Some(true)
         || clip_hide_imp.or(clip_hide_norm) == Some(true)
         || flt_hide_imp.or(flt_hide_norm) == Some(true)
+        || content_hide_imp.or(content_hide_norm) == Some(true)
         || (pos_abs_imp.or(pos_abs_norm) == Some(true) && offscreen_inset)
     {
         hide_other = true;
@@ -3992,6 +4209,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 max_height_zero: win_max_height_zero,
                 overflow_clips_y: win_ov_clip,
                 out_of_grammar: true,
+                svg_smil_xy: (None, None, None, None),
+                svg_2d_translate: (0.0, 0.0),
             },
             false,
         );
@@ -4000,6 +4219,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
     let win_disp = disp_imp.or(disp_norm);
     let win_vis = vis_imp.or(vis_norm);
     let win_fs = fs_imp.or(fs_norm);
+    let has_style_fs = win_fs.is_some();
     let win_zoom = zoom_imp.or(zoom_norm);
     let win_md = md_imp.or(md_norm);
     let eval = CssElementEval {
@@ -4010,7 +4230,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         math_depth_delta: win_md,
         has_style_display: win_disp.is_some(),
         has_style_vis: win_vis.is_some(),
-        has_style_fs: win_fs.is_some(),
+        has_style_fs,
         style_color_transparent: win_col,
         style_fill: win_fill,
         style_fill_opacity_zero: win_fill_op,
@@ -4042,6 +4262,8 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         max_height_zero: win_max_height_zero,
         overflow_clips_y: win_ov_clip,
         out_of_grammar: false,
+        svg_smil_xy: (None, None, None, None),
+        svg_2d_translate: (0.0, 0.0),
     };
     let sets_visible_display = win_disp == Some(false) && !hide_other;
     (eval, sets_visible_display)
@@ -7090,16 +7312,23 @@ fn find_matching_brace_or_eof(s: &str, open_idx: usize) -> usize {
 }
 
 /// Three-state result of evaluating a CSS math expression against the published closed allowlist.
-/// Tracks length dimensionality (`dim`: `0` = dimensionless number, `1` = length in px) so CSS Values 4
-/// type errors (`calc(10px * 10px)` X1209, `calc(10px + 5)` X1210, unitless non-zero media length X1197)
-/// evaluate strictly to `Invalid -> False`.
+/// Tracks dimensional exponents `(len_exp, ang_exp)`:
+/// - `(0, 0)` = dimensionless `<number>`
+/// - `(1, 0)` = `<length>` in px
+/// - `(0, 1)` = `<angle>` in radians
+/// - products/quotients add/subtract exponents per CSS Values 4 §10.7 so intermediate typed products
+///   like `16px * asin(0) / 1deg` cancel cleanly to `(1, 0)` while `16px * asin(0)` yields `(1, 1)`
+///   (parse-time type mismatch -> dropped on `font-size`, false in `@media` — Round 66 `X2791`).
+/// Computed-value `NaN` (e.g. `rem(5, 0)`, `round(5px, 0px)`, `nan`, `0/0`) is preserved inside
+/// `Value(f64::NAN, dim)` so `font-size` clamps it to `0px` (probe63b `10234..10239`) while `@media`
+/// resolves `NaN` comparisons to `False`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CssMathEval {
-    /// Computed numeric/length result inside the allowlist (`val`, `dim`: 0=number, 1=length).
-    Value(f64, i8),
-    /// Syntactically or dimensionally invalid CSS inside an allowlisted construct -> always false.
+    /// Computed numeric/length/angle result inside the allowlist (`val`, `(len_exp, ang_exp)`).
+    Value(f64, (i8, i8)),
+    /// Parse-time syntactically or dimensionally invalid CSS inside an allowlisted construct.
     Invalid,
-    /// Syntactically valid CSS function outside the allowlist (`pow`, `sin`, `round`, etc.) -> fail-closed on hiding rules.
+    /// Syntactically valid CSS function outside the allowlist -> fail-closed on hiding rules.
     Unmodeled,
 }
 
@@ -7187,19 +7416,32 @@ fn is_valid_css_ident_token(tok: &str) -> bool {
     true
 }
 
-/// Parses a CSS length token for `@media`/`@container` queries at viewport/container `(vp_w, vp_h)` (default `800×600`).
-/// Supports all standard length, viewport (`vw`/`vh`/`vmin`/`vmax`/`vi`/`vb`), and container (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`) units (X1214, X1215).
-fn parse_query_length_with_dims(low: &str, vp_w: f64, vp_h: f64) -> Option<f64> {
+/// Parses a CSS length token for `@media`/`@container` queries (`font_ctx == None`) or `font-size`
+/// math (`font_ctx == Some((parent_px, root_px))`) at viewport/container `(vp_w, vp_h)`.
+/// Supports all standard length, viewport (`vw`/`vh`/`vmin`/`vmax`/`vi`/`vb`), container (`cq*`), and
+/// (when `font_ctx.is_some()`) parent-relative `%`/`em`/`ex`/`ch`/`cap`/`ic`/`lh` & root-relative `r*` units.
+fn parse_query_length_with_font(
+    low: &str,
+    vp_w: f64,
+    vp_h: f64,
+    font_ctx: Option<(f64, f64)>,
+) -> Option<f64> {
     let s = low.trim();
     if s.is_empty() || s.contains('(') {
         return None;
     }
+    let (parent_px, root_px) = font_ctx.unwrap_or((16.0, 16.0));
     let (num_s, mult) = if let Some(n) = s.strip_suffix("px") {
         (n, 1.0)
+    } else if let Some(n) = s.strip_suffix('%') {
+        if font_ctx.is_none() {
+            return None;
+        }
+        (n, parent_px / 100.0)
     } else if let Some(n) = s.strip_suffix("rem") {
-        (n, 16.0)
+        (n, root_px)
     } else if let Some(n) = s.strip_suffix("em") {
-        (n, 16.0)
+        (n, parent_px)
     } else if let Some(n) = s.strip_suffix("pt") {
         (n, 4.0 / 3.0)
     } else if let Some(n) = s.strip_suffix("pc") {
@@ -7228,14 +7470,22 @@ fn parse_query_length_with_dims(low: &str, vp_w: f64, vp_h: f64) -> Option<f64> 
         (n, 800.0 / 100.0)
     } else if let Some(n) = s.strip_suffix("vh").or_else(|| s.strip_suffix("svh")).or_else(|| s.strip_suffix("lvh")).or_else(|| s.strip_suffix("dvh")).or_else(|| s.strip_suffix("vb")).or_else(|| s.strip_suffix("svb")).or_else(|| s.strip_suffix("lvb")).or_else(|| s.strip_suffix("dvb")) {
         (n, 600.0 / 100.0)
-    } else if let Some(n) = s.strip_suffix("rlh").or_else(|| s.strip_suffix("lh")) {
-        (n, 16.0 * 1.15)
-    } else if let Some(n) = s.strip_suffix("rcap").or_else(|| s.strip_suffix("cap")) {
-        (n, 16.0 * 0.66)
-    } else if let Some(n) = s.strip_suffix("ric").or_else(|| s.strip_suffix("ic")) {
-        (n, 16.0)
-    } else if let Some(n) = s.strip_suffix("rch").or_else(|| s.strip_suffix("ch")).or_else(|| s.strip_suffix("rex")).or_else(|| s.strip_suffix("ex")) {
-        (n, 8.0)
+    } else if let Some(n) = s.strip_suffix("rlh") {
+        (n, root_px * 1.15)
+    } else if let Some(n) = s.strip_suffix("lh") {
+        (n, parent_px * 1.15)
+    } else if let Some(n) = s.strip_suffix("rcap") {
+        (n, root_px * 0.66)
+    } else if let Some(n) = s.strip_suffix("cap") {
+        (n, parent_px * 0.66)
+    } else if let Some(n) = s.strip_suffix("ric") {
+        (n, root_px)
+    } else if let Some(n) = s.strip_suffix("ic") {
+        (n, parent_px)
+    } else if let Some(n) = s.strip_suffix("rch").or_else(|| s.strip_suffix("rex")) {
+        (n, root_px * 0.5)
+    } else if let Some(n) = s.strip_suffix("ch").or_else(|| s.strip_suffix("ex")) {
+        (n, parent_px * 0.5)
     } else {
         return None;
     };
@@ -7248,10 +7498,21 @@ fn parse_query_length_with_dims(low: &str, vp_w: f64, vp_h: f64) -> Option<f64> 
 
 /// Evaluates CSS Values Level 4 math expressions (`calc`, `-webkit-calc`, `min`, `max`, `clamp`,
 /// `round`, `mod`, `rem`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `pow`, `sqrt`,
-/// `hypot`, `log`, `exp`, `abs`, `sign`, plus constants `infinity`/`-infinity`/`pi`/`e`/`nan` and
-/// angle units `deg`/`rad`/`grad`/`turn`) with dimensional checking (`0` = number, `1` = length px,
-/// `2` = angle radians). Table 4 in `docs/STANDARD_CLOSED_TABLES.md` (Round 62 X2453 & probe62b #10129-#10133).
+/// `hypot`, `log`, `exp`, `abs`, `sign`, `progress`, `random`, plus constants `infinity`/`-infinity`/
+/// `pi`/`e`/`nan` and angle units `deg`/`rad`/`grad`/`turn`) with dimensional exponent tracking
+/// `(len_exp, ang_exp)`. Table 4 in `docs/STANDARD_CLOSED_TABLES.md`.
 fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, depth: usize) -> CssMathEval {
+    eval_css_query_math_ctx(expr, allow_units, vp_w, vp_h, None, depth)
+}
+
+fn eval_css_query_math_ctx(
+    expr: &str,
+    allow_units: bool,
+    vp_w: f64,
+    vp_h: f64,
+    font_ctx: Option<(f64, f64)>,
+    depth: usize,
+) -> CssMathEval {
     if depth > 12 {
         return CssMathEval::Unmodeled;
     }
@@ -7280,17 +7541,17 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                 let inner = &s[open + 1..s.len() - 1];
                 match fn_name {
                     "calc" | "-webkit-calc" => {
-                        return eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1);
+                        return eval_css_query_math_ctx(inner, allow_units, vp_w, vp_h, font_ctx, depth + 1);
                     }
                     "min" | "max" | "clamp" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.is_empty() || (fn_name == "clamp" && raw_args.len() != 3) {
                             return CssMathEval::Invalid;
                         }
-                        let mut vals: Vec<(f64, i8)> = Vec::with_capacity(raw_args.len());
+                        let mut vals: Vec<(f64, (i8, i8))> = Vec::with_capacity(raw_args.len());
                         let mut saw_unmodeled = false;
                         for a in raw_args {
-                            match eval_css_query_math(a, allow_units, vp_w, vp_h, depth + 1) {
+                            match eval_css_query_math_ctx(a, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(v, dim) => vals.push((v, dim)),
                                 CssMathEval::Invalid => return CssMathEval::Invalid,
                                 CssMathEval::Unmodeled => saw_unmodeled = true,
@@ -7303,15 +7564,18 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         if vals.iter().any(|(_, dm)| *dm != first_dim) {
                             return CssMathEval::Invalid;
                         }
+                        if vals.iter().any(|(v, _)| v.is_nan()) {
+                            return CssMathEval::Value(f64::NAN, first_dim);
+                        }
                         let res = match fn_name {
                             "min" => vals.iter().map(|(v, _)| *v).reduce(f64::min),
                             "max" => vals.iter().map(|(v, _)| *v).reduce(f64::max),
-                            "clamp" => Some(vals[1].0.max(vals[0].0).min(vals[2].0)),
+                            "clamp" => Some(vals[0].0.max(vals[1].0.min(vals[2].0))),
                             _ => None,
                         };
                         return match res {
-                            Some(v) if !v.is_nan() => CssMathEval::Value(v, first_dim),
-                            _ => CssMathEval::Invalid,
+                            Some(v) => CssMathEval::Value(v, first_dim),
+                            None => CssMathEval::Invalid,
                         };
                     }
                     "round" => {
@@ -7329,22 +7593,25 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         if val_args.is_empty() || val_args.len() > 2 {
                             return CssMathEval::Invalid;
                         }
-                        let (a, da) = match eval_css_query_math(val_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (a, da) = match eval_css_query_math_ctx(val_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
                         let (b, db) = if val_args.len() == 2 {
-                            match eval_css_query_math(val_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            match eval_css_query_math_ctx(val_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(v, dm) => (v, dm),
                                 other => return other,
                             }
-                        } else if da == 0 {
-                            (1.0, 0)
+                        } else if da == (0, 0) {
+                            (1.0, (0, 0))
                         } else {
                             return CssMathEval::Invalid;
                         };
-                        if da != db || b == 0.0 || !b.is_finite() {
+                        if da != db {
                             return CssMathEval::Invalid;
+                        }
+                        if b == 0.0 || !b.is_finite() || a.is_nan() {
+                            return CssMathEval::Value(f64::NAN, da);
                         }
                         let step = b.abs();
                         let q = a / step;
@@ -7355,27 +7622,26 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             "to-zero" => q.trunc() * step,
                             _ => f64::NAN,
                         };
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, da)
-                        };
+                        return CssMathEval::Value(r, da);
                     }
                     "mod" | "rem" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.len() != 2 {
                             return CssMathEval::Invalid;
                         }
-                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (a, da) = match eval_css_query_math_ctx(raw_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        let (b, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                        let (b, db) = match eval_css_query_math_ctx(raw_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        if da != db || b == 0.0 || !a.is_finite() {
+                        if da != db {
                             return CssMathEval::Invalid;
+                        }
+                        if b == 0.0 || !a.is_finite() || b.is_nan() {
+                            return CssMathEval::Value(f64::NAN, da);
                         }
                         let r = if fn_name == "mod" {
                             if b.is_infinite() {
@@ -7388,19 +7654,15 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         } else {
                             a % b
                         };
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, da)
-                        };
+                        return CssMathEval::Value(r, da);
                     }
                     "sin" | "cos" | "tan" => {
                         if split_top_level_commas(inner).len() != 1 {
                             return CssMathEval::Invalid;
                         }
-                        match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
+                        match eval_css_query_math_ctx(inner, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dim) => {
-                                if dim != 0 && dim != 2 {
+                                if dim != (0, 0) && dim != (0, 1) {
                                     return CssMathEval::Invalid;
                                 }
                                 let raw_r = match fn_name {
@@ -7410,11 +7672,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                                     _ => f64::NAN,
                                 };
                                 let r = if raw_r.abs() < 1e-12 { 0.0 } else { raw_r };
-                                return if r.is_nan() {
-                                    CssMathEval::Invalid
-                                } else {
-                                    CssMathEval::Value(r, 0)
-                                };
+                                return CssMathEval::Value(r, (0, 0));
                             }
                             other => return other,
                         }
@@ -7423,9 +7681,9 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         if split_top_level_commas(inner).len() != 1 {
                             return CssMathEval::Invalid;
                         }
-                        match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
+                        match eval_css_query_math_ctx(inner, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dim) => {
-                                if dim != 0 {
+                                if dim != (0, 0) {
                                     return CssMathEval::Invalid;
                                 }
                                 let r = match fn_name {
@@ -7434,11 +7692,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                                     "atan" => v.atan(),
                                     _ => f64::NAN,
                                 };
-                                return if r.is_nan() {
-                                    CssMathEval::Invalid
-                                } else {
-                                    CssMathEval::Value(r, 2)
-                                };
+                                return CssMathEval::Value(r, (0, 1));
                             }
                             other => return other,
                         }
@@ -7448,86 +7702,72 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         if raw_args.len() != 2 {
                             return CssMathEval::Invalid;
                         }
-                        let (y, dy) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (y, dy) = match eval_css_query_math_ctx(raw_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        let (x, dx) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                        let (x, dx) = match eval_css_query_math_ctx(raw_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
                         if dy != dx {
                             return CssMathEval::Invalid;
                         }
-                        let r = y.atan2(x);
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, 2)
-                        };
+                        return CssMathEval::Value(y.atan2(x), (0, 1));
                     }
                     "pow" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.len() != 2 {
                             return CssMathEval::Invalid;
                         }
-                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (a, da) = match eval_css_query_math_ctx(raw_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        let (b, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                        let (b, db) = match eval_css_query_math_ctx(raw_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        if da != 0 || db != 0 {
+                        if da != (0, 0) || db != (0, 0) {
                             return CssMathEval::Invalid;
                         }
-                        let r = a.powf(b);
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, 0)
-                        };
+                        return CssMathEval::Value(a.powf(b), (0, 0));
                     }
                     "log" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.is_empty() || raw_args.len() > 2 {
                             return CssMathEval::Invalid;
                         }
-                        let (a, da) = match eval_css_query_math(raw_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (a, da) = match eval_css_query_math_ctx(raw_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dm) => (v, dm),
                             other => return other,
                         };
-                        if da != 0 {
+                        if da != (0, 0) {
                             return CssMathEval::Invalid;
                         }
                         let r = if raw_args.len() == 2 {
-                            let (base, db) = match eval_css_query_math(raw_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                            let (base, db) = match eval_css_query_math_ctx(raw_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(v, dm) => (v, dm),
                                 other => return other,
                             };
-                            if db != 0 {
+                            if db != (0, 0) {
                                 return CssMathEval::Invalid;
                             }
                             a.ln() / base.ln()
                         } else {
                             a.ln()
                         };
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, 0)
-                        };
+                        return CssMathEval::Value(r, (0, 0));
                     }
                     "hypot" => {
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.is_empty() {
                             return CssMathEval::Invalid;
                         }
-                        let mut vals: Vec<(f64, i8)> = Vec::with_capacity(raw_args.len());
+                        let mut vals: Vec<(f64, (i8, i8))> = Vec::with_capacity(raw_args.len());
                         let mut saw_unmodeled = false;
                         for a in raw_args {
-                            match eval_css_query_math(a, allow_units, vp_w, vp_h, depth + 1) {
+                            match eval_css_query_math_ctx(a, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(v, dim) => vals.push((v, dim)),
                                 CssMathEval::Invalid => return CssMathEval::Invalid,
                                 CssMathEval::Unmodeled => saw_unmodeled = true,
@@ -7541,17 +7781,10 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             return CssMathEval::Invalid;
                         }
                         let r = vals.iter().map(|(v, _)| v * v).sum::<f64>().sqrt();
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, first_dim)
-                        };
+                        return CssMathEval::Value(r, first_dim);
                     }
                     "random" => {
-                        // CSS Values Level 5 `random([<sharing>,]? min, max[, step])` (Round 65 X2719 / probe65b 10435-10438):
-                        // Supports optional sharing options (`fixed <p>`, `element-shared`, `per-element`, `--ident`).
-                        // For `fixed <p>` (`0 <= p < 1`), evaluates deterministically; for unfixed ranges,
-                        // returns the minimum bound (exact when `min == max`, fail-closed when range touches 0).
+                        // CSS Values Level 5 `random([<sharing>,]? min, max[, step])` (Round 65 X2719 / probe65b 10435-10438)
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.len() < 2 || raw_args.len() > 4 {
                             return CssMathEval::Invalid;
@@ -7567,7 +7800,6 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             || first_low.starts_with("per-element ")
                             || (first_trim.starts_with("--") && first_trim.contains(char::is_whitespace));
                         let val_args = if has_opts {
-                            // Parse optional `fixed <number>` token inside options
                             let toks: Vec<&str> = first_trim.split_whitespace().collect();
                             for w in toks.windows(2) {
                                 if w[0].eq_ignore_ascii_case("fixed") {
@@ -7589,11 +7821,11 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         if val_args.len() < 2 || val_args.len() > 3 {
                             return CssMathEval::Invalid;
                         }
-                        let (lo, d_lo) = match eval_css_query_math(val_args[0], allow_units, vp_w, vp_h, depth + 1) {
+                        let (lo, d_lo) = match eval_css_query_math_ctx(val_args[0], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, d) => (v, d),
                             other => return other,
                         };
-                        let (hi, d_hi) = match eval_css_query_math(val_args[1], allow_units, vp_w, vp_h, depth + 1) {
+                        let (hi, d_hi) = match eval_css_query_math_ctx(val_args[1], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, d) => (v, d),
                             other => return other,
                         };
@@ -7601,7 +7833,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             return CssMathEval::Invalid;
                         }
                         let step_opt = if val_args.len() == 3 {
-                            match eval_css_query_math(val_args[2], allow_units, vp_w, vp_h, depth + 1) {
+                            match eval_css_query_math_ctx(val_args[2], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(sv, ds) if ds == d_lo && sv > 0.0 => Some(sv),
                                 CssMathEval::Value(_, _) => return CssMathEval::Invalid,
                                 other => return other,
@@ -7609,7 +7841,9 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         } else {
                             None
                         };
-                        let res = if hi <= lo {
+                        let res = if lo.is_nan() || hi.is_nan() {
+                            f64::NAN
+                        } else if hi <= lo {
                             lo
                         } else if let Some(p) = fixed_p {
                             if let Some(st) = step_opt {
@@ -7619,25 +7853,18 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                                 lo + p * (hi - lo)
                             }
                         } else {
-                            // Unfixed range: minimum value (exact for `random(16px,16px)`, fail-closed if `lo` hides).
                             lo
                         };
-                        return if res.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(res, d_lo)
-                        };
+                        return CssMathEval::Value(res, d_lo);
                     }
                     "progress" => {
-                        // CSS Values Level 5 `progress(val, from, to)` (Round 63 X2512):
-                        // 3 comma-separated same-dimension expressions -> unclamped `(val - from) / (to - from)` (dim 0).
                         let raw_args = split_top_level_commas(inner);
                         if raw_args.len() != 3 {
                             return CssMathEval::Invalid;
                         }
-                        let mut vals: [(f64, i8); 3] = [(0.0, 0); 3];
+                        let mut vals: [(f64, (i8, i8)); 3] = [(0.0, (0, 0)); 3];
                         for (idx_a, a) in raw_args.iter().enumerate() {
-                            match eval_css_query_math(a, allow_units, vp_w, vp_h, depth + 1) {
+                            match eval_css_query_math_ctx(a, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                                 CssMathEval::Value(v, dim) => vals[idx_a] = (v, dim),
                                 other => return other,
                             }
@@ -7646,42 +7873,36 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                             return CssMathEval::Invalid;
                         }
                         let r = (vals[0].0 - vals[1].0) / (vals[2].0 - vals[1].0);
-                        return if r.is_nan() {
-                            CssMathEval::Invalid
-                        } else {
-                            CssMathEval::Value(r, 0)
-                        };
+                        return CssMathEval::Value(r, (0, 0));
                     }
                     "abs" | "sign" | "sqrt" | "exp" => {
                         if split_top_level_commas(inner).len() != 1 {
                             return CssMathEval::Invalid;
                         }
-                        match eval_css_query_math(inner, allow_units, vp_w, vp_h, depth + 1) {
+                        match eval_css_query_math_ctx(inner, allow_units, vp_w, vp_h, font_ctx, depth + 1) {
                             CssMathEval::Value(v, dim) => {
-                                if matches!(fn_name, "sqrt" | "exp") && dim != 0 {
+                                if matches!(fn_name, "sqrt" | "exp") && dim != (0, 0) {
                                     return CssMathEval::Invalid;
                                 }
                                 let (res, out_dim) = match fn_name {
                                     "abs" => (v.abs(), dim),
                                     "sign" => {
-                                        let sg = if v > 0.0 {
+                                        let sg = if v.is_nan() {
+                                            f64::NAN
+                                        } else if v > 0.0 {
                                             1.0
                                         } else if v < 0.0 {
                                             -1.0
                                         } else {
                                             0.0
                                         };
-                                        (sg, 0)
+                                        (sg, (0, 0))
                                     }
-                                    "sqrt" => (v.sqrt(), 0),
-                                    "exp" => (v.exp(), 0),
-                                    _ => (f64::NAN, 0),
+                                    "sqrt" => (v.sqrt(), (0, 0)),
+                                    "exp" => (v.exp(), (0, 0)),
+                                    _ => (f64::NAN, (0, 0)),
                                 };
-                                return if res.is_nan() {
-                                    CssMathEval::Invalid
-                                } else {
-                                    CssMathEval::Value(res, out_dim)
-                                };
+                                return CssMathEval::Value(res, out_dim);
                             }
                             other => return other,
                         }
@@ -7707,8 +7928,8 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
             && bytes[idx - 1].is_ascii_whitespace()
             && bytes.get(idx + 1).is_some_and(u8::is_ascii_whitespace)
         {
-            let lhs = eval_css_query_math(&s[..idx], allow_units, vp_w, vp_h, depth + 1);
-            let rhs = eval_css_query_math(&s[idx + 1..], allow_units, vp_w, vp_h, depth + 1);
+            let lhs = eval_css_query_math_ctx(&s[..idx], allow_units, vp_w, vp_h, font_ctx, depth + 1);
+            let rhs = eval_css_query_math_ctx(&s[idx + 1..], allow_units, vp_w, vp_h, font_ctx, depth + 1);
             return match (lhs, rhs) {
                 (CssMathEval::Invalid, _) | (_, CssMathEval::Invalid) => CssMathEval::Invalid,
                 (CssMathEval::Unmodeled, _) | (_, CssMathEval::Unmodeled) => CssMathEval::Unmodeled,
@@ -7717,16 +7938,12 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
                         return CssMathEval::Invalid;
                     }
                     let v = if bytes[idx] == b'+' { a + b } else { a - b };
-                    if v.is_nan() {
-                        CssMathEval::Invalid
-                    } else {
-                        CssMathEval::Value(v, da)
-                    }
+                    CssMathEval::Value(v, da)
                 }
             };
         }
     }
-    // Split on top-level `*` or `/` (`length * length` is invalid X1209; `number / length` is invalid!)
+    // Split on top-level `*` or `/` with CSS Values 4 §10.7 exponent addition/subtraction!
     pd = 0;
     for idx in (1..bytes.len()).rev() {
         if bytes[idx] == b')' {
@@ -7734,24 +7951,22 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
         } else if bytes[idx] == b'(' {
             pd = pd.saturating_sub(1);
         } else if pd == 0 && (bytes[idx] == b'*' || bytes[idx] == b'/') {
-            let lhs = eval_css_query_math(&s[..idx], allow_units, vp_w, vp_h, depth + 1);
-            let rhs = eval_css_query_math(&s[idx + 1..], allow_units, vp_w, vp_h, depth + 1);
+            let lhs = eval_css_query_math_ctx(&s[..idx], allow_units, vp_w, vp_h, font_ctx, depth + 1);
+            let rhs = eval_css_query_math_ctx(&s[idx + 1..], allow_units, vp_w, vp_h, font_ctx, depth + 1);
             return match (lhs, rhs) {
                 (CssMathEval::Invalid, _) | (_, CssMathEval::Invalid) => CssMathEval::Invalid,
                 (CssMathEval::Unmodeled, _) | (_, CssMathEval::Unmodeled) => CssMathEval::Unmodeled,
                 (CssMathEval::Value(a, da), CssMathEval::Value(b, db)) => {
                     if bytes[idx] == b'*' {
-                        if da != 0 && db != 0 {
-                            return CssMathEval::Invalid;
-                        }
-                        let v = a * b;
-                        if v.is_nan() { CssMathEval::Invalid } else { CssMathEval::Value(v, da + db) }
+                        CssMathEval::Value(
+                            a * b,
+                            (da.0.saturating_add(db.0), da.1.saturating_add(db.1)),
+                        )
                     } else {
-                        if db != 0 && da != db {
-                            return CssMathEval::Invalid;
-                        }
-                        let v = a / b;
-                        if v.is_nan() { CssMathEval::Invalid } else { CssMathEval::Value(v, da - db) }
+                        CssMathEval::Value(
+                            a / b,
+                            (da.0.saturating_sub(db.0), da.1.saturating_sub(db.1)),
+                        )
                     }
                 }
             };
@@ -7759,7 +7974,7 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
     }
     // Unary `+` / `-` before parenthesized or function expressions (e.g. `-(1 + 2)`, `-sin(0)`)
     if bytes.len() > 1 && matches!(bytes[0], b'+' | b'-') && (bytes[1] == b'(' || bytes[1].is_ascii_alphabetic()) {
-        match eval_css_query_math(&s[1..], allow_units, vp_w, vp_h, depth + 1) {
+        match eval_css_query_math_ctx(&s[1..], allow_units, vp_w, vp_h, font_ctx, depth + 1) {
             CssMathEval::Value(v, dim) => {
                 return CssMathEval::Value(if bytes[0] == b'-' { -v } else { v }, dim);
             }
@@ -7768,48 +7983,44 @@ fn eval_css_query_math(expr: &str, allow_units: bool, vp_w: f64, vp_h: f64, dept
     }
     // CSS Values 4 math constants (X1075: dimensionless numbers)
     match low.as_str() {
-        "infinity" | "+infinity" => return CssMathEval::Value(f64::INFINITY, 0),
-        "-infinity" => return CssMathEval::Value(f64::NEG_INFINITY, 0),
-        "pi" | "+pi" => return CssMathEval::Value(std::f64::consts::PI, 0),
-        "-pi" => return CssMathEval::Value(-std::f64::consts::PI, 0),
-        "e" | "+e" => return CssMathEval::Value(std::f64::consts::E, 0),
-        "-e" => return CssMathEval::Value(-std::f64::consts::E, 0),
-        "nan" => return CssMathEval::Invalid,
+        "infinity" | "+infinity" => return CssMathEval::Value(f64::INFINITY, (0, 0)),
+        "-infinity" => return CssMathEval::Value(f64::NEG_INFINITY, (0, 0)),
+        "pi" | "+pi" => return CssMathEval::Value(std::f64::consts::PI, (0, 0)),
+        "-pi" => return CssMathEval::Value(-std::f64::consts::PI, (0, 0)),
+        "e" | "+e" => return CssMathEval::Value(std::f64::consts::E, (0, 0)),
+        "-e" => return CssMathEval::Value(-std::f64::consts::E, (0, 0)),
+        "nan" => return CssMathEval::Value(f64::NAN, (0, 0)),
         _ => {}
     }
-    // CSS `<angle>` literal (dim 2 = radians, for trig functions `sin(90deg)`, `cos(0.5turn)`, etc.)
+    // CSS `<angle>` literal (dim (0, 1) = radians, for trig functions `sin(90deg)`, `cos(0.5turn)`, `asin(0)/1deg`)
     if let Some(deg) = parse_css_angle_deg(&low) {
         if low != "0" && low != "+0" && low != "-0" {
-            return CssMathEval::Value(deg * (std::f64::consts::PI / 180.0), 2);
+            return CssMathEval::Value(deg * (std::f64::consts::PI / 180.0), (0, 1));
         }
     }
     if allow_units {
-        if let Some(px) = parse_query_length_with_dims(&low, vp_w, vp_h) {
-            return CssMathEval::Value(px, 1);
+        if let Some(px) = parse_query_length_with_font(&low, vp_w, vp_h, font_ctx) {
+            return CssMathEval::Value(px, (1, 0));
         }
     }
     if let Ok(n) = low.parse::<f64>() {
         if n.is_finite() {
-            return CssMathEval::Value(n, 0);
+            return CssMathEval::Value(n, (0, 0));
         }
     }
     CssMathEval::Invalid
 }
 
-/// Evaluates a CSS length value in `@media`/`@container` queries: requires `dim == 1` OR literal `0` (X1197!).
+/// Evaluates a CSS length value in `@media`/`@container` queries: requires dim `(1, 0)` non-NaN OR literal `0` (X1197!).
 fn eval_css_query_length_checked(expr: &str, vp_w: f64, vp_h: f64) -> CssMathEval {
     let trimmed = expr.trim();
     match eval_css_query_math(trimmed, true, vp_w, vp_h, 0) {
-        CssMathEval::Value(v, 1) => CssMathEval::Value(v, 1),
-        CssMathEval::Value(v, 0) => {
-            // Bare `0` is a valid CSS `<length>`, whereas bare nonzero `100` or `calc(0)` without unit is invalid (X1197)!
-            if v == 0.0 && !trimmed.contains('(') {
-                CssMathEval::Value(0.0, 1)
-            } else {
-                CssMathEval::Invalid
-            }
+        CssMathEval::Value(v, (1, 0)) if !v.is_nan() => CssMathEval::Value(v, (1, 0)),
+        CssMathEval::Value(v, (0, 0)) if v == 0.0 && !trimmed.contains('(') => {
+            CssMathEval::Value(0.0, (1, 0))
         }
-        other => other,
+        CssMathEval::Unmodeled => CssMathEval::Unmodeled,
+        _ => CssMathEval::Invalid,
     }
 }
 
@@ -8763,7 +8974,7 @@ fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String>
         let b_base = b.trim_end_matches(|c| c == '+' || c == '#').trim();
         match b_base {
             "<number>" => {
-                if let CssMathEval::Value(n, 0) = eval_css_query_math(&val, false, 800.0, 600.0, 0) {
+                if let CssMathEval::Value(n, (0, 0)) = eval_css_query_math(&val, false, 800.0, 600.0, 0) {
                     if n.is_finite() {
                         return Some(format_canonical_css_num(n));
                     }
@@ -8774,7 +8985,7 @@ fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String>
                     return Some(n.to_string());
                 }
                 if val.to_ascii_lowercase().starts_with("calc(") {
-                    if let CssMathEval::Value(n, 0) = eval_css_query_math(&val, false, 800.0, 600.0, 0) {
+                    if let CssMathEval::Value(n, (0, 0)) = eval_css_query_math(&val, false, 800.0, 600.0, 0) {
                         if n.is_finite() {
                             return Some(format!("{}", n.round() as i64));
                         }
@@ -8787,7 +8998,7 @@ fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String>
                     return Some(format!("{}px", format_canonical_css_num(px)));
                 }
                 if low.contains('(') {
-                    if let CssMathEval::Value(px, 1) = eval_css_query_math(&low, true, 800.0, 600.0, 0) {
+                    if let CssMathEval::Value(px, (1, 0)) = eval_css_query_math(&low, true, 800.0, 600.0, 0) {
                         if px.is_finite() {
                             return Some(format!("{}px", format_canonical_css_num(px)));
                         }
@@ -10506,6 +10717,7 @@ fn is_hiding_relevant_css_prop(prop: &str) -> bool {
             | "display"
             | "visibility"
             | "font-size"
+            | "content"
             | "content-visibility"
             | "opacity"
             | "zoom"
@@ -14271,6 +14483,228 @@ struct SvgDocIndex {
     has_svg_smil: bool,
 }
 
+/// Parses a 1- or 2-number SVG SMIL coordinate pair (`"2000,0"`, `"0 2000"`, `"-2000"`).
+fn parse_smil_xy_pair(s: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = s
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect();
+    match nums.as_slice() {
+        [x] => Some((*x, 0.0)),
+        [x, y, ..] => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// Linearly interpolates numeric lists for SVG SMIL `<animateTransform>` (`values="1;0"`, `from`..`to`).
+fn interp_smil_num_list(a: &str, b: &str, frac: f64) -> String {
+    let na: Vec<f64> = a
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect();
+    let nb: Vec<f64> = b
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect();
+    if na.is_empty() || nb.is_empty() {
+        return if frac >= 0.5 { b.to_owned() } else { a.to_owned() };
+    }
+    let len = na.len().max(nb.len());
+    let mut out = Vec::with_capacity(len);
+    for idx in 0..len {
+        let va = na.get(idx).copied().unwrap_or(0.0);
+        let vb = nb.get(idx).copied().unwrap_or(0.0);
+        out.push(format!("{}", va + (vb - va) * frac));
+    }
+    out.join(" ")
+}
+
+/// Scales a numeric list by `frac` for SVG SMIL `<animateTransform by="...">`.
+fn scale_smil_num_list(s: &str, frac: f64) -> String {
+    let nums: Vec<f64> = s
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect();
+    if nums.is_empty() {
+        return s.to_owned();
+    }
+    nums.into_iter()
+        .map(|v| format!("{}", v * frac))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Evaluates an SVG `<animateMotion path="...">` position at normalized progress `frac` in `[0, 1]`.
+fn parse_svg_motion_path_at(d: &str, frac: f64) -> Option<(f64, f64)> {
+    let bytes = d.as_bytes();
+    let mut i = 0usize;
+    let mut cmd: u8 = 0;
+    let mut cur = (0.0_f64, 0.0_f64);
+    let mut start = (0.0_f64, 0.0_f64);
+    let mut first_pt: Option<(f64, f64)> = None;
+    let mut saw_any = false;
+
+    let read_num = |i: &mut usize| -> Option<f64> {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+            *i += 1;
+        }
+        if *i >= bytes.len() {
+            return None;
+        }
+        let st = *i;
+        if bytes[*i] == b'+' || bytes[*i] == b'-' {
+            *i += 1;
+        }
+        let mut saw_digit = false;
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            *i += 1;
+            saw_digit = true;
+        }
+        if *i < bytes.len() && bytes[*i] == b'.' {
+            *i += 1;
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                *i += 1;
+                saw_digit = true;
+            }
+        }
+        if !saw_digit {
+            *i = st;
+            return None;
+        }
+        if *i < bytes.len() && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+            let e_pos = *i;
+            *i += 1;
+            if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') {
+                *i += 1;
+            }
+            let mut exp_d = false;
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                *i += 1;
+                exp_d = true;
+            }
+            if !exp_d {
+                *i = e_pos;
+            }
+        }
+        d[st..*i].parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == 0 {
+            break;
+        }
+        match cmd {
+            b'M' | b'm' => {
+                let Some(x) = read_num(&mut i) else { break };
+                let Some(y) = read_num(&mut i) else { break };
+                if cmd == b'M' || !saw_any {
+                    cur = (x, y);
+                } else {
+                    cur = (cur.0 + x, cur.1 + y);
+                }
+                start = cur;
+                if first_pt.is_none() {
+                    first_pt = Some(cur);
+                }
+                saw_any = true;
+                cmd = if cmd == b'M' { b'L' } else { b'l' };
+            }
+            b'L' | b'l' | b'T' | b't' => {
+                let Some(x) = read_num(&mut i) else { break };
+                let Some(y) = read_num(&mut i) else { break };
+                cur = if cmd.is_ascii_uppercase() {
+                    (x, y)
+                } else {
+                    (cur.0 + x, cur.1 + y)
+                };
+                if first_pt.is_none() {
+                    first_pt = Some(cur);
+                }
+                saw_any = true;
+            }
+            b'H' | b'h' => {
+                let Some(x) = read_num(&mut i) else { break };
+                cur.0 = if cmd == b'H' { x } else { cur.0 + x };
+                saw_any = true;
+            }
+            b'V' | b'v' => {
+                let Some(y) = read_num(&mut i) else { break };
+                cur.1 = if cmd == b'V' { y } else { cur.1 + y };
+                saw_any = true;
+            }
+            b'C' | b'c' => {
+                let (Some(_), Some(_), Some(_), Some(_), Some(x), Some(y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                cur = if cmd == b'C' { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                saw_any = true;
+            }
+            b'S' | b's' | b'Q' | b'q' => {
+                let (Some(_), Some(_), Some(x), Some(y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                cur = if cmd.is_ascii_uppercase() {
+                    (x, y)
+                } else {
+                    (cur.0 + x, cur.1 + y)
+                };
+                saw_any = true;
+            }
+            b'A' | b'a' => {
+                let (Some(_), Some(_), Some(_), Some(_), Some(_), Some(x), Some(y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                cur = if cmd == b'A' { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                saw_any = true;
+            }
+            b'Z' | b'z' => {
+                cur = start;
+                cmd = 0;
+            }
+            _ => break,
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let p0 = first_pt.unwrap_or((0.0, 0.0));
+    let t = frac.clamp(0.0, 1.0);
+    Some((p0.0 + (cur.0 - p0.0) * t, p0.1 + (cur.1 - p0.1) * t))
+}
+
 /// Parses an SVG SMIL clock value (`"0.3s"`, `"-1s"`, `"200ms"`, `"2min"`, `"1h"`, `"00:01:30"`, or bare seconds).
 /// Rejects event triggers (`click`, `t.click`, `accessKey(a)`, `t.end`), `indefinite`, `never`, and invalid tokens.
 fn parse_smil_clock_secs(tok: &str) -> Option<f64> {
@@ -14365,14 +14799,18 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
             }
         }
         if ns == DomNs::Svg {
-            // SVG SMIL `<set>` / `<animate>` static-timeline evaluator against post-load observation
-            // window (`T_OBS = 1.5 s`, Round 64 X2596/X2597, Round 65 X2684/X2688, probe65b 10415-10430):
+            // SVG SMIL `<set>` / `<animate>` / `<animateTransform>` / `<animateMotion>` static-timeline
+            // evaluator against post-load observation window (`T_OBS = 1.5 s`, Round 64 X2596/X2597,
+            // Round 65 X2684/X2688, Round 66 X2846/X2848/X2849/X2850, probe66b 10469-10487):
             // - `begin`: parses `;`-separated clock values (default `0s`); event/invalid/indefinite or
             //   `min_begin > T_OBS` never starts during static render.
             // - `end` / `dur`: if active interval ends at `<= T_OBS` without `fill="freeze"` (or
             //   `repeatCount="indefinite"`), the animation reverts and is skipped.
-            // - Multi-item `values` on `<animate>` with finite `dur` selects the active frame at `T_OBS`.
-            if matches!(local_low.as_str(), "set" | "animate") {
+            // - Multi-item `values` / `from`+`to` / `by` / `path` evaluate at `T_OBS`.
+            if matches!(
+                local_low.as_str(),
+                "set" | "animate" | "animatetransform" | "animatemotion"
+            ) {
                 const T_OBS: f64 = 1.5;
                 let begin_t_opt: Option<f64> = match dom_attr_value(&attrs_ref, "begin")
                     .map(str::trim)
@@ -14422,7 +14860,158 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
                             begin_t + dt * mult <= T_OBS
                         });
                     if !end_reverts && !dur_invalid && !dur_reverts {
-                        if let Some(attr_name_raw) = dom_attr_value(&attrs_ref, "attributeName") {
+                        let frac_opt: Option<f64> = dur_secs.map(|dt| {
+                            let elapsed = (T_OBS - begin_t).max(0.0);
+                            if is_indef_repeat {
+                                (elapsed % dt) / dt
+                            } else {
+                                (elapsed / dt).min(1.0)
+                            }
+                        });
+                        let emit_smil = |idx: &mut SvgDocIndex, key: String, val: String| {
+                            let href_id = dom_attr_value(&attrs_ref, "href")
+                                .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
+                                .and_then(|h| h.trim().strip_prefix('#'))
+                                .filter(|id| !id.is_empty());
+                            if let Some(tid) = href_id {
+                                idx.svg_smil_by_id
+                                    .entry(tid.to_owned())
+                                    .or_default()
+                                    .push((key, val));
+                                idx.has_svg_smil = true;
+                            } else if let Some(pp) = parent_elem_ptr {
+                                idx.svg_smil_by_ptr
+                                    .entry(pp)
+                                    .or_default()
+                                    .push((key, val));
+                                idx.has_svg_smil = true;
+                            }
+                        };
+                        if local_low == "animatetransform" {
+                            let attr_name = dom_attr_value(&attrs_ref, "attributeName")
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if attr_name == "transform" {
+                                let tr_type = dom_attr_value(&attrs_ref, "type")
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "translate".to_owned());
+                                let is_sum = dom_attr_value(&attrs_ref, "additive")
+                                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("sum"));
+                                let from_v = dom_attr_value(&attrs_ref, "from")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let to_v = dom_attr_value(&attrs_ref, "to")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let by_v = dom_attr_value(&attrs_ref, "by")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let active_args: Option<(String, bool)> = if let Some(vs) =
+                                    dom_attr_value(&attrs_ref, "values")
+                                {
+                                    let items: Vec<&str> = vs
+                                        .split(';')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if items.is_empty() {
+                                        None
+                                    } else if items.len() == 1 {
+                                        Some((items[0].to_owned(), is_sum))
+                                    } else if let Some(frac) = frac_opt {
+                                        if frac >= 1.0 {
+                                            Some((items[items.len() - 1].to_owned(), is_sum))
+                                        } else {
+                                            let scaled = frac * (items.len() - 1) as f64;
+                                            let seg = (scaled.floor() as usize).min(items.len() - 2);
+                                            let t = scaled - seg as f64;
+                                            Some((
+                                                interp_smil_num_list(items[seg], items[seg + 1], t),
+                                                is_sum,
+                                            ))
+                                        }
+                                    } else {
+                                        Some((items[0].to_owned(), is_sum))
+                                    }
+                                } else if let Some(tv) = to_v {
+                                    let val_s = match (from_v, frac_opt) {
+                                        (Some(fv), None) => fv.to_owned(),
+                                        (Some(fv), Some(frac)) if frac < 1.0 => {
+                                            interp_smil_num_list(fv, tv, frac)
+                                        }
+                                        _ => tv.to_owned(),
+                                    };
+                                    Some((val_s, is_sum))
+                                } else if let Some(bv) = by_v {
+                                    let frac = frac_opt.unwrap_or(0.0);
+                                    let scaled = scale_smil_num_list(bv, frac);
+                                    Some((scaled, true))
+                                } else {
+                                    None
+                                };
+                                if let Some((args_s, additive_flag)) = active_args {
+                                    let fn_str = format!("{tr_type}({args_s})");
+                                    let key = if additive_flag {
+                                        "__tr_add".to_owned()
+                                    } else {
+                                        "transform".to_owned()
+                                    };
+                                    emit_smil(idx, key, fn_str);
+                                }
+                            }
+                        } else if local_low == "animatemotion" {
+                            let frac = frac_opt.unwrap_or(0.0);
+                            let xy_opt: Option<(f64, f64)> = if let Some(p_d) =
+                                dom_attr_value(&attrs_ref, "path")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                parse_svg_motion_path_at(p_d, frac)
+                            } else if let Some(vs) = dom_attr_value(&attrs_ref, "values") {
+                                let pts: Vec<(f64, f64)> = vs
+                                    .split(';')
+                                    .filter_map(parse_smil_xy_pair)
+                                    .collect();
+                                if pts.is_empty() {
+                                    None
+                                } else if pts.len() == 1 || frac <= 0.0 {
+                                    Some(pts[0])
+                                } else if frac >= 1.0 {
+                                    pts.last().copied()
+                                } else {
+                                    let scaled = frac * (pts.len() - 1) as f64;
+                                    let seg = (scaled.floor() as usize).min(pts.len() - 2);
+                                    let t = scaled - seg as f64;
+                                    let (x0, y0) = pts[seg];
+                                    let (x1, y1) = pts[seg + 1];
+                                    Some((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+                                }
+                            } else if let Some(to_xy) = dom_attr_value(&attrs_ref, "to")
+                                .and_then(parse_smil_xy_pair)
+                            {
+                                let from_xy = dom_attr_value(&attrs_ref, "from")
+                                    .and_then(parse_smil_xy_pair)
+                                    .unwrap_or((0.0, 0.0));
+                                Some((
+                                    from_xy.0 + (to_xy.0 - from_xy.0) * frac,
+                                    from_xy.1 + (to_xy.1 - from_xy.1) * frac,
+                                ))
+                            } else if let Some(by_xy) = dom_attr_value(&attrs_ref, "by")
+                                .and_then(parse_smil_xy_pair)
+                            {
+                                Some((by_xy.0 * frac, by_xy.1 * frac))
+                            } else {
+                                None
+                            };
+                            if let Some((tx, ty)) = xy_opt {
+                                if tx.is_finite() && ty.is_finite() {
+                                    emit_smil(idx, "__motion".to_owned(), format!("{tx} {ty}"));
+                                }
+                            }
+                        } else if let Some(attr_name_raw) =
+                            dom_attr_value(&attrs_ref, "attributeName")
+                        {
                             let attr_name = attr_name_raw.trim().to_ascii_lowercase();
                             let final_val = dom_attr_value(&attrs_ref, "to")
                                 .map(|s| s.trim().to_owned())
@@ -14448,26 +15037,15 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
                                         }
                                         items.last().map(|s| (*s).to_owned())
                                     })
+                                })
+                                .or_else(|| {
+                                    dom_attr_value(&attrs_ref, "by")
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty())
                                 });
                             if !attr_name.is_empty() {
                                 if let Some(val) = final_val {
-                                    let href_id = dom_attr_value(&attrs_ref, "href")
-                                        .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
-                                        .and_then(|h| h.trim().strip_prefix('#'))
-                                        .filter(|id| !id.is_empty());
-                                    if let Some(tid) = href_id {
-                                        idx.svg_smil_by_id
-                                            .entry(tid.to_owned())
-                                            .or_default()
-                                            .push((attr_name, val));
-                                        idx.has_svg_smil = true;
-                                    } else if let Some(pp) = parent_elem_ptr {
-                                        idx.svg_smil_by_ptr
-                                            .entry(pp)
-                                            .or_default()
-                                            .push((attr_name, val));
-                                        idx.has_svg_smil = true;
-                                    }
+                                    emit_smil(idx, attr_name, val);
                                 }
                             }
                         }
@@ -14669,6 +15247,8 @@ struct DomHideState {
     svg_text_xy: (f64, f64),
     /// True iff `x`/`y`/`dx`/`dy` was explicitly set on `<text>` or `<tspan>`.
     svg_text_xy_explicit: bool,
+    /// Accumulated 2D translation `(tx, ty)` inside the active `<svg>` viewport from CSS/SVG transforms & SMIL.
+    svg_translate: (f64, f64),
     /// Active CSS `color-scheme` (`true` = dark-only, `false` = light default, X736).
     color_scheme_dark: bool,
     /// True iff direct parent is a flex/grid container (`display: flex|inline-flex|grid|inline-grid`), blockifying direct children (X1116).
@@ -14694,6 +15274,7 @@ impl Default for DomHideState {
             svg_overflow_visible: false,
             svg_text_xy: (0.0, 0.0),
             svg_text_xy_explicit: false,
+            svg_translate: (0.0, 0.0),
             color_scheme_dark: false,
             parent_blockifies_children: false,
         }
@@ -14799,7 +15380,7 @@ impl DomHideState {
         let mut next_px = if display_none {
             0.0
         } else {
-            match eval.fs {
+            match &eval.fs {
                 CssFontSizeSpec::Inherit => self.current_px,
                 CssFontSizeSpec::AbsolutePx(px) => px.max(0.0),
                 CssFontSizeSpec::Rem(k) => {
@@ -14820,6 +15401,11 @@ impl DomHideState {
                 CssFontSizeSpec::Math => {
                     let base = if is_root { 16.0 } else { self.current_px };
                     (base * 0.71_f64.powi(next_math_depth.clamp(-10, 64))).max(0.0)
+                }
+                CssFontSizeSpec::MathExpr(expr) => {
+                    let base_parent = if is_root { 16.0 } else { self.current_px };
+                    let base_root = if is_root { 16.0 } else { self.root_px };
+                    eval_font_size_math_px(expr, base_parent, base_root)
                 }
                 CssFontSizeSpec::OutOfGrammar => 0.0,
             }
@@ -14848,11 +15434,12 @@ impl DomHideState {
             self.root_px
         };
 
-        // SVG viewport box & text baseline tracking (X541, X542, X543, X546, X555)
+        // SVG viewport box & text baseline tracking (X541, X542, X543, X546, X555, Round 66 X2846-X2850)
         let mut svg_box = self.svg_box;
         let mut svg_overflow_visible = self.svg_overflow_visible;
         let mut svg_text_xy = self.svg_text_xy;
         let mut svg_text_xy_explicit = self.svg_text_xy_explicit;
+        let mut svg_translate = self.svg_translate;
 
         if ns == DomNs::Svg && local_low == "svg" {
             let w = dom_attr_value(attrs, "width").and_then(parse_svg_length_px);
@@ -14860,6 +15447,7 @@ impl DomHideState {
             svg_overflow_visible = eval.overflow_visible
                 || dom_attr_value(attrs, "overflow")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("visible"));
+            svg_translate = (0.0, 0.0);
             if let Some(vb) = dom_attr_value(attrs, "viewBox") {
                 let nums: Vec<f64> = vb
                     .split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -14872,13 +15460,30 @@ impl DomHideState {
             } else {
                 svg_box = Some((0.0, 0.0, w.unwrap_or(300.0), h.unwrap_or(150.0)));
             }
+        } else if ns == DomNs::Svg {
+            svg_translate = (
+                svg_translate.0 + eval.svg_2d_translate.0,
+                svg_translate.1 + eval.svg_2d_translate.1,
+            );
         }
 
         if ns == DomNs::Svg && (local_low == "text" || local_low == "tspan") {
-            let ax = dom_attr_value(attrs, "x").and_then(parse_svg_length_px);
-            let ay = dom_attr_value(attrs, "y").and_then(parse_svg_length_px);
-            let adx = dom_attr_value(attrs, "dx").and_then(parse_svg_length_px);
-            let ady = dom_attr_value(attrs, "dy").and_then(parse_svg_length_px);
+            let ax = eval
+                .svg_smil_xy
+                .0
+                .or_else(|| dom_attr_value(attrs, "x").and_then(parse_svg_length_px));
+            let ay = eval
+                .svg_smil_xy
+                .1
+                .or_else(|| dom_attr_value(attrs, "y").and_then(parse_svg_length_px));
+            let adx = eval
+                .svg_smil_xy
+                .2
+                .or_else(|| dom_attr_value(attrs, "dx").and_then(parse_svg_length_px));
+            let ady = eval
+                .svg_smil_xy
+                .3
+                .or_else(|| dom_attr_value(attrs, "dy").and_then(parse_svg_length_px));
             let base_x = if local_low == "text" { 0.0 } else { self.svg_text_xy.0 };
             let base_y = if local_low == "text" { 0.0 } else { self.svg_text_xy.1 };
             let nx = ax.unwrap_or(base_x) + adx.unwrap_or(0.0);
@@ -14890,17 +15495,21 @@ impl DomHideState {
             } else {
                 self.svg_text_xy_explicit || explicit_now
             };
+            let sx = nx + svg_translate.0;
+            let sy = ny + svg_translate.1;
 
-            // Check SVG viewport clipping (X541 x >= box width, X542 negative y, X543 viewBox off-target, X546 tspan dy)
+            // Check SVG viewport clipping (X541 x >= box width, X542 negative y, X543 viewBox off-target,
+            // X546 tspan dy, Round 66 X2846/X2848/X2849/X2850 SMIL/CSS translation out of viewport)
             if !display_none && !svg_overflow_visible {
                 if let Some((vx0, vy0, vx1, vy1)) = svg_box {
                     let anchor = dom_attr_value(attrs, "text-anchor")
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    let right_clip = anchor != "end" && anchor != "middle" && nx >= vx1;
-                    let left_clip = vx0 > 0.0 && nx < vx0 - 200.0;
-                    let top_clip = (explicit_now || vy0 > 0.0) && ny <= vy0 - 1.0;
-                    let bottom_clip = (ny - next_px * 1.5) >= vy1;
+                    let right_clip = anchor != "end" && anchor != "middle" && sx >= vx1;
+                    let left_clip = (vx0 > 0.0 && sx < vx0 - 200.0) || sx <= vx0 - 1000.0;
+                    let top_clip =
+                        (explicit_now || svg_translate.1 != 0.0 || vy0 > 0.0) && sy <= vy0 - 1.0;
+                    let bottom_clip = (sy - next_px * 1.5) >= vy1;
                     if right_clip || left_clip || top_clip || bottom_clip {
                         display_none = true;
                     }
@@ -14994,6 +15603,7 @@ impl DomHideState {
             svg_overflow_visible,
             svg_text_xy,
             svg_text_xy_explicit,
+            svg_translate,
             color_scheme_dark: next_color_scheme_dark,
             parent_blockifies_children: eval.blockifies_children,
         }
@@ -15664,12 +16274,86 @@ fn dom_elem_eval_hiding_ns(
                     explicit_hide = true;
                 }
             }
-            if let Some(tr) = dom_attr_value(attrs, "transform") {
-                if css_transform_hides(&decode_html_entities(tr)) {
+            let extract_mat_2d_translate = |m: Mat4| -> (f64, f64) {
+                if m.m[0][1].abs() < 1e-6
+                    && m.m[1][0].abs() < 1e-6
+                    && m.m[0][0] > 0.0
+                    && m.m[1][1] > 0.0
+                    && m.m[3][0].abs() < 1e-6
+                    && m.m[3][1].abs() < 1e-6
+                    && m.m[3][2].abs() < 1e-6
+                    && (m.m[3][3] - 1.0).abs() < 1e-6
+                {
+                    (m.m[0][3], m.m[1][3])
+                } else {
+                    (0.0, 0.0)
+                }
+            };
+            let mut svg_tx = 0.0_f64;
+            let mut svg_ty = 0.0_f64;
+            if let Some(m) = eval.transform_mat {
+                let (tx, ty) = extract_mat_2d_translate(m);
+                svg_tx += tx;
+                svg_ty += ty;
+            } else if let Some(tr) = eff_svg_attr("transform") {
+                let dec = decode_html_entities(tr);
+                if css_transform_hides(&dec) {
                     eval.display_none = true;
                     explicit_hide = true;
+                } else if let Ok(m) = parse_css_transform_list_mat4(&dec) {
+                    let (tx, ty) = extract_mat_2d_translate(m);
+                    svg_tx += tx;
+                    svg_ty += ty;
                 }
             }
+            if svg_idx.has_svg_smil {
+                let mut apply_smil_extra = |list: &[(String, String)]| {
+                    for (k, v) in list {
+                        if k == "__tr_add" {
+                            if css_transform_hides(v) {
+                                eval.display_none = true;
+                                explicit_hide = true;
+                            } else if let Ok(m) = parse_css_transform_list_mat4(v) {
+                                let (tx, ty) = extract_mat_2d_translate(m);
+                                svg_tx += tx;
+                                svg_ty += ty;
+                            }
+                        } else if k == "__motion" {
+                            if let Some((mx, my)) = parse_smil_xy_pair(v) {
+                                svg_tx += mx;
+                                svg_ty += my;
+                            }
+                        } else if k == "x" {
+                            if let Some(n) = parse_svg_length_px(v) {
+                                eval.svg_smil_xy.0 = Some(n);
+                            }
+                        } else if k == "y" {
+                            if let Some(n) = parse_svg_length_px(v) {
+                                eval.svg_smil_xy.1 = Some(n);
+                            }
+                        } else if k == "dx" {
+                            if let Some(n) = parse_svg_length_px(v) {
+                                eval.svg_smil_xy.2 = Some(n);
+                            }
+                        } else if k == "dy" {
+                            if let Some(n) = parse_svg_length_px(v) {
+                                eval.svg_smil_xy.3 = Some(n);
+                            }
+                        }
+                    }
+                };
+                if let Some(ep) = elem_ptr_opt {
+                    if let Some(list) = svg_idx.svg_smil_by_ptr.get(&ep) {
+                        apply_smil_extra(list);
+                    }
+                }
+                if let Some(eid) = elem_id_opt {
+                    if let Some(list) = svg_idx.svg_smil_by_id.get(eid) {
+                        apply_smil_extra(list);
+                    }
+                }
+            }
+            eval.svg_2d_translate = (svg_tx, svg_ty);
             if eval.style_clip_path_url_id.is_none() {
                 if let Some(cp) = dom_attr_value(attrs, "clip-path") {
                     let dec = decode_html_entities(cp);
@@ -15710,7 +16394,7 @@ fn dom_elem_eval_hiding_ns(
                 }
             }
             for coord_attr in ["x", "y", "dx", "dy"] {
-                if let Some(val) = dom_attr_value(attrs, coord_attr) {
+                if let Some(val) = eff_svg_attr(coord_attr) {
                     if let Some(n) = parse_svg_length_px(val) {
                         if n <= -1000.0 || n >= 10000.0 {
                             eval.display_none = true;

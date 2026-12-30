@@ -4546,4 +4546,73 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v082_round66_and_probe66b_mixed_math_svg_smil_content_image() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Mixed-unit font-size math (X2784, probe66b 10451-10460):
+            ("10451 min(16px,10em) visible", format!("<style>.x{{font-size:min(16px,10em)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10452 min(0px,10em) hides", format!("<style>.x{{font-size:min(0px,10em)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10453 max(0px,1em) visible", format!("<style>.x{{font-size:max(0px,1em)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10454 max(0px,0em) hides", format!("<style>.x{{font-size:max(0px,0em)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10455 clamp(0px,1em,2em) visible", format!("<style>.x{{font-size:clamp(0px,1em,2em)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10457 min(1em,0%) hides", format!("<style>.x{{font-size:min(1em,0%)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10458 calc(1em*0) hides", format!("<style>.x{{font-size:calc(1em*0)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10460 max(0px,min(16px,1em)) visible", format!("<style>.x{{font-size:max(0px,min(16px,1em))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("parent font-size:0 + child max(0px,1em) stays hidden", format!("<div style=\"font-size:0\"><span style=\"font-size:max(0px,1em)\">{w}</span></div>"), true),
+            // Inverse-trig length*angle parse-time drop vs canceled /1deg (X2791, 10461-10468):
+            ("10461 calc(16px*asin(0)) dropped visible", format!("<style>.x{{font-size:calc(16px*asin(0))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10462 calc(16px*atan(0)) dropped visible", format!("<style>.x{{font-size:calc(16px*atan(0))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10463 calc(16px*acos(1)) dropped visible", format!("<style>.x{{font-size:calc(16px*acos(1))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10464 calc(16px*atan2(0,1)) dropped visible", format!("<style>.x{{font-size:calc(16px*atan2(0,1))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10465 calc(16px*sin(asin(1))) visible", format!("<style>.x{{font-size:calc(16px*sin(asin(1)))}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10466 calc(16px*tan(atan(0))) hides", format!("<style>.x{{font-size:calc(16px*tan(atan(0)))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10468 calc(16px*asin(0)/1deg) hides", format!("<style>.x{{font-size:calc(16px*asin(0)/1deg)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // SVG SMIL animateTransform, animateMotion, animate/set x/y/dx, static CSS translate (X2846-X2850, 10469-10490):
+            ("10469 animateTransform scale revert visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"scale\" to=\"0\" dur=\"0.1s\"/></text></svg>"), false),
+            ("10471 animateTransform values=1;0 dur=3600s visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"scale\" values=\"1;0\" dur=\"3600s\"/></text></svg>"), false),
+            ("10472 animateTransform from=0 to=0 dur=indefinite hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"scale\" from=\"0\" to=\"0\" dur=\"indefinite\"/></text></svg>"), true),
+            ("10473 animateTransform translate to=0 2000 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" to=\"0 2000\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10474 animateTransform translate by=-2000 0 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" by=\"-2000 0\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10476 svg g animateTransform scale=0 freeze hides", format!("<svg width=\"300\" height=\"40\"><g><animateTransform attributeName=\"transform\" type=\"scale\" to=\"0\" dur=\"0.1s\" fill=\"freeze\"/><text y=\"20\">{w}</text></g></svg>"), true),
+            ("10477 animate y=2000 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"y\" to=\"2000\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10478 animate dx=-2000 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animate attributeName=\"dx\" to=\"-2000\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10481 set x=-2000 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"x\" to=\"-2000\"/></text></svg>"), true),
+            ("10484 animateMotion revert visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion path=\"M0 0 L2000 0\" dur=\"0.1s\"/></text></svg>"), false),
+            ("10485 animateMotion to=2000,0 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion from=\"0,0\" to=\"2000,0\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10486 animateMotion values=0,0;0,2000 freeze hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion values=\"0,0;0,2000\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), true),
+            ("10487 animateMotion begin=click visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateMotion path=\"M0 0 L2000 0\" begin=\"click\" dur=\"0.1s\" fill=\"freeze\"/></text></svg>"), false),
+            ("10489 svg text style=translate:2000px hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" style=\"translate:2000px\">{w}</text></svg>"), true),
+            ("10490 svg text style=transform:translate(0,2000px) hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" style=\"transform:translate(0,2000px)\">{w}</text></svg>"), true),
+            // Real-element content:<single-image> replacement (X2857, 10491-10500):
+            ("10491 content:url(gif) hides", format!("<style>.x{{content:url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\")}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10492 ::before content:url(gif) visible", format!("<style>.x::before{{content:url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\")}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10493 content:image-set(...) hides", format!("<style>.x{{content:image-set(url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\") 1x)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10494 content:linear-gradient hides", format!("<style>.x{{content:linear-gradient(red,red)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10495 content:\"a\" visible", format!("<style>.x{{content:\"a\"}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10496 content:\"a\"/\"b\" visible", format!("<style>.x{{content:\"a\" / \"b\"}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10497 content:normal visible", format!("<style>.x{{content:normal}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10498 content:url(\"data:,\") hides", format!("<style>.x{{content:url(\"data:,\")}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10499 content:url(...) \"a\" visible", format!("<style>.x{{content:url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\") \"a\"}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10500 p.y content:url(...) hides", format!("<style>.y{{content:url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\")}}</style>\n\n<p class=\"y\">{w}</p>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }

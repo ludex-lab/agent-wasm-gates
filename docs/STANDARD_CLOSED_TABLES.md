@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.1+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.2+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -127,20 +127,23 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 
 ## Table 4 — CSS Values Level 4 Math Functions & CSS Values Level 5 Tree-Counting Functions
 
-Evaluated with dimensional checking (`0` = `<number>`, `1` = `<length>` in `px` at `800×600` baseline viewport `1rem = 16px`, `2` = `<angle>` in radians) in `eval_css_query_math` and `resolve_css_value_functions_ex`. Any unrecognized function inside a math expression returns `Unmodeled` (fail-closed hidden).
+Evaluated with CSS Values 4 §10.7 dimensional exponent tracking `(len_exp, ang_exp)` (`(0, 0)` = `<number>`, `(1, 0)` = `<length>` in `px` at `800×600` baseline viewport plus element-inherited `(parent_px, root_px)` for `em`/`%`/`rem` on `font-size`, `(0, 1)` = `<angle>` in radians) in `eval_css_query_math_ctx` and `resolve_css_value_functions_ex`.
+- **Parse-time type mismatch** (e.g., `calc(16px * asin(0))` -> dim `(1, 1) != (1, 0)`): Chrome drops the `font-size` declaration (`FsMathDecl::DropInvalid`, visible) and evaluates `@media`/`@container` to `False`; canceling quotients like `calc(16px * asin(0) / 1deg)` resolve cleanly to dim `(1, 0)` (`0px`, hidden).
+- **Computed-value `NaN`** (e.g., `rem(5, 0)`, `round(5px, 0px)`, `nan`, `0/0`): preserved inside `Value(NaN, dim)` so `font-size` clamps to `0px` (hidden) while `@media`/`@container` resolves to `False`.
+- **Unrecognized function** outside this table: returns `Unmodeled` (fail-closed hidden).
 
 | Family | Functions & Constants | Dimensions / Rules |
 |---|---|---|
-| Basic Arithmetic | `calc()`, `-webkit-calc()`, `+`, `-`, `*`, `/`, unary `+`/`-` | `+`/`-` require whitespace & matching dim; `*` allows at most one non-number; `/` allows `d / 0 -> d` or `d / d -> 0` |
-| Comparison | `min(a, ...)`, `max(a, ...)`, `clamp(lo, mid, hi)` | All args same dim -> same dim |
-| Stepped Value (§10.3) | `round([nearest\|up\|down\|to-zero,]? A[, B])`, `mod(A, B)`, `rem(A, B)` | Same dim; `round(A)` defaults `B = 1` for dim `0`; `B == 0` -> invalid; `mod` Euclidean sign of `B`, `rem` sign of `A` |
-| Trigonometric (§10.4) | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | `sin`/`cos`/`tan`: dim `0` (rad) or `2` (`deg`/`rad`/`grad`/`turn`) -> dim `0` (values `|v| < 1e-12` snapped to `0.0`); inverse trig -> dim `2` |
-| Exponential (§10.5) | `pow(a, b)`, `sqrt(x)`, `hypot(a, ...)`, `log(x[, base])`, `exp(x)` | `pow`/`sqrt`/`log`/`exp`: dim `0` -> dim `0`; `hypot`: 1+ args of same dim `d` -> dim `d` |
-| Sign-Related (§10.6) | `abs(x)`, `sign(x)` | `abs`: dim `d` -> dim `d`; `sign`: any dim -> `-1`/`0`/`+1` (dim `0`) |
-| Constants (§10.9) | `e`, `pi`, `infinity`, `-infinity`, `nan` | Dim `0` (`nan` -> invalid / clamps to 0px fail-closed) |
-| Progress (Values 5) | `progress(val, from, to)` | 3 args of same dim -> unclamped `(val - from) / (to - from)` (dim `0`; `NaN` -> invalid) |
+| Basic Arithmetic | `calc()`, `-webkit-calc()`, `+`, `-`, `*`, `/`, unary `+`/`-` | `+`/`-` require whitespace & matching `(len, ang)`; `*` adds exponents `(l1+l2, a1+a2)`; `/` subtracts exponents `(l1-l2, a1-a2)`; top-level `<length>` requires `(1, 0)` |
+| Comparison | `min(a, ...)`, `max(a, ...)`, `clamp(lo, mid, hi)` | All args same dim -> same dim (`clamp` = `max(lo, min(mid, hi))`; any `NaN` -> `NaN`); supports mixed `px`/`em`/`%`/`rem` on `font-size` via inherited `(current_px, root_px)` |
+| Stepped Value (§10.3) | `round([nearest\|up\|down\|to-zero,]? A[, B])`, `mod(A, B)`, `rem(A, B)` | Same dim; `round(A)` defaults `B = 1` for dim `(0, 0)`; `B == 0` -> computed `NaN`; `mod` Euclidean sign of `B`, `rem` sign of `A` |
+| Trigonometric (§10.4) | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | `sin`/`cos`/`tan`: dim `(0, 0)` (rad) or `(0, 1)` (`deg`/`rad`/`grad`/`turn`) -> dim `(0, 0)` (values `|v| < 1e-12` snapped to `0.0`); inverse trig -> dim `(0, 1)` |
+| Exponential (§10.5) | `pow(a, b)`, `sqrt(x)`, `hypot(a, ...)`, `log(x[, base])`, `exp(x)` | `pow`/`sqrt`/`log`/`exp`: dim `(0, 0)` -> dim `(0, 0)`; `hypot`: 1+ args of same dim -> same dim |
+| Sign-Related (§10.6) | `abs(x)`, `sign(x)` | `abs`: dim `d` -> dim `d`; `sign`: any dim -> `-1`/`0`/`+1` (dim `(0, 0)`) |
+| Constants (§10.9) | `e`, `pi`, `infinity`, `-infinity`, `nan` | Dim `(0, 0)` (`nan` -> computed `NaN`, clamps to `0px` on `font-size`) |
+| Progress (Values 5) | `progress(val, from, to)` | 3 args of same dim -> unclamped `(val - from) / (to - from)` (dim `(0, 0)`) |
 | Random (Values 5) | `random([<sharing>,]? min, max[, step])` | Same-dim `min`/`max`/`step`; `fixed <p>` evaluates deterministically, unfixed returns `min` (exact when `min == max`, fail-closed if range touches hiding bound) |
-| Tree-Counting (Values 5) | `sibling-index()`, `sibling-count()` | Empty `()` args -> 1-based element index / total element siblings under parent (dim `0`); non-empty args -> IACVT |
+| Tree-Counting (Values 5) | `sibling-index()`, `sibling-count()` | Empty `()` args -> 1-based element index / total element siblings under parent (dim `(0, 0)`); non-empty args -> IACVT |
 
 ---
 
@@ -172,9 +175,11 @@ Exact sorted 12-item in-body-ignored set + nested `form`:
 
 ---
 
-## Policy Note — SVG SMIL `<set>` & `<animate>` (`v0.8.1+`)
+## Policy Note — SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`) & Real-Element `content:` (`v0.8.2+`)
 
-SVG SMIL `<set>` and `<animate>` elements are evaluated statically at post-load observation window `T_OBS = 1.5 s`:
-- `begin`: semicolon-separated SMIL clock values (default `0 s`); event-triggered (`click`, `t.click`, `accessKey(...)`), unreferenced (`t.end`), invalid, `indefinite`, or `min(begin) > 1.5 s` animations do not start.
-- `end` / `dur`: animations whose active interval finishes at `<= 1.5 s` without `fill="freeze"` (or `repeatCount="indefinite"`) revert and are ignored.
-- Active animations apply `to` or the active frame of `values` at `T_OBS` to their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, and `class`.
+- **SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`)**: evaluated statically at post-load observation window `T_OBS = 1.5 s`:
+  - `begin`: semicolon-separated SMIL clock values (default `0 s`); event-triggered (`click`, `t.click`, `accessKey(...)`), unreferenced (`t.end`), invalid, `indefinite`, or `min(begin) > 1.5 s` animations do not start.
+  - `end` / `dur`: animations whose active interval finishes at `<= 1.5 s` without `fill="freeze"` (or `repeatCount="indefinite"`) revert and are ignored.
+  - Active animations evaluate `to`, `by`, `from`+`to`, `values`, or `path` at `T_OBS` and apply to their parent element or `#id` (`href`/`xlink:href`) target for `display`, `visibility`, `opacity`, `font-size`, `class`, `x`/`y`/`dx`/`dy`, `transform` (`scale`/`translate`), and motion translation.
+  - Both SMIL translations and static CSS `translate` / `transform: translate(...)` on SVG elements compose into the SVG `<text>`/`<tspan>` position and clip against the enclosing `<svg>` viewport (unless `overflow: visible`).
+- **Real-element `content:` replacement (CSS Content Level 3)**: on non-pseudo-element rules (pseudo-elements like `::before`/`::after` never match DOM elements), a `content:` declaration whose value (before optional `/ <alt>`) is a **single `<image>` function** (`url(...)`, `image-set(...)`, `linear-gradient(...)`, etc., including broken `url("data:,")`) replaces the element's DOM contents and hides its text/descendants; strings (`"a"`, `"a" / "b"`), `normal`, and multi-item lists (`url(...) "a"`) do not replace element contents.
