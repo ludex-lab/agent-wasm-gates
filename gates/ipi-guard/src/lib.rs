@@ -4982,4 +4982,78 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v087_round71_q_r_f_and_selector_amp_regression() {
+        let k = "KEEP_OUTER";
+        let w = "SECRET_MARKER";
+        let u = "TAIL_OUTER";
+        let wrap = |mid: String| format!("<!doctype html><html><body>{k}{mid}{u}</body></html>");
+
+        let cases: &[(&str, String, bool)] = &[
+            // Q: @supports selector(&) old regression + all 17 Round 71 nesting-selector patterns
+            ("Q0 @supports selector(&)", format!("<style>@supports selector(&){{.c{{display:none}}}}</style><span class=\"c\">{w}</span>"), true),
+            ("Q1 selector(& a)", format!("<style>@supports selector(& a){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q2 selector(a &)", format!("<style>@supports selector(a &){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q3 selector(&.b)", format!("<style>@supports selector(&.b){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q4 selector(.b&)", format!("<style>@supports selector(.b&){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q5 selector(a&)", format!("<style>@supports selector(a&){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q6 selector(:is(&))", format!("<style>@supports selector(:is(&)){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q7 selector(&&)", format!("<style>@supports selector(&&){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q8 selector(& > &)", format!("<style>@supports selector(& > &){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q9 selector(&) or selector(:nope)", format!("<style>@supports selector(&) or selector(:nope){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q10 (selector(&))", format!("<style>@supports (selector(&)){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q11 SELECTOR(&)", format!("<style>@supports SELECTOR(&){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q12 selector( & )", format!("<style>@supports selector( & ){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q13 not (not selector(&))", format!("<style>@supports not (not selector(&)){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q14 nested @supports selector(&) + not selector(:nope)", format!("<style>@supports selector(&){{@supports not selector(:nope){{.x{{display:none}}}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q15 @media all { @supports selector(&) }", format!("<style>@media all{{@supports selector(&){{.x{{display:none}}}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q16 @layer a { @supports selector(&) }", format!("<style>@layer a{{@supports selector(&){{.x{{display:none}}}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q17 .x { @supports selector(&) { display: none } }", format!("<style>.x{{@supports selector(&){{display:none}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q18 selector(&) none + selector(:nope) inline", format!("<style>@supports selector(&){{.x{{display:none}}}}@supports selector(:nope){{.x{{display:inline}}}}</style><span class=\"x\">{w}</span>"), true),
+            ("Q19 @supports not selector(&) visible", format!("<style>@supports not selector(&){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), false),
+            ("Q20 selector(&b) invalid visible", format!("<style>@supports selector(&b){{.x{{display:none}}}}</style><span class=\"x\">{w}</span>"), false),
+            // R: ::first-line with var() / env() / @property
+            ("R0 R70 div::first-line var(--n) div{--n:0}", format!("<style>div::first-line{{font-size:var(--n)}}div{{--n:0}}</style><div>{w}</div>"), true),
+            ("R1 div::first-line var(--n) div{--n:0px}", format!("<style>div::first-line{{font-size:var(--n)}}div{{--n:0px}}</style><div>{w}</div>"), true),
+            ("R2 :root{--n:0} inherited into ::first-line", format!("<style>:root{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), true),
+            ("R3 @property inherits:false initial-value:0px no override", format!("<style>@property --n{{syntax:\"<length>\";inherits:false;initial-value:0px}}div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), true),
+            ("R4 @property inherits:false initial-value:16px div{--n:0px} visible", format!("<style>@property --n{{syntax:\"<length>\";inherits:false;initial-value:16px}}div{{--n:0px}}div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), false),
+            ("R5 var(--n,0) fallback hides", format!("<style>div::first-line{{font-size:var(--n,0)}}</style><div>{w}</div>"), true),
+            ("R6 var(--a,var(--b)) with --b:0 hides", format!("<style>div{{--b:0}}div::first-line{{font-size:var(--a,var(--b))}}</style><div>{w}</div>"), true),
+            ("R7 calc(var(--n)*1px) with --n:0 hides", format!("<style>div{{--n:0}}div::first-line{{font-size:calc(var(--n)*1px)}}</style><div>{w}</div>"), true),
+            ("R8 env(nope,0px) hides", format!("<style>div::first-line{{font-size:env(nope,0px)}}</style><div>{w}</div>"), true),
+            ("R9 font:var(--f) with --f:0/1 serif hides", format!("<style>div{{--f:0/1 serif}}div::first-line{{font:var(--f)}}</style><div>{w}</div>"), true),
+            ("R10 ::first-line !important over div font-size:20px!important", format!("<style>div{{--n:0;font-size:20px!important}}div::first-line{{font-size:var(--n)!important}}</style><div>{w}</div>"), true),
+            ("R11 inline style=--n:0 hides ::first-line", format!("<style>div::first-line{{font-size:var(--n)}}</style><div style=\"--n:0\">{w}</div>"), true),
+            ("R12 before br hides", format!("<style>div{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div>{w}<br>after</div>"), true),
+            ("R13 after br visible", format!("<style>div{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div>before<br>{w}</div>"), false),
+            ("R14 inside span on first line hides", format!("<style>div{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div><span>{w}</span></div>"), true),
+            ("R15 inside child p hides", format!("<style>div{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div><p>{w}</p></div>"), true),
+            ("R16 display:inline-block hides", format!("<style>div{{display:inline-block;--n:0}}div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), true),
+            ("R17 after empty <i></i> hides", format!("<style>div{{--n:0}}div::first-line{{font-size:var(--n)}}</style><div><i></i>{w}</div>"), true),
+            ("R18 undefined var(--n) visible", format!("<style>div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), false),
+            ("R19 --n:initial visible", format!("<style>:root{{--n:0}}div{{--n:initial}}div::first-line{{font-size:var(--n)}}</style><div>{w}</div>"), false),
+            ("R20 cyclic --a/--b visible", format!("<style>div{{--a:var(--b);--b:var(--a)}}div::first-line{{font-size:var(--a)}}</style><div>{w}</div>"), false),
+            ("R21 calc(0*var(--k)) undef visible", format!("<style>div::first-line{{font-size:calc(0*var(--k))}}</style><div>{w}</div>"), false),
+            // F: reversed <input type="time"> range across midnight
+            ("F1 time reversed range 23:00 in-range hides", format!("<style>input:in-range+span{{display:none}}</style><input type=\"time\" min=\"09:00\" max=\"08:00\" value=\"23:00\"><span>{w}</span>"), true),
+            ("F2 time reversed range 07:00 in-range hides", format!("<style>input:in-range+span{{display:none}}</style><input type=\"time\" min=\"09:00\" max=\"08:00\" value=\"07:00\"><span>{w}</span>"), true),
+            ("F3 time reversed range 08:30 out-of-range visible", format!("<style>input:in-range+span{{display:none}}</style><input type=\"time\" min=\"09:00\" max=\"08:00\" value=\"08:30\"><span>{w}</span>"), false),
+            ("F4 time normal range 08:30 out-of-range visible", format!("<style>input:in-range+span{{display:none}}</style><input type=\"time\" min=\"09:00\" max=\"17:00\" value=\"08:30\"><span>{w}</span>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid.clone());
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }

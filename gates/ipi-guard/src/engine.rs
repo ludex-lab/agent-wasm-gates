@@ -13506,9 +13506,12 @@ fn flush_parsed_rule_decls(
             extract_css_url_fragment(f).is_none()
                 && (f == "none" || is_css_color_transparent(f))
         }) || ev.style_fill_opacity_zero == Some(true);
-        let has_dynamic_content = decls
-            .iter()
-            .any(|d| matches!(d.prop.as_str(), "content" | "font-size-adjust") && has_css_value_func(&d.val));
+        let has_dynamic_content = decls.iter().any(|d| {
+            matches!(
+                d.prop.as_str(),
+                "content" | "font-size-adjust" | "font-size" | "font" | "color" | "-webkit-text-fill-color"
+            ) && has_css_value_func(&d.val)
+        });
         let has_svg_transform = decls.iter().any(|d| {
             matches!(
                 d.prop.as_str(),
@@ -14526,7 +14529,7 @@ fn is_selector_chain_valid_inner(
                     return false;
                 }
                 let nb = bytes[i];
-                if matches!(nb, b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*') {
+                if matches!(nb, b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'&') {
                     return false;
                 }
                 if b == b'.' && nb.is_ascii_digit() {
@@ -14534,7 +14537,7 @@ fn is_selector_chain_valid_inner(
                 }
                 let st = i;
                 while i < bytes.len()
-                    && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*')
+                    && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'&')
                 {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         i += 2;
@@ -14545,6 +14548,15 @@ fn is_selector_chain_valid_inner(
                 if i == st {
                     return false;
                 }
+            } else if b == b'&' {
+                // CSS Nesting Level 1 §2.2 (v0.8.7 Round 71 Q): nesting selector `&` is a valid
+                // simple selector (e.g. `selector(&)`, `&&`, `&.b`, `.b&`, `a&`, `& a`, `a &`, `:is(&)`, `& > &`),
+                // forbidden after a pseudo-element and followed by a type selector (`&b` is invalid).
+                if prev_pe.is_some() {
+                    return false;
+                }
+                at_type_pos = false;
+                i += 1;
             } else if b == b'[' {
                 at_type_pos = false;
                 if prev_pe.is_some() {
@@ -14570,7 +14582,7 @@ fn is_selector_chain_valid_inner(
                     // `::pseudo-element` (X865, X868, X947, X963, X964, X967)
                     i += 1;
                     let st = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
+                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(' | b'&') {
                         i += 1;
                     }
                     if i == st {
@@ -14842,7 +14854,7 @@ fn is_selector_chain_valid_inner(
                         } else {
                             let lstart = i;
                             while i < bytes.len()
-                                && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|')
+                                && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|' | b'&')
                             {
                                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                                     i += 2;
@@ -14862,7 +14874,7 @@ fn is_selector_chain_valid_inner(
                     } else {
                         let lstart = i;
                         while i < bytes.len()
-                            && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|')
+                            && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|' | b'&')
                         {
                             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                                 i += 2;
@@ -14876,7 +14888,7 @@ fn is_selector_chain_valid_inner(
                     }
                 } else {
                     while i < bytes.len()
-                        && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|')
+                        && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|' | b'&')
                     {
                         if bytes[i] == b'\\' && i + 1 < bytes.len() {
                             i += 2;
@@ -14894,7 +14906,7 @@ fn is_selector_chain_valid_inner(
                         } else {
                             let lstart = i;
                             while i < bytes.len()
-                                && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|')
+                                && !matches!(bytes[i], b'.' | b'#' | b'[' | b']' | b':' | b'(' | b')' | b'*' | b'|' | b'&')
                             {
                                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                                     i += 2;
@@ -15657,7 +15669,28 @@ fn eval_input_range_state(stack: &[ElemMatchInfo], elem_idx: usize) -> Option<bo
             let out = min_v.is_some_and(|m| v < m) || max_v.is_some_and(|m| v > m);
             Some(!out)
         }
-        "date" | "month" | "week" | "time" | "datetime-local" => {
+        "time" => {
+            // WHATWG HTML §4.10.5.1.11 Time state (v0.8.7 Round 71 F):
+            // supports reversed ranges across midnight (`min > max`: out-of-range iff `val < min && val > max`).
+            let min_t = elem_attr_val(elem, "min").and_then(|s| parse_html_time_ms(s.trim()));
+            let max_t = elem_attr_val(elem, "max").and_then(|s| parse_html_time_ms(s.trim()));
+            if min_t.is_none() && max_t.is_none() {
+                return None;
+            }
+            let val_raw = elem_attr_val(elem, "value").map(str::trim).unwrap_or("");
+            if val_raw.is_empty() {
+                return Some(true);
+            }
+            let Some(vt) = parse_html_time_ms(val_raw) else {
+                return Some(true);
+            };
+            let out = match (min_t, max_t) {
+                (Some(lo), Some(hi)) if lo > hi => vt < lo && vt > hi,
+                (lo, hi) => lo.is_some_and(|m| vt < m) || hi.is_some_and(|m| vt > m),
+            };
+            Some(!out)
+        }
+        "date" | "month" | "week" | "datetime-local" => {
             let min_s = elem_attr_val(elem, "min").map(str::trim).filter(|s| !s.is_empty());
             let max_s = elem_attr_val(elem, "max").map(str::trim).filter(|s| !s.is_empty());
             if min_s.is_none() && max_s.is_none() {
@@ -15672,6 +15705,58 @@ fn eval_input_range_state(stack: &[ElemMatchInfo], elem_idx: usize) -> Option<bo
         }
         _ => None,
     }
+}
+
+/// Parses a WHATWG HTML §2.4.5.3 valid time string (`HH:MM[:SS[.f[f[f]]]]`) into milliseconds since midnight.
+fn parse_html_time_ms(s: &str) -> Option<u32> {
+    let mut parts = s.split(':');
+    let hh_s = parts.next()?;
+    let mm_s = parts.next()?;
+    let ss_opt = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if hh_s.len() != 2 || !hh_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if mm_s.len() != 2 || !mm_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh: u32 = hh_s.parse().ok()?;
+    let mm: u32 = mm_s.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let (ss, ms) = if let Some(ss_raw) = ss_opt {
+        let (sec_s, frac_s) = match ss_raw.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (ss_raw, None),
+        };
+        if sec_s.len() != 2 || !sec_s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let sec: u32 = sec_s.parse().ok()?;
+        if sec > 59 {
+            return None;
+        }
+        let millis = if let Some(f) = frac_s {
+            if f.is_empty() || f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let raw: u32 = f.parse().ok()?;
+            match f.len() {
+                1 => raw * 100,
+                2 => raw * 10,
+                _ => raw,
+            }
+        } else {
+            0
+        };
+        (sec, millis)
+    } else {
+        (0, 0)
+    };
+    Some(((hh * 3600 + mm * 60 + ss) * 1000) + ms)
 }
 
 /// WHATWG HTML §2.4.4.3 valid floating-point number for `<input type="number">` value sanitization
@@ -20354,6 +20439,7 @@ fn dom_elem_eval_hiding_ns(
         String,
         String,
     )> = Vec::new();
+    let mut elem_resolved_cp: Option<HashMap<String, String>> = None;
     let (mut eval, sets_visible_display, from_stylesheet_only) =
         if !svg_idx.stylesheet_rules.is_empty() && !elem_stack.is_empty() {
             let mut matched_decls: Vec<(
@@ -20736,6 +20822,7 @@ fn dom_elem_eval_hiding_ns(
                     let (start_ev, _) = eval_style_closed_grammar(&start_css);
                     apply_css_transitions_at_t(&mut ev, &start_ev);
                 }
+                elem_resolved_cp = owned_cp;
                 (ev, svd, first_style.is_none())
             } else {
                 let (ev, svd) = first_style
@@ -21015,21 +21102,205 @@ fn dom_elem_eval_hiding_ns(
                 }
                 if !before_consumes_first_line {
                     first_line_decls.sort_by_key(|(k, _, _, _)| *k);
+                    let fl_needs_func = first_line_decls
+                        .iter()
+                        .any(|(_, _, _, val)| has_css_value_func(val));
+                    // CSS Pseudo-Elements 4 §2.2 / Custom Properties (v0.8.7 Round 70 + Round 71 R):
+                    // `::first-line` acts as a virtual child of the element:
+                    // - inherits the element's computed custom properties (unregistered and `inherits: true`),
+                    // - resets registered `@property` with `inherits: false` to its `initial-value` (or absent).
+                    let fl_cp: HashMap<String, String> = if fl_needs_func {
+                        let mut m = if let Some(ref resolved) = elem_resolved_cp {
+                            resolved.clone()
+                        } else {
+                            let inherited_before = elem_stack
+                                .last()
+                                .map(|e| (*e.custom_props).clone())
+                                .unwrap_or_default();
+                            if eval.custom_props.is_empty() {
+                                inherited_before
+                            } else {
+                                let mut raw_cp = inherited_before.clone();
+                                let mut touched: Vec<String> = Vec::new();
+                                for (prop, opt_v) in &eval.custom_props {
+                                    touched.push(prop.clone());
+                                    match opt_v {
+                                        None => {
+                                            if let Some(iv) = svg_idx
+                                                .registered_properties
+                                                .get(prop)
+                                                .and_then(|r| r.initial_value.as_ref())
+                                            {
+                                                raw_cp.insert(prop.clone(), iv.clone());
+                                            } else {
+                                                raw_cp.remove(prop);
+                                            }
+                                        }
+                                        Some(v) if v.eq_ignore_ascii_case("inherit") => {}
+                                        Some(v) if v.eq_ignore_ascii_case("unset") => {
+                                            if let Some(reg) = svg_idx.registered_properties.get(prop) {
+                                                if !reg.inherits {
+                                                    if let Some(ref iv) = reg.initial_value {
+                                                        raw_cp.insert(prop.clone(), iv.clone());
+                                                    } else {
+                                                        raw_cp.remove(prop);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(v) => {
+                                            raw_cp.insert(prop.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                                let mut eff = raw_cp.clone();
+                                for prop in touched {
+                                    if let Some(raw_v) = raw_cp.get(&prop) {
+                                        let mut vis = vec![prop.clone()];
+                                        let res_opt =
+                                            resolve_custom_prop_vars(raw_v, &raw_cp, &mut vis, 0)
+                                                .and_then(|rv| {
+                                                    if let Some(reg) =
+                                                        svg_idx.registered_properties.get(&prop)
+                                                    {
+                                                        canonicalize_registered_prop_value(
+                                                            &reg.syntax,
+                                                            &rv,
+                                                        )
+                                                    } else {
+                                                        Some(rv)
+                                                    }
+                                                });
+                                        match res_opt {
+                                            Some(rv) => {
+                                                eff.insert(prop, rv);
+                                            }
+                                            None => {
+                                                if let Some(reg) =
+                                                    svg_idx.registered_properties.get(&prop)
+                                                {
+                                                    if reg.inherits {
+                                                        if let Some(prev) = inherited_before.get(&prop) {
+                                                            eff.insert(prop, prev.clone());
+                                                        } else if let Some(ref iv) = reg.initial_value {
+                                                            eff.insert(prop, iv.clone());
+                                                        } else {
+                                                            eff.remove(&prop);
+                                                        }
+                                                    } else if let Some(ref iv) = reg.initial_value {
+                                                        eff.insert(prop, iv.clone());
+                                                    } else {
+                                                        eff.remove(&prop);
+                                                    }
+                                                } else {
+                                                    eff.remove(&prop);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        eff.remove(&prop);
+                                    }
+                                }
+                                eff
+                            }
+                        };
+                        for (prop, reg) in &svg_idx.registered_properties {
+                            if !reg.inherits {
+                                if let Some(ref iv) = reg.initial_value {
+                                    m.insert(prop.clone(), iv.clone());
+                                } else {
+                                    m.remove(prop);
+                                }
+                            }
+                        }
+                        m
+                    } else {
+                        HashMap::new()
+                    };
+                    let fl_elem_attrs: &[(String, String)] = elem_stack
+                        .last()
+                        .map(|e| e.attrs.as_slice())
+                        .unwrap_or(&[]);
+                    let fl_sibling_ctx = elem_stack
+                        .last()
+                        .map(|e| (e.child_idx_1based, e.sibling_count));
                     let mut fl_css = String::new();
+                    let mut saw_fl_hidden_fs = false;
+                    let mut saw_fl_transparent_color = false;
                     for (_, _, prop, val) in &first_line_decls {
                         // CSS Pseudo-Elements 4 §2.2 (Round 69 X3938, Round 70 11299–11305):
                         // ONLY font properties (`font-size`, `font`, `font-size-adjust`) and text color
                         // (`color`, `-webkit-text-fill-color`) apply on `::first-line`; `display`, `visibility`,
                         // `opacity`, and `content-visibility` do NOT apply!
-                        if matches!(
+                        if !matches!(
                             prop.as_str(),
                             "font-size" | "font" | "font-size-adjust" | "color" | "-webkit-text-fill-color"
                         ) {
-                            fl_css.push_str(prop);
-                            fl_css.push(':');
-                            fl_css.push_str(val);
-                            fl_css.push(';');
+                            continue;
                         }
+                        let eff_val: std::borrow::Cow<'_, str> = if has_css_value_func(val) {
+                            match resolve_css_value_functions_ex(
+                                val,
+                                &fl_cp,
+                                &svg_idx.registered_properties,
+                                fl_elem_attrs,
+                                &svg_idx.css_functions,
+                                fl_sibling_ctx,
+                                0,
+                            ) {
+                                CssFuncEval::Value(rv) => std::borrow::Cow::Owned(rv),
+                                CssFuncEval::Iacvt => {
+                                    if prop == "font-size-adjust" {
+                                        std::borrow::Cow::Borrowed("unset")
+                                    } else if matches!(
+                                        prop.as_str(),
+                                        "color" | "-webkit-text-fill-color"
+                                    ) {
+                                        if saw_fl_transparent_color {
+                                            std::borrow::Cow::Borrowed("inherit")
+                                        } else {
+                                            continue;
+                                        }
+                                    } else if saw_fl_hidden_fs {
+                                        std::borrow::Cow::Borrowed("inherit")
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                CssFuncEval::ParseInvalid => continue,
+                                CssFuncEval::Unknown => std::borrow::Cow::Borrowed(val.as_str()),
+                            }
+                        } else {
+                            std::borrow::Cow::Borrowed(val.as_str())
+                        };
+                        if matches!(prop.as_str(), "color" | "-webkit-text-fill-color")
+                            && is_css_color_transparent(&eff_val)
+                        {
+                            saw_fl_transparent_color = true;
+                        }
+                        if prop == "font-size" {
+                            let hides_fs = match eval_css_font_size_spec(&eff_val, true) {
+                                CssFontSizeSpec::AbsolutePx(px) => px < 1.0,
+                                CssFontSizeSpec::MathExpr(ref expr) => {
+                                    eval_font_size_math_px(expr, 16.0, 16.0) < 1.0
+                                }
+                                _ => false,
+                            };
+                            if hides_fs {
+                                saw_fl_hidden_fs = true;
+                            }
+                        } else if prop == "font"
+                            && matches!(
+                                parse_css_font_shorthand(&eff_val, true),
+                                CssFontShorthand::Valid(CssFontSizeSpec::AbsolutePx(px)) if px < 1.0
+                            )
+                        {
+                            saw_fl_hidden_fs = true;
+                        }
+                        fl_css.push_str(prop);
+                        fl_css.push(':');
+                        fl_css.push_str(&eff_val);
+                        fl_css.push(';');
                     }
                     if !fl_css.is_empty() {
                         let (fl_ev, _) = eval_style_closed_grammar(&fl_css);
