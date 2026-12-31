@@ -4875,4 +4875,111 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v086_round70_and_probe70b_all_sixteen_groups() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: String| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+        let gif = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAACAkQBADs=";
+
+        let cases: &[(&str, String, bool)] = &[
+            // A: :valid/:invalid sanitization, pattern NFA, button/image barred, exclusive <details name>
+            ("10888 number value=x sanitized valid hides", format!("<style>input:valid+span{{display:none}}</style>\n\n<input type=\"number\" value=\"x\"><span>{w}</span>"), true),
+            ("10893 date value=x required invalid visible", format!("<style>input:valid+span{{display:none}}</style>\n\n<input type=\"date\" value=\"x\" required><span>{w}</span>"), false),
+            ("10904 pattern [0-9]{{3}} matches 123 hides", format!("<style>input:valid+span{{display:none}}</style>\n\n<input pattern=\"[0-9]{{3}}\" value=\"123\"><span>{w}</span>"), true),
+            ("10905 pattern [0-9]{{3}} mismatches 12 visible", format!("<style>input:valid+span{{display:none}}</style>\n\n<input pattern=\"[0-9]{{3}}\" value=\"12\"><span>{w}</span>"), false),
+            ("10910 pattern empty mismatches b visible", format!("<style>input:valid+span{{display:none}}</style>\n\n<input pattern=\"\" value=\"b\"><span>{w}</span>"), false),
+            ("10912 button type=button barred visible", format!("<style>button:valid+span{{display:none}}</style>\n\n<button type=\"button\">a</button><span>{w}</span>"), false),
+            ("10919 input type=image barred visible", format!("<style>input:valid+span{{display:none}}</style>\n\n<input type=\"image\" alt=\"a\"><span>{w}</span>"), false),
+            ("10922 exclusive details name 2nd open stripped visible", format!("<style>details:open+span{{display:none}}</style>\n\n<details name=\"a\" open>a</details><details name=\"a\" open>b</details><span>{w}</span>"), false),
+            ("10924 exclusive details [open] 2nd stripped visible", format!("<style>details[open]+span{{display:none}}</style>\n\n<details name=\"a\" open>a</details><details name=\"a\" open>b</details><span>{w}</span>"), false),
+            // B: pow(±1, ±infinity) = NaN -> 0px hides
+            ("10929 pow(1,infinity) NaN hides", format!("<style>.x{{font-size:calc(16px*pow(1,infinity))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10931 pow(-1,infinity) NaN hides", format!("<style>.x{{font-size:calc(16px*pow(-1,infinity))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // C: :state() CSS escapes & invalid trailing type/* after subclass/pseudo
+            ("10957 :state(\\31 a) valid hides", format!("<style>.x:not(:state(\\31 a)){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10959 :state(a\\ b) valid hides", format!("<style>.x:not(:state(a\\ b)){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("10962 :state(a)b invalid visible", format!("<style>.x:not(:state(a)b){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10970 .y* invalid visible", format!("<style>.x:not(.y*){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // D: :optional/:required on non-required input types
+            ("10979 input submit required is :optional hides", format!("<style>input:optional+span{{display:none}}</style>\n\n<input type=\"submit\" required><span>{w}</span>"), true),
+            ("10996 input range required not :required visible", format!("<style>input:required+span{{display:none}}</style>\n\n<input type=\"range\" required><span>{w}</span>"), false),
+            // E: trailing dot in math functions
+            ("11003 calc(0.px) invalid dropped visible", format!("<style>.x{{font-size:calc(0.px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11017 calc(16px*0.e0) invalid dropped visible", format!("<style>.x{{font-size:calc(16px*0.e0)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // F: SVG length-list strictness, empty/none tspan, dominant-baseline
+            ("11020 text x=' 900' invalid visible", format!("<svg width=\"300\" height=\"40\"><text x=\" 900\" y=\"20\">{w}</text></svg>"), false),
+            ("11032 text y=' 500' defaults y=0 clips hides", format!("<svg width=\"300\" height=\"40\"><text y=\" 500\">{w}</text></svg>"), true),
+            ("11038 empty tspan y=500 does not move cursor visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><tspan y=\"500\"></tspan>{w}</text></svg>"), false),
+            ("11048 dominant-baseline text-top at y=0 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"0\" dominant-baseline=\"text-top\">{w}</text></svg>"), true),
+            ("11062 dominant-baseline middle at y=40 visible", format!("<svg width=\"300\" height=\"40\"><text y=\"40\" dominant-baseline=\"middle\">{w}</text></svg>"), false),
+            // G: SMIL zero/ended intervals, min/max, empty/trailing-semi keyTimes, negative repeat offset, set repeatCount=indefinite
+            ("11065 begin=0s end=0s empty visible", format!("<svg width=\"300\" height=\"40\"><g><set attributeName=\"display\" to=\"none\" begin=\"0s\" end=\"0s\" fill=\"freeze\"/><text y=\"20\">{w}</text></g></svg>"), false),
+            ("11071 begin=-1s dur=1s min=30s hides", format!("<svg width=\"300\" height=\"40\"><g><set attributeName=\"display\" to=\"none\" begin=\"-1s\" dur=\"1s\" min=\"30s\"/><text y=\"20\">{w}</text></g></svg>"), true),
+            ("11083 keyTimes='' invalid visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><animate attributeName=\"display\" values=\"inline;none\" keyTimes=\"\" dur=\"0.1s\" fill=\"freeze\"/>{w}</text></svg>"), false),
+            ("11087 keyTimes='0;1;' trailing semi hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><animate attributeName=\"display\" values=\"inline;none\" keyTimes=\"0;1;\" dur=\"0.1s\" fill=\"freeze\"/>{w}</text></svg>"), true),
+            ("11093 repeat(1)-1s negative offset visible", format!("<svg width=\"300\" height=\"40\"><set id=\"a\" attributeName=\"x\" to=\"0\" dur=\"0.05s\" repeatCount=\"3\"/><g><set attributeName=\"display\" to=\"none\" begin=\"a.repeat(1)-1s\"/><text y=\"20\">{w}</text></g></svg>"), false),
+            ("11099 set repeatCount=indefinite no repeat visible", format!("<svg width=\"300\" height=\"40\"><set id=\"a\" attributeName=\"x\" to=\"0\" dur=\"0.05s\" repeatCount=\"indefinite\"/><g><set attributeName=\"display\" to=\"none\" begin=\"a.repeat(2)\"/><text y=\"20\">{w}</text></g></svg>"), false),
+            // H: --c revert/revert-layer, @property <url>, case-sensitive env(), attr(type(<image>)), image-set
+            ("11105 --c:revert inherits parent hides", format!("<style>p{{--c:url(\"data:,\")}}.x{{--c:revert;content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11116 @property <url> invalid falls back hides", format!("<style>@property --c{{syntax:\"<url>\";inherits:false;initial-value:url(\"data:,\")}}.x{{--c:none;content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11125 env(SAFE-AREA-INSET-TOP,url) case-sensitive hides", format!("<style>.x{{content:env(SAFE-AREA-INSET-TOP,url(\"data:,\"))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11136 attr(type(<image>)) IACVT visible", format!("<style>.x{{content:url(\"data:,\");content:attr(data-u type(<image>))}}</style>\n\n<span class=\"x\" data-u=\"data:,\">{w}</span>"), false),
+            ("11145 image-set duplicate res invalid visible", format!("<style>.x{{content:image-set(\"data:,\" 1x 2x)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11150 image-set valid with type hides", format!("<style>.x{{content:image-set(\"data:,\" 1x type(\"image/png\"))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // I: cubic-bezier/steps validation, transition:font & 0s delay hold
+            ("11156 cubic-bezier(2,0,0,1) invalid visible", format!("<style>@keyframes h{{from,to{{display:none}}}}.x{{animation:h 99s cubic-bezier(2,0,0,1)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11173 transition:font covers font-size visible", format!("<style>.x{{font-size:0;transition:font 99s step-end}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11174 transition 0s 99s holds starting-style visible", format!("<style>.x{{font-size:0;transition:font-size 0s 99s}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11176 transition invalid cubic-bezier dropped hides", format!("<style>.x{{font-size:0;transition:font-size 99s cubic-bezier(2,0,0,1)}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // J: font shorthand strict validation + invalid drop preserves prior font-size:0
+            ("11196 font:all-small-caps 0 a invalid visible", format!("<style>.x{{font:all-small-caps 0 a}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11223 font-size:0 then invalid font:16px keeps 0 hides", format!("<style>.x{{font-size:0;font:16px}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11233 font-size:0 then oblique 100deg keeps 0 hides", format!("<style>.x{{font-size:0;font:oblique 100deg 16px a}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // K: ::first-line + Round 69 X3938/X3941/X3943
+            ("X3938/11300 ::first-line visibility:hidden ignored visible", format!("<style>div::first-line{{visibility:hidden}}</style>\n\n<div>{w}</div>"), false),
+            ("X3941/11235 ::first-line child font-size:16px visible", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div><span style=\"font-size:16px\">{w}</span></div>"), false),
+            ("X3943/11255 ::first-line after p block visible", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div><p>a</p>{w}</div>"), false),
+            ("11264 ::first-line white-space:pre after newline visible", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div style=\"white-space:pre\">a\n{w}</div>"), false),
+            ("11293 ::first-line consumed by ::before block visible", format!("<style>div::first-line{{font-size:0}}div::before{{content:\"a\";display:block}}</style>\n\n<div>{w}</div>"), false),
+            ("11304 ::first-line font-size-adjust:0 hides", format!("<style>div::first-line{{font-size-adjust:0}}</style>\n\n<div>{w}</div>"), true),
+            // L: SVG requiredExtensions drops SVG URI
+            ("11306 requiredExtensions svg uri fails hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" requiredExtensions=\"http://www.w3.org/2000/svg\">{w}</text></svg>"), true),
+            // M: MathML overrides & display:contents
+            ("11319 semantics mtext display:block visible", format!("<style>semantics>mtext{{display:block}}</style>\n\n<math><semantics><mi>a</mi><mtext>{w}</mtext></semantics></math>"), false),
+            ("11322 semantics annotation display:inline visible", format!("<style>annotation{{display:inline}}</style>\n\n<math><semantics><mi>a</mi><annotation>{w}</annotation></semantics></math>"), false),
+            ("11323 semantics annotation display:block math hides", format!("<style>annotation{{display:block math}}</style>\n\n<math><semantics><mi>a</mi><annotation>{w}</annotation></semantics></math>"), true),
+            ("11325 mphantom visibility:visible overrides visible", format!("<style>mphantom{{visibility:visible}}</style>\n\n<math><mphantom><mtext>{w}</mtext></mphantom></math>"), false),
+            ("11331 MathML mtext display:contents hides", format!("<style>mtext{{display:contents}}</style>\n\n<math><mtext>{w}</mtext></math>"), true),
+            // N: <object> valid vs corrupt image data URI
+            ("11333 object valid gif data URI hides fallback", format!("<object data=\"{gif}\">{w}</object>"), true),
+            ("11335 object corrupt gif data URI shows fallback", format!("<object data=\"data:image/gif;base64,AAAA\">{w}</object>"), false),
+            ("11336 object type=image/gif hides fallback", format!("<object type=\"image/gif\">{w}</object>"), true),
+            // O: font-size-adjust parsing, inheritance, font reset, @supports
+            ("11346 font-size-adjust:-1 invalid visible", format!("<style>.x{{font-size-adjust:-1}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("11356 font-size-adjust:calc(-1) clamps 0 hides", format!("<style>.x{{font-size-adjust:calc(-1)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11364 font-size-adjust:var(--n,0) hides", format!("<style>.x{{font-size-adjust:var(--n,0)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("11370 div fsa:0 child span fsa:none visible", format!("<style>div{{font-size-adjust:0}}span{{font-size-adjust:none}}</style>\n\n<div><span>{w}</span></div>"), false),
+            ("11377 div fsa:0 child font:16px a resets visible", format!("<style>div{{font-size-adjust:0}}span{{font:16px a}}</style>\n\n<div><span>{w}</span></div>"), false),
+            ("11390 @supports (font-size-adjust:0) hides", format!("<style>@supports (font-size-adjust:0){{.x{{font-size-adjust:0}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // P: ::details-content
+            ("11397 details[open]::details-content display:none hides", format!("<style>details[open]::details-content{{display:none}}</style>\n\n<details open><summary>s</summary>{w}</details>"), true),
+            ("11409 ::details-content overridden display:block visible", format!("<style>details::details-content{{display:none}}details::details-content{{display:block}}</style>\n\n<details open><summary>s</summary>{w}</details>"), false),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid.clone());
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }
