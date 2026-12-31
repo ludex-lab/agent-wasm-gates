@@ -934,6 +934,11 @@ fn eval_css_font_size_spec(val: &str, plain_grammar: bool) -> CssFontSizeSpec {
         i += 1;
     }
     if i < bytes.len() && bytes[i] == b'.' {
+        // CSS Syntax 3 <number-token> (Round 69 X3693 / probe69b 10710-10717):
+        // a decimal point MUST be followed by at least one ASCII digit (`0.px`, `0.em`, `0.` are invalid).
+        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+            return CssFontSizeSpec::Inherit;
+        }
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             saw_digit = true;
@@ -2304,7 +2309,6 @@ fn css_content_replaces_element(val: &str) -> bool {
     if !matches!(
         fn_name.as_str(),
         "url"
-            | "src"
             | "image-set"
             | "-webkit-image-set"
             | "linear-gradient"
@@ -2356,10 +2360,48 @@ fn css_content_replaces_element(val: &str) -> bool {
                     let args = split_top_level_commas(inner);
                     return args.len() == 3 && args.iter().all(|a| !a.trim().is_empty());
                 }
+                if fn_name == "image-set" || fn_name == "-webkit-image-set" {
+                    // CSS Images 4 `image-set(...)` (Round 69 X3818/X3819 / 10798-10805):
+                    // must have >= 1 comma-separated non-empty options (rejects empty `image-set()`,
+                    // trailing comma `image-set(url(...) 1x,)`, and bare comma `image-set(,)`).
+                    if inner.is_empty() {
+                        return false;
+                    }
+                    let args = split_top_level_commas(inner);
+                    return !args.is_empty() && args.iter().all(|a| !a.trim().is_empty());
+                }
                 if fn_name == "url" {
-                    // Unquoted `url(var(--u))` is an invalid URL token in Chrome 159 (Round 68 X3402 / 10655).
+                    // CSS Syntax 3 `url(...)` (Round 68 X3402 / 10655, Round 69 10814-10817):
+                    // - `url()` and `url("")` are valid empty URLs.
+                    // - Quoted `url("..." extra)` with trailing unquoted modifiers (`foo`) is invalid.
+                    // - Unquoted `url(var(--u))` or unquoted URL with unescaped whitespace is invalid.
+                    if inner.is_empty() {
+                        return true;
+                    }
+                    let ib = inner.as_bytes();
+                    if ib[0] == b'"' || ib[0] == b'\'' {
+                        let q = ib[0];
+                        let mut k = 1usize;
+                        let mut closed = false;
+                        while k < ib.len() {
+                            if ib[k] == b'\\' && k + 1 < ib.len() {
+                                k += 2;
+                                continue;
+                            }
+                            if ib[k] == q {
+                                k += 1;
+                                closed = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !closed {
+                            return false;
+                        }
+                        return inner[k..].trim().is_empty();
+                    }
                     let inner_low = inner.to_ascii_lowercase();
-                    if inner_low.starts_with("var(") {
+                    if inner_low.starts_with("var(") || inner.bytes().any(|b| b.is_ascii_whitespace()) {
                         return false;
                     }
                 }
@@ -2754,6 +2796,8 @@ struct CssKeyframeStop {
     other_hides: bool,
     /// Per-keyframe `animation-timing-function` governing the segment starting at `offset` (Round 68 X3432 / 10661-10663).
     timing: Option<CssTimingFn>,
+    /// Raw declarations preserved when the keyframe stop uses `var()` or `--*` custom properties (Round 69 X3891 / 10838-10842).
+    raw_decls: Vec<(String, String)>,
 }
 
 fn parse_css_time_secs(tok: &str) -> Option<f64> {
@@ -2894,12 +2938,18 @@ fn parse_css_timing_fn(tok: &str) -> Option<CssTimingFn> {
                     jump_both: true,
                     jump_none: false,
                 }),
-                "jump-none" => Some(CssTimingFn::Steps {
-                    count: cnt,
-                    jump_start: false,
-                    jump_both: false,
-                    jump_none: true,
-                }),
+                "jump-none" => {
+                    // CSS Easing 1 §2.3 (Round 69 X3861 / 10821-10827): `jump-none` requires count >= 2.
+                    if cnt < 2 {
+                        return None;
+                    }
+                    Some(CssTimingFn::Steps {
+                        count: cnt,
+                        jump_start: false,
+                        jump_both: false,
+                        jump_none: true,
+                    })
+                }
                 _ => None,
             }
         }
@@ -3020,12 +3070,20 @@ fn parse_css_animation_shorthand(val: &str) -> Vec<CssAnimSpec> {
             let trimmed_tok = tok.trim();
             let is_quoted = (trimmed_tok.starts_with('"') && trimmed_tok.ends_with('"'))
                 || (trimmed_tok.starts_with('\'') && trimmed_tok.ends_with('\''));
+            // Unrecognized function call (e.g. invalid `steps(1, jump-none)`, `steps(0)`, `steps(-1)`, `steps(1.5)` — Round 69 X3861 / 10821-10827)
+            // invalidates the entire `animation:` shorthand declaration.
+            if !is_quoted && low.contains('(') {
+                return Vec::new();
+            }
             if !is_quoted && low == "none" && spec.name.is_empty() {
                 continue;
             }
             if spec.name.is_empty() {
                 // CSS Animations 1: `@keyframes` names are case-sensitive (`Hh` != `hh`), and quoted `"none"` is a valid name (Round 68 X3429 / 10658-10660).
                 spec.name = unescape_css_ident(trimmed_tok.trim_matches(|c| c == '"' || c == '\''));
+            } else {
+                // Second unrecognized token invalidates the shorthand declaration.
+                return Vec::new();
             }
         }
         if !spec.name.is_empty() {
@@ -3104,31 +3162,41 @@ fn eval_fs_spec_approx_px(fs: &CssFontSizeSpec) -> f64 {
     }
 }
 
-/// Evaluates CSS Transitions 2 (`transition` + `@starting-style`) at `T_OBS = 1.5 s` (Round 67 X3074-X3079).
+/// Evaluates CSS Transitions 2 (`transition` + `@starting-style`) at `T_OBS = 1.5 s` (Round 67 X3074-X3079,
+/// Round 69 X3912 / 10843-10846: when a property appears multiple times in `transition`, the LAST matching entry wins!).
 fn apply_css_transitions_at_t(eval: &mut CssElementEval, start_eval: &CssElementEval) {
     const T_OBS: f64 = 1.5;
     let transitions = eval.transitions.clone();
-    for tr in transitions {
+    let last_for = |target: &str| -> Option<&CssTransitionSpec> {
+        transitions
+            .iter()
+            .rev()
+            .find(|tr| tr.property == target || tr.property == "all")
+    };
+    let eval_u = |tr: &CssTransitionSpec| -> Option<f64> {
         if tr.duration <= 0.0 || T_OBS >= tr.delay + tr.duration {
-            continue;
+            return None;
         }
-        let u = if T_OBS <= tr.delay {
+        Some(if T_OBS <= tr.delay {
             0.0
         } else {
             tr.timing.eval((T_OBS - tr.delay) / tr.duration, false)
-        };
-        let prop = tr.property.as_str();
-        if (prop == "display" || prop == "all") && tr.allow_discrete {
-            if !start_eval.display_none && eval.display_none && u < 1.0 - 1e-9 {
-                // `inline -> none` with `allow-discrete` stays `inline` throughout `(0, 1)` (X3074 / 10568).
-                eval.display_none = false;
-            } else if start_eval.display_none && !eval.display_none {
-                // `@starting-style { display: none }` with `transition: display ... allow-discrete`
-                // produces no box / stays hidden in Chrome 159 (X3075 / 10569).
-                eval.display_none = true;
+        })
+    };
+
+    if let Some(tr) = last_for("display") {
+        if tr.allow_discrete {
+            if let Some(u) = eval_u(tr) {
+                if !start_eval.display_none && eval.display_none && u < 1.0 - 1e-9 {
+                    eval.display_none = false;
+                } else if start_eval.display_none && !eval.display_none {
+                    eval.display_none = true;
+                }
             }
         }
-        if prop == "visibility" || prop == "all" {
+    }
+    if let Some(tr) = last_for("visibility") {
+        if let Some(u) = eval_u(tr) {
             let sv = start_eval.vis_hidden.unwrap_or(false);
             let ev = eval.vis_hidden.unwrap_or(false);
             if sv != ev {
@@ -3138,7 +3206,9 @@ fn apply_css_transitions_at_t(eval: &mut CssElementEval, start_eval: &CssElement
                 }
             }
         }
-        if prop == "font-size" || prop == "all" {
+    }
+    if let Some(tr) = last_for("font-size") {
+        if let Some(u) = eval_u(tr) {
             let spx = eval_fs_spec_approx_px(&start_eval.fs);
             let epx = eval_fs_spec_approx_px(&eval.fs);
             if (spx - epx).abs() > 1e-6 {
@@ -3147,7 +3217,9 @@ fn apply_css_transitions_at_t(eval: &mut CssElementEval, start_eval: &CssElement
                 eval.has_style_fs = true;
             }
         }
-        if prop == "opacity" || prop == "all" {
+    }
+    if let Some(tr) = last_for("opacity") {
+        if let Some(u) = eval_u(tr) {
             let sop = start_eval.opacity_val.unwrap_or(1.0);
             let eop = eval.opacity_val.unwrap_or(1.0);
             if (sop - eop).abs() > 1e-6 {
@@ -3164,10 +3236,14 @@ fn apply_css_transitions_at_t(eval: &mut CssElementEval, start_eval: &CssElement
 }
 
 /// Evaluates CSS Animations 1 (`animation` / `animation-*` + `@keyframes`) at `T_OBS = 1.5 s`
-/// (X534, Round 67 X3055-X3073 / probe67b 10550-10567).
+/// (X534, Round 67 X3055-X3073 / probe67b 10550-10567, Round 69 X3891 `var()` in keyframes).
 fn apply_css_animations_at_t(
     eval: &mut CssElementEval,
     keyframes: &HashMap<String, Vec<CssKeyframeStop>>,
+    elem_cp: &HashMap<String, String>,
+    reg_props: &HashMap<String, RegisteredCssProperty>,
+    elem_attrs: &[(String, String)],
+    css_funcs: &HashMap<String, CssCustomFunction>,
 ) {
     const T_OBS: f64 = 1.5;
     let anims = eval.animations.clone();
@@ -3175,12 +3251,98 @@ fn apply_css_animations_at_t(
         if spec.timeline_inactive {
             continue;
         }
-        let Some(stops) = keyframes.get(&spec.name) else {
+        let Some(raw_stops) = keyframes.get(&spec.name) else {
             continue;
         };
-        if stops.is_empty() {
+        if raw_stops.is_empty() {
             continue;
         }
+        // Resolve `var()` / custom properties declared inside `@keyframes` stops against the
+        // animated element's computed custom properties (Round 69 X3891 / 10838-10842).
+        let resolved_stops_owned: Option<Vec<CssKeyframeStop>> = if raw_stops.iter().any(|s| !s.raw_decls.is_empty()) {
+            let mut out_s: Vec<CssKeyframeStop> = Vec::with_capacity(raw_stops.len());
+            for s in raw_stops {
+                let mut ns = s.clone();
+                if !s.raw_decls.is_empty() {
+                    let mut local_cp = elem_cp.clone();
+                    for (p, v) in &s.raw_decls {
+                        if p.starts_with("--") {
+                            if v.eq_ignore_ascii_case("initial") {
+                                local_cp.remove(p);
+                            } else if !v.eq_ignore_ascii_case("inherit") && !v.eq_ignore_ascii_case("unset") {
+                                local_cp.insert(p.clone(), v.clone());
+                            }
+                        }
+                    }
+                    let mut buf = String::new();
+                    let mut signed_fs: Option<f64> = None;
+                    for (p, v) in &s.raw_decls {
+                        if p.starts_with("--") {
+                            continue;
+                        }
+                        let eff_v = if has_css_value_func(v) {
+                            match resolve_css_value_functions(v, &local_cp, reg_props, elem_attrs, css_funcs, 0) {
+                                CssFuncEval::Value(rv) => rv,
+                                CssFuncEval::Iacvt | CssFuncEval::ParseInvalid => continue,
+                                CssFuncEval::Unknown => v.clone(),
+                            }
+                        } else {
+                            v.clone()
+                        };
+                        if p == "font-size" && eff_v.contains('(') {
+                            if let CssMathEval::Value(px, (1, 0)) =
+                                eval_css_query_math_ctx(&eff_v, true, 800.0, 600.0, Some((16.0, 16.0)), 0)
+                            {
+                                if px.is_finite() {
+                                    signed_fs = Some(px);
+                                }
+                            }
+                        }
+                        buf.push_str(p);
+                        buf.push(':');
+                        buf.push_str(&eff_v);
+                        buf.push(';');
+                    }
+                    let (ev, svd) = eval_style_closed_grammar(&buf);
+                    if ev.display_none && ev.has_style_display {
+                        ns.display_none = Some(true);
+                    } else if svd {
+                        ns.display_none = Some(false);
+                    }
+                    if ev.vis_hidden.is_some() {
+                        ns.vis_hidden = ev.vis_hidden;
+                    }
+                    if let Some(spx) = signed_fs {
+                        ns.font_size_px = Some(spx);
+                    } else if ev.has_style_fs {
+                        ns.font_size_px = match &ev.fs {
+                            CssFontSizeSpec::AbsolutePx(px) => Some(*px),
+                            CssFontSizeSpec::Rem(r) | CssFontSizeSpec::Em(r) => Some(16.0 * r),
+                            CssFontSizeSpec::MathExpr(expr) => Some(eval_font_size_math_px(expr, 16.0, 16.0)),
+                            _ => None,
+                        };
+                    }
+                    if ev.opacity_val.is_some() {
+                        ns.opacity = ev.opacity_val;
+                    }
+                    if ev.content_visibility_hidden
+                        || ev.style_color_transparent == Some(true)
+                        || ev.transform_hides_alone
+                        || (ev.display_none && !ev.has_style_display && ev.opacity_val.is_none())
+                    {
+                        ns.other_hides = true;
+                    }
+                }
+                out_s.push(ns);
+            }
+            Some(out_s)
+        } else {
+            None
+        };
+        let stops: &[CssKeyframeStop] = match resolved_stops_owned.as_deref() {
+            Some(v) => v,
+            None => raw_stops.as_slice(),
+        };
         let t_eff = if spec.paused { 0.0 } else { T_OBS };
         let active_dur = if spec.iterations.is_infinite() {
             f64::INFINITY
@@ -3500,8 +3662,10 @@ struct CssElementEval {
     css_transform_box: Option<String>,
     /// CSS/SVG `text-anchor`: `Some(0)=start`, `Some(1)=middle`, `Some(2)=end` (Round 68 X3321-X3323 / 10604-10609).
     svg_text_anchor: Option<u8>,
-    /// CSS/SVG `dominant-baseline`: `Some(0)=alphabetic`, `Some(1)=hanging|text-before-edge|text-top` (Round 68 X3341 / 10614-10617).
+    /// CSS/SVG `dominant-baseline` / `alignment-baseline`: `0=alphabetic/ideographic`, `1=hanging|text-before-edge|text-top`, `2=central|middle|mathematical` (Round 68-69).
     svg_dominant_baseline: Option<u8>,
+    /// True iff a matching `::first-line` / `:first-line` rule hides the first line of this block container (Round 69 X3933-X3944 / 10863-10876).
+    first_line_hides: bool,
 }
 
 impl CssElementEval {
@@ -3695,7 +3859,10 @@ fn parse_css_font_shorthand(val: &str, val_plain: bool) -> Option<CssFontSizeSpe
     }
     let toks = split_top_level_whitespace(trimmed);
     if toks.len() < 2 {
-        return None;
+        // CSS Fonts 4 (Round 69 X3921/X3931 / 10850-10859): `font:` shorthand REQUIRES both
+        // `<font-size>` and `<font-family>`; single-token values like `font: 0` or `font: 0/0`
+        // are syntactically invalid and dropped by Chrome (NOT out-of-grammar hidden).
+        return Some(CssFontSizeSpec::Inherit);
     }
     let mut idx = 0usize;
     while idx < toks.len() {
@@ -3740,16 +3907,25 @@ fn parse_css_font_shorthand(val: &str, val_plain: bool) -> Option<CssFontSizeSpe
         }
         break;
     }
-    // Must have `<font-size>[/<line-height>]` AND at least one `<font-family>` token after it
+    // Must have `<font-size>[/<line-height>]` AND at least one valid `<font-family>` token after it
     if idx + 1 >= toks.len() {
-        return None;
+        return Some(CssFontSizeSpec::Inherit);
+    }
+    // Reject CSS-wide keywords as unquoted `<font-family>` (`font: 0 inherit` -> invalid, Round 69 10855).
+    if toks.len() == idx + 2
+        && matches!(
+            toks[idx + 1],
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+        )
+    {
+        return Some(CssFontSizeSpec::Inherit);
     }
     let size_tok = match toks[idx].split_once('/') {
         Some((sz, _lh)) => sz.trim(),
         None => toks[idx],
     };
     if size_tok.is_empty() {
-        return None;
+        return Some(CssFontSizeSpec::Inherit);
     }
     let spec = eval_css_font_size_spec(size_tok, val_plain);
     if matches!(spec, CssFontSizeSpec::OutOfGrammar) {
@@ -4590,10 +4766,11 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                         if is_imp { anchor_imp = Some(av); } else { anchor_norm = Some(av); }
                     }
                 }
-                "dominant-baseline" => {
+                "dominant-baseline" | "alignment-baseline" => {
                     let db = match val {
                         "hanging" | "text-before-edge" | "text-top" => Some(1u8),
-                        "auto" | "alphabetic" | "ideographic" | "central" | "middle" | "mathematical" | "initial" => Some(0u8),
+                        "central" | "middle" | "mathematical" => Some(2u8),
+                        "auto" | "alphabetic" | "ideographic" | "text-after-edge" | "text-bottom" | "baseline" | "initial" => Some(0u8),
                         _ => None,
                     };
                     if let Some(dv) = db {
@@ -5264,6 +5441,17 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 win_transitions.push(sp);
             }
         }
+    } else if win_transitions.is_empty()
+        && (win_tdurs.is_some() || win_tdels.is_some() || win_ttfs.is_some() || win_tbehs.is_some())
+    {
+        // CSS Transitions 1 (Round 69 X3913 / 10847-10849): omitted `transition-property` defaults to `all`.
+        win_transitions.push(CssTransitionSpec {
+            property: "all".to_owned(),
+            duration: 0.0,
+            delay: 0.0,
+            allow_discrete: false,
+            timing: CssTimingFn::Continuous,
+        });
     }
     for (idx, t) in win_transitions.iter_mut().enumerate() {
         if let Some(ref v) = win_tdurs { t.duration = v[idx % v.len()]; }
@@ -5404,6 +5592,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
                 css_transform_box: win_tbox,
                 svg_text_anchor: win_anchor,
                 svg_dominant_baseline: win_baseline,
+                first_line_hides: false,
             },
             false,
         );
@@ -5469,6 +5658,7 @@ fn eval_style_closed_grammar(raw_style: &str) -> (CssElementEval, bool /* sets_v
         css_transform_box: win_tbox,
         svg_text_anchor: win_anchor,
         svg_dominant_baseline: win_baseline,
+        first_line_hides: false,
     };
     let sets_visible_display = win_disp == Some(false) && !hide_other;
     (eval, sets_visible_display)
@@ -8313,6 +8503,8 @@ struct CssStyleRule {
     part_origin: u8,
     /// True iff this rule came from inside a `@starting-style { ... }` block (Round 67 X3074-X3079).
     is_starting_style: bool,
+    /// True iff this rule targets `::first-line` / `:first-line` on a block container (Round 69 X3933-X3944 / 10863-10876).
+    is_first_line: bool,
 }
 
 /// Decodes CSS escape sequences (`\XXXXXX[ws]` or `\<char>`) inside a selector token (X607).
@@ -8861,8 +9053,26 @@ fn eval_css_query_math_ctx(
                         if da != db {
                             return CssMathEval::Invalid;
                         }
-                        if b == 0.0 || !b.is_finite() || a.is_nan() {
+                        if b == 0.0 || a.is_nan() || b.is_nan() || (a.is_infinite() && b.is_infinite()) {
                             return CssMathEval::Value(f64::NAN, da);
+                        }
+                        if a.is_infinite() {
+                            // CSS Values 4 §10.5: round(±∞, finite) = ±∞ (10705).
+                            return CssMathEval::Value(a, da);
+                        }
+                        if b.is_infinite() {
+                            // CSS Values 4 §10.5 (Round 69 X3618 / 10698-10706):
+                            // finite A with infinite step ±∞:
+                            // - `up`: positive A -> +∞, zero/negative A -> 0.
+                            // - `down`: negative A -> -∞, zero/positive A -> 0.
+                            // - `nearest` / `to-zero`: 0.
+                            let r = match strategy {
+                                "up" => if a > 0.0 { f64::INFINITY } else { 0.0 },
+                                "down" => if a < 0.0 { f64::NEG_INFINITY } else { 0.0 },
+                                "nearest" | "to-zero" => 0.0,
+                                _ => f64::NAN,
+                            };
+                            return CssMathEval::Value(r, da);
                         }
                         let step = b.abs();
                         let q = a / step;
@@ -10281,6 +10491,13 @@ fn canonicalize_registered_prop_value(syntax: &str, raw: &str) -> Option<String>
                     return Some(low);
                 }
             }
+            "<image>" => {
+                // CSS Properties & Values 1 `<image>` syntax (Round 69 X3812 / 10784-10786):
+                // accepts valid CSS `<image>` values (`url(...)`, gradients, `image-set(...)`), rejects `none`/non-images.
+                if css_content_replaces_element(&val) {
+                    return Some(val);
+                }
+            }
             "<custom-ident>" => {
                 if !val.is_empty()
                     && !val.contains(char::is_whitespace)
@@ -10381,6 +10598,9 @@ fn eval_container_style_expr(
 enum CssFuncEval {
     Value(String),
     Iacvt,
+    /// Parse-time invalid function syntax (e.g. `attr(... type(<url>))` / `type(<image>)` in Chrome 159 —
+    /// Round 69 X3815 / 10793-10796): declaration is dropped rather than resetting to `initial`!
+    ParseInvalid,
     Unknown,
 }
 
@@ -10479,15 +10699,18 @@ fn eval_css_if_condition(
                 return Some(false);
             }
             let ml = mt.to_ascii_lowercase();
-            // `if(media(width > 0px): ...)` omits outer parens around media feature expressions!
-            let wrapped = if ml.starts_with('(')
-                || ml.starts_with("all")
-                || ml.starts_with("screen")
-                || ml.starts_with("print")
+            // CSS Values 5 §4 (Round 69 X3824 / 10806-10812): `media()` inside `if()` accepts ONLY
+            // `<media-feature> | <media-condition>`, NOT `<media-type>` (`screen`, `print`, `all`, `only ...`).
+            if matches!(ml.as_str(), "screen" | "print" | "all")
+                || ml.starts_with("screen ")
+                || ml.starts_with("print ")
+                || ml.starts_with("all ")
                 || ml.starts_with("only ")
-                || ml.starts_with("not ")
-                || ml.starts_with("not(")
             {
+                return Some(false);
+            }
+            // `if(media(width > 0px): ...)` omits outer parens around media feature expressions!
+            let wrapped = if ml.starts_with('(') || ml.starts_with("not ") || ml.starts_with("not(") {
                 mt.to_owned()
             } else {
                 format!("({mt})")
@@ -10560,6 +10783,15 @@ fn eval_css_attr_func(
     }
     let type_spec = head_raw[name_end..].trim();
     let type_low = type_spec.to_ascii_lowercase();
+    // CSS Values 5 / Chrome 159 security restriction (Round 69 X3815 / 10793-10796):
+    // `attr(... type(<url>))` and `attr(... type(<image>))` are rejected at PARSE TIME
+    // (dropping the declaration rather than evaluating fallback or IACVT!).
+    if let Some(t_inner) = type_low.strip_prefix("type(").and_then(|s| s.strip_suffix(')')) {
+        let ti = t_inner.trim();
+        if matches!(ti, "<url>" | "<image>") {
+            return CssFuncEval::ParseInvalid;
+        }
+    }
     let fallback_eval = || match fallback_opt {
         Some(fb) => resolve_css_value_functions(fb, props, reg_props, attrs, funcs, depth + 1),
         None => CssFuncEval::Iacvt,
@@ -10846,6 +11078,84 @@ fn resolve_css_value_functions_ex(
                     changed = true;
                 }
                 other => return other,
+            }
+            i = end;
+            continue;
+        }
+
+        if !prev_is_ident && low_bytes[i..].starts_with(b"env(") {
+            // CSS Environment Variables 1 `env(name[, fallback])` (Round 69 X3813/X3814 / 10787-10792):
+            // - Desktop Chrome 159 built-in env vars (`safe-area-inset-*`, `titlebar-area-*`, `keyboard-inset-*`) -> `0px`.
+            // - Unknown env var without fallback -> `CssFuncEval::Iacvt`.
+            // - Unknown env var with fallback -> recursively resolve fallback (preserving plain CSS funcs like `url("data:,")`).
+            let Some(end) = find_matching_paren(i + 3) else {
+                return CssFuncEval::Unknown;
+            };
+            let inner = &raw[i + 4..end - 1];
+            let mut comma_pos = None;
+            let mut pd = 0usize;
+            let mut eq: Option<u8> = None;
+            for (idx, b) in inner.bytes().enumerate() {
+                if let Some(q) = eq {
+                    if b == q {
+                        eq = None;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => eq = Some(b),
+                    b'(' => pd += 1,
+                    b')' => pd = pd.saturating_sub(1),
+                    b',' if pd == 0 => {
+                        comma_pos = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let (env_name_raw, env_fb_opt) = match comma_pos {
+                Some(cp) => (inner[..cp].trim(), Some(inner[cp + 1..].trim())),
+                None => (inner.trim(), None),
+            };
+            let env_name = env_name_raw.to_ascii_lowercase();
+            let is_known_desktop_env = matches!(
+                env_name.as_str(),
+                "safe-area-inset-top"
+                    | "safe-area-inset-right"
+                    | "safe-area-inset-bottom"
+                    | "safe-area-inset-left"
+                    | "safe-area-max-inset-top"
+                    | "safe-area-max-inset-right"
+                    | "safe-area-max-inset-bottom"
+                    | "safe-area-max-inset-left"
+                    | "titlebar-area-x"
+                    | "titlebar-area-y"
+                    | "titlebar-area-width"
+                    | "titlebar-area-height"
+                    | "keyboard-inset-top"
+                    | "keyboard-inset-right"
+                    | "keyboard-inset-bottom"
+                    | "keyboard-inset-left"
+                    | "keyboard-inset-width"
+                    | "keyboard-inset-height"
+            );
+            if is_known_desktop_env {
+                out.push_str("0px");
+                changed = true;
+            } else if let Some(fb) = env_fb_opt {
+                match resolve_css_value_functions_ex(fb, props, reg_props, attrs, funcs, sibling_ctx, depth + 1) {
+                    CssFuncEval::Value(v) => {
+                        out.push_str(&v);
+                        changed = true;
+                    }
+                    CssFuncEval::Unknown => {
+                        out.push_str(fb);
+                        changed = true;
+                    }
+                    other => return other,
+                }
+            } else {
+                return CssFuncEval::Iacvt;
             }
             i = end;
             continue;
@@ -11545,13 +11855,18 @@ fn stylesheet_defines_container(css: &str, allow_import: bool, depth: usize) -> 
 }
 
 /// First pass over a stylesheet collecting `@keyframes <name>` blocks both into `hiding_out`
-/// (quick check for stylesheet retention) and structured `keyframes_out` stops (Round 67 X3055-X3073).
+/// (quick check for stylesheet retention) and layered `keyframes_raw` entries (Round 67 X3055-X3073,
+/// Round 69 X3845 `@keyframes none`, X3870 signed `calc()`, X3884 `@layer`, X3891 `var()` in keyframes).
+#[allow(clippy::too_many_arguments)]
 fn collect_hiding_keyframes(
     css: &str,
     has_any_container: bool,
     allow_import: bool,
+    current_layer: Option<&str>,
+    layer_names: &mut Vec<String>,
+    source_counter: &mut usize,
     out: &mut HashSet<String>,
-    keyframes_out: &mut HashMap<String, Vec<CssKeyframeStop>>,
+    keyframes_raw: &mut Vec<(String, usize, usize, Vec<CssKeyframeStop>)>,
     depth: usize,
 ) {
     if depth > 6 {
@@ -11595,14 +11910,56 @@ fn collect_hiding_keyframes(
         if b[i] == b';' {
             let stmt = css[start..i].trim();
             let stmt_low = stmt.to_ascii_lowercase();
-            if stmt_low.starts_with("@charset") || stmt_low.starts_with("@layer ") {
+            if stmt_low.starts_with("@charset") {
                 // Valid before `@import` per CSS Cascade 5
+            } else if stmt_low.starts_with("@layer ") {
+                let names_part = stmt["@layer".len()..].trim();
+                for nm in names_part.split(',') {
+                    let nmt = nm.trim();
+                    if !nmt.is_empty() {
+                        let full = match current_layer {
+                            Some(p) => format!("{p}.{nmt}"),
+                            None => nmt.to_owned(),
+                        };
+                        register_layer_name(layer_names, &full);
+                    }
+                }
             } else if stmt_low.starts_with("@import") {
                 if !saw_non_import_rule {
-                    if let Some((imported, media_ok)) = extract_css_import_data_uri(stmt) {
+                    if let Some((imported, media_ok, imp_layer)) = extract_css_import_data_uri_ex(stmt) {
                         if media_ok {
+                            let resolved_layer = match imp_layer {
+                                None => current_layer.map(str::to_owned),
+                                Some(ref s) if s.is_empty() => {
+                                    let seg = format!("__anon_{}", layer_names.len());
+                                    let anon = match current_layer {
+                                        Some(p) => format!("{p}.{seg}"),
+                                        None => seg,
+                                    };
+                                    register_layer_name(layer_names, &anon);
+                                    Some(anon)
+                                }
+                                Some(ref ln) => {
+                                    let full = match current_layer {
+                                        Some(p) => format!("{p}.{ln}"),
+                                        None => ln.clone(),
+                                    };
+                                    register_layer_name(layer_names, &full);
+                                    Some(full)
+                                }
+                            };
                             let clean = strip_css_comments(&imported);
-                            collect_hiding_keyframes(&clean, has_any_container, true, out, keyframes_out, depth + 1);
+                            collect_hiding_keyframes(
+                                &clean,
+                                has_any_container,
+                                true,
+                                resolved_layer.as_deref(),
+                                layer_names,
+                                source_counter,
+                                out,
+                                keyframes_raw,
+                                depth + 1,
+                            );
                         }
                     }
                 }
@@ -11621,6 +11978,19 @@ fn collect_hiding_keyframes(
         }
         if prel_low.starts_with("@keyframes") || prel_low.starts_with("@-webkit-keyframes") {
             if let Some(name) = prelude.split_whitespace().nth(1) {
+                let is_quoted = (name.starts_with('"') && name.ends_with('"') && name.len() >= 2)
+                    || (name.starts_with('\'') && name.ends_with('\'') && name.len() >= 2);
+                // CSS Animations 1 §3 (Round 69 X3845 / 10818-10820): unquoted `none` and CSS-wide keywords
+                // are forbidden as `@keyframes` names (only quoted `"none"` / `"None"` are valid).
+                if !is_quoted
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                    )
+                {
+                    i = close.saturating_add(1);
+                    continue;
+                }
                 // CSS Animations 1: `@keyframes` name is case-sensitive (`Hh` != `hh`, Round 68 X3429 / 10658-10660).
                 let name_clean = unescape_css_ident(name.trim_matches(|c| c == '"' || c == '\''));
                 let mut stops: Vec<CssKeyframeStop> = Vec::new();
@@ -11636,6 +12006,9 @@ fn collect_hiding_keyframes(
                         // CSS Animations 1 §3: `!important` declarations inside `@keyframes` MUST be ignored (Round 68 X3427 / 10656-10657).
                         let mut filtered_decls = String::with_capacity(step_decls.len());
                         let mut stop_timing: Option<CssTimingFn> = None;
+                        let mut signed_fs_px: Option<f64> = None;
+                        let mut raw_decls_all: Vec<(String, String)> = Vec::new();
+                        let mut stop_has_var = false;
                         for d in parse_css_declarations_list(step_decls) {
                             if d.important {
                                 continue;
@@ -11649,12 +12022,32 @@ fn collect_hiding_keyframes(
                                     stop_timing = Some(tf);
                                 }
                             }
+                            if d.prop.starts_with("--") || has_css_value_func(&d.val) {
+                                if d.prop.starts_with("--") || d.val.to_ascii_lowercase().contains("var(") {
+                                    stop_has_var = true;
+                                }
+                            }
+                            // Preserve signed `calc(-16px)` for `animation-composition: add|accumulate` (Round 69 X3870 / 10828-10832).
+                            if d.prop == "font-size" && d.val.contains('(') && !d.val.to_ascii_lowercase().contains("var(") {
+                                if let CssMathEval::Value(px, (1, 0)) =
+                                    eval_css_query_math_ctx(&d.val, true, 800.0, 600.0, Some((16.0, 16.0)), 0)
+                                {
+                                    if px.is_finite() {
+                                        signed_fs_px = Some(px);
+                                    }
+                                }
+                            }
+                            raw_decls_all.push((d.prop.clone(), d.val.clone()));
                             filtered_decls.push_str(&d.prop);
                             filtered_decls.push(':');
                             filtered_decls.push_str(&d.val);
                             filtered_decls.push(';');
                         }
-                        let (ev, svd) = eval_style_closed_grammar(&filtered_decls);
+                        let (ev, svd) = if stop_has_var {
+                            (CssElementEval::default(), false)
+                        } else {
+                            eval_style_closed_grammar(&filtered_decls)
+                        };
                         let disp_opt = if ev.display_none && ev.has_style_display {
                             Some(true)
                         } else if svd {
@@ -11662,7 +12055,9 @@ fn collect_hiding_keyframes(
                         } else {
                             None
                         };
-                        let fs_opt = if ev.has_style_fs {
+                        let fs_opt = if let Some(spx) = signed_fs_px {
+                            Some(spx)
+                        } else if ev.has_style_fs {
                             match &ev.fs {
                                 CssFontSizeSpec::AbsolutePx(px) => Some(*px),
                                 CssFontSizeSpec::Rem(r) | CssFontSizeSpec::Em(r) => Some(16.0 * r),
@@ -11674,16 +12069,20 @@ fn collect_hiding_keyframes(
                         } else {
                             None
                         };
-                        let other_hides = ev.content_visibility_hidden
-                            || ev.style_color_transparent == Some(true)
-                            || ev.transform_hides_alone
-                            || (ev.display_none && !ev.has_style_display && ev.opacity_val.is_none());
+                        let other_hides = !stop_has_var
+                            && (ev.content_visibility_hidden
+                                || ev.style_color_transparent == Some(true)
+                                || ev.transform_hides_alone
+                                || (ev.display_none && !ev.has_style_display && ev.opacity_val.is_none()));
                         if ev.hides_self()
                             || ev.content_visibility_hidden
                             || ev.style_color_transparent == Some(true)
+                            || stop_has_var
+                            || signed_fs_px.is_some_and(|px| px <= 0.0)
                         {
                             any_hiding = true;
                         }
+                        let stop_raw_decls = if stop_has_var { raw_decls_all } else { Vec::new() };
                         for tok in sel_raw.split(',') {
                             let tl = tok.trim().to_ascii_lowercase();
                             let off_opt = if tl == "from" {
@@ -11710,6 +12109,9 @@ fn collect_hiding_keyframes(
                                     if ev.opacity_val.is_some() { existing.opacity = ev.opacity_val; }
                                     if other_hides { existing.other_hides = true; }
                                     if stop_timing.is_some() { existing.timing = stop_timing; }
+                                    if !stop_raw_decls.is_empty() {
+                                        existing.raw_decls.extend(stop_raw_decls.clone());
+                                    }
                                 } else {
                                     stops.push(CssKeyframeStop {
                                         offset: off,
@@ -11719,6 +12121,7 @@ fn collect_hiding_keyframes(
                                         opacity: ev.opacity_val,
                                         other_hides,
                                         timing: stop_timing,
+                                        raw_decls: stop_raw_decls.clone(),
                                     });
                                 }
                             }
@@ -11730,29 +12133,53 @@ fn collect_hiding_keyframes(
                 }
                 stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
                 if !stops.is_empty() {
-                    keyframes_out.insert(name_clean.clone(), stops);
+                    let layer_order = match current_layer {
+                        Some(ln) => register_layer_name(layer_names, ln),
+                        None => usize::MAX,
+                    };
+                    *source_counter += 1;
+                    keyframes_raw.push((name_clean.clone(), layer_order, *source_counter, stops));
                 }
                 if any_hiding {
-                    out.insert(name_clean);
+                    out.insert(name_clean.to_ascii_lowercase());
                 }
             }
         } else if prel_low.starts_with("@media") {
             let mq = prelude["@media".len()..].trim();
             if eval_media_query_list(mq) {
-                collect_hiding_keyframes(body, has_any_container, false, out, keyframes_out, depth + 1);
+                collect_hiding_keyframes(body, has_any_container, false, current_layer, layer_names, source_counter, out, keyframes_raw, depth + 1);
             }
         } else if prel_low.starts_with("@supports") {
             let sc = prelude["@supports".len()..].trim();
             if eval_supports_condition(sc) {
-                collect_hiding_keyframes(body, has_any_container, false, out, keyframes_out, depth + 1);
+                collect_hiding_keyframes(body, has_any_container, false, current_layer, layer_names, source_counter, out, keyframes_raw, depth + 1);
             }
         } else if prel_low.starts_with("@container") {
             let (cq, ok) = parse_container_query(prelude);
             if ok && (cq.size_axis_needed == 0 || has_any_container) {
-                collect_hiding_keyframes(body, has_any_container, false, out, keyframes_out, depth + 1);
+                collect_hiding_keyframes(body, has_any_container, false, current_layer, layer_names, source_counter, out, keyframes_raw, depth + 1);
             }
-        } else if prel_low.starts_with("@layer") || prel_low.starts_with("@scope") {
-            collect_hiding_keyframes(body, has_any_container, false, out, keyframes_out, depth + 1);
+        } else if prel_low.starts_with("@layer") {
+            let raw_name = prelude["@layer".len()..].trim();
+            let full_layer = if raw_name.is_empty() {
+                let seg = format!("__anon_{}", layer_names.len());
+                let anon = match current_layer {
+                    Some(p) => format!("{p}.{seg}"),
+                    None => seg,
+                };
+                register_layer_name(layer_names, &anon);
+                anon
+            } else {
+                let full = match current_layer {
+                    Some(p) => format!("{p}.{raw_name}"),
+                    None => raw_name.to_owned(),
+                };
+                register_layer_name(layer_names, &full);
+                full
+            };
+            collect_hiding_keyframes(body, has_any_container, false, Some(&full_layer), layer_names, source_counter, out, keyframes_raw, depth + 1);
+        } else if prel_low.starts_with("@scope") {
+            collect_hiding_keyframes(body, has_any_container, false, current_layer, layer_names, source_counter, out, keyframes_raw, depth + 1);
         }
         i = close.saturating_add(1);
     }
@@ -12411,9 +12838,26 @@ fn flush_parsed_rule_decls(
         };
         *source_counter += 1;
         let src_ord = *source_counter;
-        let parts = parse_compound_selector_chain(sel_raw);
+        let mut parts = parse_compound_selector_chain(sel_raw);
         let spec = compute_chain_specificity(&parts);
         if !parts.is_empty() && is_selector_chain_valid(&parts) && out_rules.len() < 2048 {
+            // Detect trailing `::first-line` or legacy `:first-line` (case-insensitive, Round 69 X3933-X3944 / 10863-10876)
+            // and strip it from the last compound selector so normal element matching & indexing apply.
+            let mut is_first_line = false;
+            if let Some((_, last_sel)) = parts.last_mut() {
+                let low_last = last_sel.to_ascii_lowercase();
+                if let Some(stem) = low_last
+                    .strip_suffix("::first-line")
+                    .or_else(|| low_last.strip_suffix(":first-line"))
+                {
+                    let keep_len = stem.len();
+                    last_sel.truncate(keep_len);
+                    if last_sel.is_empty() {
+                        last_sel.push('*');
+                    }
+                    is_first_line = true;
+                }
+            }
             out_rules.push(CssStyleRule {
                 parts,
                 namespaces: namespaces.cloned(),
@@ -12427,6 +12871,7 @@ fn flush_parsed_rule_decls(
                 is_hiding_rule,
                 part_origin: 0,
                 is_starting_style: false,
+                is_first_line,
             });
         }
     }
@@ -13513,6 +13958,17 @@ fn is_selector_chain_valid_inner(
                     }
                 }
                 match pname.as_str() {
+                    "state" => {
+                        // CSS Custom State Pseudo-Class `:state(<ident>)` (Round 69 X3560 / 10683-10687):
+                        // requires a single valid `<ident-token>` (empty `:state()`, multi-token `:state(a b)`,
+                        // or leading-digit `:state(1a)` makes the selector invalid!).
+                        let Some(a) = arg.map(str::trim).filter(|x| !x.is_empty()) else {
+                            return false;
+                        };
+                        if a.split_whitespace().count() != 1 || !is_valid_css_ident_token(a) {
+                            return false;
+                        }
+                    }
                     "nth-child" | "nth-last-child" => {
                         // CSS Selectors 4 (X1152): validate `An+B [of <selector-list>]` — trailing `of` with empty list is invalid!
                         let Some(a) = arg.map(str::trim).filter(|x| !x.is_empty()) else {
@@ -15124,7 +15580,10 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "optional" => {
-                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea")
+                    // HTML Living Standard / Chrome 159 (Round 69 X3571 / 10688-10697):
+                    // `<button>` (in addition to `<input>`, `<select>`, `<textarea>`) matches `:optional` in Chrome 159,
+                    // while `<output>`, `<object>`, `<fieldset>` do not (and `<button>` never matches `:required`).
+                    if !matches!(elem.tag_low.as_str(), "input" | "select" | "textarea" | "button")
                         || elem.attrs.iter().any(|(k, _)| k == "required")
                     {
                         return false;
@@ -15138,10 +15597,13 @@ fn matches_compound_selector_in_stack_ns(
                     }
                 }
                 "placeholder-shown" => {
-                    // WHATWG HTML §4.16.3 / Selectors 4 (Round 62 X2442, Round 67 X2899, Round 68 X3227/X3229):
+                    // WHATWG HTML §4.16.3 / Selectors 4 (Round 62 X2442, Round 67 X2899, Round 68 X3227/X3229,
+                    // Round 69 X3636-X3640 / 10718-10734):
                     // `<input>` (text/search/url/tel/email/password/number — AND any unknown `type` which defaults to `text`!)
-                    // or `<textarea>` with a `placeholder` attribute present (even empty `""`!) and empty sanitized value.
-                    // For `type="number"`, non-floating-point `value` sanitizes to empty string `""` (placeholder shown!).
+                    // or `<textarea>` with a `placeholder` attribute present (even empty `""`!) and empty sanitized value:
+                    // - `number`: strict WHATWG valid floating-point number (no leading `+`, no whitespace, no trailing `.`, no `Infinity`/`0x`).
+                    // - `email` | `url`: strips CR/LF AND leading/trailing ASCII whitespace (` `, `\t`, `\n`, `\r`, `\f`).
+                    // - `text` | `search` | `tel` | `password` | unknown: strips CR (`\r`) and LF (`\n`) only (spaces remain!).
                     let has_ph = elem_attr_val(elem, "placeholder").is_some();
                     let matches_ph = if !has_ph {
                         false
@@ -15172,9 +15634,57 @@ fn matches_compound_selector_in_stack_ns(
                         } else {
                             let val_raw = elem_attr_val(elem, "value").unwrap_or("");
                             if ty == "number" {
-                                val_raw.trim().parse::<f64>().ok().filter(|v| v.is_finite()).is_none()
+                                // WHATWG valid floating-point number: `^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`
+                                let is_valid_html_float = {
+                                    let b = val_raw.as_bytes();
+                                    let mut k = 0usize;
+                                    if k < b.len() && b[k] == b'-' {
+                                        k += 1;
+                                    }
+                                    let int_start = k;
+                                    while k < b.len() && b[k].is_ascii_digit() {
+                                        k += 1;
+                                    }
+                                    let has_int = k > int_start;
+                                    let mut ok = true;
+                                    let mut has_frac = false;
+                                    if k < b.len() && b[k] == b'.' {
+                                        k += 1;
+                                        let f_start = k;
+                                        while k < b.len() && b[k].is_ascii_digit() {
+                                            k += 1;
+                                        }
+                                        has_frac = k > f_start;
+                                        if !has_frac {
+                                            ok = false;
+                                        }
+                                    }
+                                    if !has_int && !has_frac {
+                                        ok = false;
+                                    }
+                                    if ok && k < b.len() && (b[k] == b'e' || b[k] == b'E') {
+                                        k += 1;
+                                        if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
+                                            k += 1;
+                                        }
+                                        let e_start = k;
+                                        while k < b.len() && b[k].is_ascii_digit() {
+                                            k += 1;
+                                        }
+                                        if k == e_start {
+                                            ok = false;
+                                        }
+                                    }
+                                    ok && k == b.len()
+                                        && val_raw.parse::<f64>().ok().is_some_and(|v| v.is_finite())
+                                };
+                                !is_valid_html_float
+                            } else if matches!(ty.as_str(), "email" | "url") {
+                                val_raw
+                                    .bytes()
+                                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
                             } else {
-                                val_raw.is_empty()
+                                val_raw.bytes().all(|b| b == b'\r' || b == b'\n')
                             }
                         }
                     } else {
@@ -15958,9 +16468,101 @@ struct SvgDocIndex {
     /// Deferred `<animateMotion><mpath href="#ref_id"/></animateMotion>` targets resolved once DOM walk completes:
     /// `(target_elem_ptr, target_href_id, mpath_ref_id, path_frac, rotate_mode)`.
     svg_pending_mpaths: Vec<(Option<usize>, Option<String>, String, f64, u8)>,
-    /// Indexed SMIL element active timing `(begin_secs, active_end_secs_opt)` keyed by element `id="..."`
-    /// for syncbase timing `begin="id.begin+0.1s"` / `begin="id.end"` (Round 68 X3373 / 10634-10636).
-    svg_smil_timing_by_id: HashMap<String, (f64, Option<f64>)>,
+    /// Indexed SMIL element active timing `(begin_secs, dur_secs_opt, repeat_count_opt, active_end_secs_opt)` keyed by element `id="..."`
+    /// for syncbase timing `begin="id.begin+0.1s"` / `begin="id.end"` / `begin="id.repeat(n)"` (Round 68-69 X3373, X3785 / 10777-10780).
+    svg_smil_timing_by_id: HashMap<String, (f64, Option<f64>, Option<f64>, Option<f64>)>,
+    /// Collected SMIL animation elements `(node, parent_elem_ptr)` processed in 2 passes so forward syncbase refs resolve!
+    svg_smil_nodes: Vec<(Handle, Option<usize>)>,
+}
+
+/// Validates SMIL `keyTimes` per SMIL Animation spec (Round 69 X3777-X3779 / 10769-10776) and maps
+/// normalized time progress `frac` in `[0, 1]` to `(seg_a, seg_b, local_t)` for an `n_values`-item list.
+/// Returns `None` iff `keyTimes` is explicitly provided and INVALID (causing Chrome to ignore the animation).
+fn eval_smil_key_times_segment(
+    frac: f64,
+    n_values: usize,
+    key_times_attr: Option<&str>,
+    calc_mode: Option<&str>,
+) -> Option<(usize, usize, f64)> {
+    if n_values == 0 {
+        return None;
+    }
+    let is_discrete = calc_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("discrete"));
+    let f = frac.clamp(0.0, 1.0);
+    if let Some(ks) = key_times_attr.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut kts: Vec<f64> = Vec::new();
+        for tok in ks.split(';') {
+            let tt = tok.trim();
+            if tt.is_empty() {
+                return None;
+            }
+            let v = tt.parse::<f64>().ok().filter(|x| x.is_finite())?;
+            if !(0.0..=1.0).contains(&v) {
+                return None;
+            }
+            if let Some(&prev) = kts.last() {
+                if v < prev - 1e-12 {
+                    return None;
+                }
+            }
+            kts.push(v);
+        }
+        if kts.len() != n_values {
+            return None;
+        }
+        if kts[0].abs() > 1e-9 {
+            return None;
+        }
+        if !is_discrete && n_values >= 2 && (kts[n_values - 1] - 1.0).abs() > 1e-9 {
+            return None;
+        }
+        if n_values == 1 {
+            return Some((0, 0, 0.0));
+        }
+        if is_discrete {
+            let mut chosen = 0usize;
+            for (idx, &kt) in kts.iter().enumerate() {
+                if f + 1e-12 >= kt {
+                    chosen = idx;
+                }
+            }
+            return Some((chosen, chosen, 0.0));
+        }
+        if f >= 1.0 - 1e-12 {
+            return Some((n_values - 1, n_values - 1, 0.0));
+        }
+        for i in 0..n_values - 1 {
+            if f >= kts[i] - 1e-12 && f <= kts[i + 1] + 1e-12 {
+                let span = kts[i + 1] - kts[i];
+                let t = if span > 1e-12 { ((f - kts[i]) / span).clamp(0.0, 1.0) } else { 1.0 };
+                return Some((i, i + 1, t));
+            }
+        }
+        return Some((n_values - 1, n_values - 1, 0.0));
+    }
+    if n_values == 1 {
+        return Some((0, 0, 0.0));
+    }
+    if is_discrete {
+        let idx = ((f * n_values as f64).floor() as usize).min(n_values - 1);
+        return Some((idx, idx, 0.0));
+    }
+    if f >= 1.0 {
+        return Some((n_values - 1, n_values - 1, 0.0));
+    }
+    let scaled = f * (n_values - 1) as f64;
+    let seg = (scaled.floor() as usize).min(n_values - 2);
+    Some((seg, seg + 1, scaled - seg as f64))
+}
+
+/// Parses the FIRST coordinate from an SVG `<length-list>` attribute (`x="900 901"`, `x="0 14 28"`,
+/// Round 69 X3744 / 10752-10755) resolving `%` against `ref_span`.
+fn parse_svg_coord_list_first_px(raw: &str, ref_span: f64) -> Option<f64> {
+    let dec = decode_html_entities(raw);
+    let first = dec
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .find(|t| !t.is_empty())?;
+    parse_svg_length_or_pct_px(first, ref_span)
 }
 
 /// Evaluates SMIL `keyPoints` / `keyTimes` / `calcMode` on `<animateMotion>` to map normalized
@@ -16404,406 +17006,14 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
             // - `end` / `dur`: if active interval ends at `<= T_OBS` without `fill="freeze"` (or
             //   `repeatCount="indefinite"`), the animation reverts and is skipped.
             // - Multi-item `values` / `from`+`to` / `by` / `path` evaluate at `T_OBS`.
+            // Collect SMIL elements (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`)
+            // and process them in 2 passes after DOM collection so forward syncbase references
+            // (`<set begin="c.repeat(1)"/><animate id="c" .../>`, Round 69 X3785 / 10777-10780) resolve cleanly!
             if matches!(
                 local_low.as_str(),
                 "set" | "animate" | "animatetransform" | "animatemotion"
             ) {
-                const T_OBS: f64 = 1.5;
-                let parse_smil_begin_item = |tok: &str| -> Option<f64> {
-                    let s = tok.trim();
-                    if let Some(t) = parse_smil_clock_secs(s) {
-                        return Some(t);
-                    }
-                    // Syncbase timing: `id.begin[+/-offset]` or `id.end[+/-offset]` (Round 68 X3373 / 10634-10636).
-                    if let Some(dot) = s.find('.') {
-                        let ref_id = s[..dot].trim();
-                        let rest = s[dot + 1..].trim();
-                        let (is_end, tail) = if let Some(t) = rest.strip_prefix("end") {
-                            (true, t.trim())
-                        } else if let Some(t) = rest.strip_prefix("begin") {
-                            (false, t.trim())
-                        } else {
-                            return None;
-                        };
-                        let off = if tail.is_empty() {
-                            0.0
-                        } else if tail.starts_with('+') || tail.starts_with('-') {
-                            parse_smil_clock_secs(tail)?
-                        } else {
-                            return None;
-                        };
-                        let (rb, re_opt) = idx.svg_smil_timing_by_id.get(ref_id).copied()?;
-                        let base_t = if is_end { re_opt? } else { rb };
-                        return Some(base_t + off);
-                    }
-                    None
-                };
-                let begin_t_opt: Option<f64> = match dom_attr_value(&attrs_ref, "begin")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    None => Some(0.0),
-                    Some(b_str) => b_str
-                        .split(';')
-                        .filter_map(parse_smil_begin_item)
-                        .reduce(f64::min),
-                };
-                if let Some(begin_t) = begin_t_opt {
-                    let is_frozen = dom_attr_value(&attrs_ref, "fill")
-                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"));
-                    let rep_attr = dom_attr_value(&attrs_ref, "repeatCount").map(str::trim);
-                    let rep_dur_attr = dom_attr_value(&attrs_ref, "repeatDur")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let is_indef_repeat = rep_attr
-                        .is_some_and(|r| r.eq_ignore_ascii_case("indefinite"))
-                        || rep_dur_attr.is_some_and(|r| r.eq_ignore_ascii_case("indefinite"));
-                    let rep_dur_secs: Option<f64> = rep_dur_attr
-                        .filter(|r| !r.eq_ignore_ascii_case("indefinite"))
-                        .and_then(|r| parse_smil_clock_secs(r).filter(|&v| v > 0.0));
-                    let max_secs: Option<f64> = dom_attr_value(&attrs_ref, "max")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("media"))
-                        .and_then(|m| parse_smil_clock_secs(m).filter(|&v| v > 0.0));
-                    let end_attr_secs: Option<f64> = dom_attr_value(&attrs_ref, "end")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .and_then(|e_str| {
-                            e_str
-                                .split(';')
-                                .filter_map(parse_smil_begin_item)
-                                .reduce(f64::min)
-                        });
-                    let dur_raw = dom_attr_value(&attrs_ref, "dur")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let dur_secs: Option<f64> = match dur_raw {
-                        None => None,
-                        Some(d) if d.eq_ignore_ascii_case("indefinite") => None,
-                        Some(d) => parse_smil_clock_secs(d).filter(|&v| v >= 0.0),
-                    };
-                    let dur_invalid = dur_raw.is_some_and(|d| {
-                        !d.eq_ignore_ascii_case("indefinite") && dur_secs.is_none()
-                    });
-                    // Compute effective active end (respecting `dur`, `repeatCount`, `repeatDur`, `max`, `end`)
-                    let mut active_end: Option<f64> = if is_indef_repeat {
-                        None
-                    } else if let Some(rd) = rep_dur_secs {
-                        Some(begin_t + rd)
-                    } else {
-                        dur_secs.map(|dt| {
-                            let mult = rep_attr
-                                .and_then(|r| r.parse::<f64>().ok())
-                                .filter(|&v| v.is_finite() && v > 0.0)
-                                .unwrap_or(1.0);
-                            begin_t + dt * mult
-                        })
-                    };
-                    if let Some(mx) = max_secs {
-                        let mx_end = begin_t + mx;
-                        active_end = Some(match active_end {
-                            Some(ae) => ae.min(mx_end),
-                            None => mx_end,
-                        });
-                    }
-                    if let Some(et) = end_attr_secs {
-                        active_end = Some(match active_end {
-                            Some(ae) => ae.min(et),
-                            None => et,
-                        });
-                    }
-                    if let Some(smil_id) = dom_attr_value(&attrs_ref, "id").map(str::trim).filter(|s| !s.is_empty()) {
-                        idx.svg_smil_timing_by_id
-                            .insert(smil_id.to_owned(), (begin_t, active_end));
-                    }
-                    let end_reverts = !is_frozen && active_end.is_some_and(|ae| ae <= T_OBS);
-                    if begin_t <= T_OBS && !dur_invalid && !end_reverts {
-                        let frac_opt: Option<f64> = dur_secs.map(|dt| {
-                            if dt <= 0.0 {
-                                return 1.0;
-                            }
-                            let elapsed = (T_OBS - begin_t).max(0.0);
-                            if is_indef_repeat || rep_dur_secs.is_some() {
-                                (elapsed % dt) / dt
-                            } else {
-                                (elapsed / dt).min(1.0)
-                            }
-                        });
-                        let emit_smil = |idx: &mut SvgDocIndex, key: String, val: String| {
-                            let href_id = dom_attr_value(&attrs_ref, "href")
-                                .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
-                                .and_then(|h| h.trim().strip_prefix('#'))
-                                .filter(|id| !id.is_empty());
-                            if let Some(tid) = href_id {
-                                idx.svg_smil_by_id
-                                    .entry(tid.to_owned())
-                                    .or_default()
-                                    .push((key, val));
-                                idx.has_svg_smil = true;
-                            } else if let Some(pp) = parent_elem_ptr {
-                                idx.svg_smil_by_ptr
-                                    .entry(pp)
-                                    .or_default()
-                                    .push((key, val));
-                                idx.has_svg_smil = true;
-                            }
-                        };
-                        if local_low == "animatetransform" {
-                            let attr_name = dom_attr_value(&attrs_ref, "attributeName")
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .unwrap_or_default();
-                            if attr_name == "transform" {
-                                let tr_type = dom_attr_value(&attrs_ref, "type")
-                                    .map(|s| s.trim().to_ascii_lowercase())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "translate".to_owned());
-                                let is_sum = dom_attr_value(&attrs_ref, "additive")
-                                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("sum"));
-                                let from_v = dom_attr_value(&attrs_ref, "from")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-                                let to_v = dom_attr_value(&attrs_ref, "to")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-                                let by_v = dom_attr_value(&attrs_ref, "by")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-                                let active_args: Option<(String, bool)> = if let Some(vs) =
-                                    dom_attr_value(&attrs_ref, "values")
-                                {
-                                    let items: Vec<&str> = vs
-                                        .split(';')
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
-                                    if items.is_empty() {
-                                        None
-                                    } else if items.len() == 1 {
-                                        Some((items[0].to_owned(), is_sum))
-                                    } else if let Some(frac) = frac_opt {
-                                        if frac >= 1.0 {
-                                            Some((items[items.len() - 1].to_owned(), is_sum))
-                                        } else {
-                                            let scaled = frac * (items.len() - 1) as f64;
-                                            let seg = (scaled.floor() as usize).min(items.len() - 2);
-                                            let t = scaled - seg as f64;
-                                            Some((
-                                                interp_smil_num_list(items[seg], items[seg + 1], t),
-                                                is_sum,
-                                            ))
-                                        }
-                                    } else {
-                                        Some((items[0].to_owned(), is_sum))
-                                    }
-                                } else if let Some(tv) = to_v {
-                                    let val_s = match (from_v, frac_opt) {
-                                        (Some(fv), None) => fv.to_owned(),
-                                        (Some(fv), Some(frac)) if frac < 1.0 => {
-                                            interp_smil_num_list(fv, tv, frac)
-                                        }
-                                        _ => tv.to_owned(),
-                                    };
-                                    Some((val_s, is_sum))
-                                } else if let Some(bv) = by_v {
-                                    let frac = frac_opt.unwrap_or(0.0);
-                                    let scaled = scale_smil_num_list(bv, frac);
-                                    Some((scaled, true))
-                                } else {
-                                    None
-                                };
-                                if let Some((args_s, additive_flag)) = active_args {
-                                    let fn_str = format!("{tr_type}({args_s})");
-                                    let key = if additive_flag {
-                                        "__tr_add".to_owned()
-                                    } else {
-                                        "transform".to_owned()
-                                    };
-                                    emit_smil(idx, key, fn_str);
-                                }
-                            }
-                        } else if local_low == "animatemotion" {
-                            let raw_frac = frac_opt.unwrap_or(0.0);
-                            let frac = eval_smil_key_points(
-                                raw_frac,
-                                dom_attr_value(&attrs_ref, "keyPoints"),
-                                dom_attr_value(&attrs_ref, "keyTimes"),
-                                dom_attr_value(&attrs_ref, "calcMode"),
-                            );
-                            // Check child `<mpath href="#id"/>` (takes precedence over `path` per SVG SMIL spec, Round 67 X2999)
-                            let mut mpath_ref: Option<String> = None;
-                            for ch in node.children.borrow().iter() {
-                                if let NodeData::Element {
-                                    name: cn,
-                                    attrs: ca,
-                                    ..
-                                } = &ch.data
-                                {
-                                    if str::eq_ignore_ascii_case(&cn.local, "mpath") {
-                                        let ca_ref = ca.borrow();
-                                        if let Some(id_s) = dom_attr_value(&ca_ref, "href")
-                                            .or_else(|| dom_attr_value(&ca_ref, "xlink:href"))
-                                            .and_then(|h| h.trim().strip_prefix('#'))
-                                            .filter(|id| !id.is_empty())
-                                        {
-                                            mpath_ref = Some(id_s.to_owned());
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            let rotate_mode: u8 = match dom_attr_value(&attrs_ref, "rotate")
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .as_deref()
-                            {
-                                Some("auto") => 1,
-                                Some("auto-reverse") => 2,
-                                _ => 0,
-                            };
-                            if let Some(mp_id) = mpath_ref {
-                                let target_href = dom_attr_value(&attrs_ref, "href")
-                                    .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
-                                    .and_then(|h| h.trim().strip_prefix('#'))
-                                    .filter(|id| !id.is_empty())
-                                    .map(str::to_owned);
-                                idx.svg_pending_mpaths.push((
-                                    parent_elem_ptr,
-                                    target_href,
-                                    mp_id,
-                                    frac,
-                                    rotate_mode,
-                                ));
-                            } else {
-                                let xy_ang_opt: Option<(f64, f64, f64)> = if let Some(p_d) =
-                                    dom_attr_value(&attrs_ref, "path")
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                {
-                                    parse_svg_motion_path_at_with_angle(p_d, frac)
-                                } else if let Some(vs) = dom_attr_value(&attrs_ref, "values") {
-                                    let pts: Vec<(f64, f64)> = vs
-                                        .split(';')
-                                        .filter_map(parse_smil_xy_pair)
-                                        .collect();
-                                    if pts.is_empty() {
-                                        None
-                                    } else if pts.len() == 1 || frac <= 0.0 {
-                                        let ang = if pts.len() >= 2 {
-                                            (pts[1].1 - pts[0].1).atan2(pts[1].0 - pts[0].0)
-                                        } else {
-                                            0.0
-                                        };
-                                        Some((pts[0].0, pts[0].1, ang))
-                                    } else if frac >= 1.0 {
-                                        let last = pts[pts.len() - 1];
-                                        let prev = pts[pts.len() - 2];
-                                        Some((last.0, last.1, (last.1 - prev.1).atan2(last.0 - prev.0)))
-                                    } else {
-                                        let scaled = frac * (pts.len() - 1) as f64;
-                                        let seg = (scaled.floor() as usize).min(pts.len() - 2);
-                                        let t = scaled - seg as f64;
-                                        let (x0, y0) = pts[seg];
-                                        let (x1, y1) = pts[seg + 1];
-                                        Some((
-                                            x0 + (x1 - x0) * t,
-                                            y0 + (y1 - y0) * t,
-                                            (y1 - y0).atan2(x1 - x0),
-                                        ))
-                                    }
-                                } else if let Some(to_xy) = dom_attr_value(&attrs_ref, "to")
-                                    .and_then(parse_smil_xy_pair)
-                                {
-                                    let from_xy = dom_attr_value(&attrs_ref, "from")
-                                        .and_then(parse_smil_xy_pair)
-                                        .unwrap_or((0.0, 0.0));
-                                    Some((
-                                        from_xy.0 + (to_xy.0 - from_xy.0) * frac,
-                                        from_xy.1 + (to_xy.1 - from_xy.1) * frac,
-                                        (to_xy.1 - from_xy.1).atan2(to_xy.0 - from_xy.0),
-                                    ))
-                                } else if let Some(by_xy) = dom_attr_value(&attrs_ref, "by")
-                                    .and_then(parse_smil_xy_pair)
-                                {
-                                    Some((
-                                        by_xy.0 * frac,
-                                        by_xy.1 * frac,
-                                        by_xy.1.atan2(by_xy.0),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if let Some((tx, ty, ang_rad)) = xy_ang_opt {
-                                    if tx.is_finite() && ty.is_finite() {
-                                        let rot_rad = match rotate_mode {
-                                            1 => ang_rad,
-                                            2 => ang_rad + core::f64::consts::PI,
-                                            _ => 0.0,
-                                        };
-                                        emit_smil(idx, "__motion".to_owned(), format!("{tx} {ty} {rot_rad}"));
-                                    }
-                                }
-                            }
-                        } else if let Some(attr_name_raw) =
-                            dom_attr_value(&attrs_ref, "attributeName")
-                        {
-                            let attr_name = attr_name_raw.trim().to_ascii_lowercase();
-                            // SVG 1.1/2 (Round 66 X2856 / Round 67 X3003 / probe67b 10542-10544):
-                            // `transform` can ONLY be animated by `<animateTransform>`; `<animate>`
-                            // and `<set>` targeting `attributeName="transform"` are no-ops in Chrome.
-                            if attr_name != "transform" {
-                                // SMIL Animation (Round 68 X3375 vs 10637-10640):
-                                // `<animate>` with omitted/indefinite `dur` and ONLY `to` (no `from`, no `values`)
-                                // interpolates from base to `to` over `∞`, so progress at any finite `t` is `0` (no-op).
-                                let has_from = dom_attr_value(&attrs_ref, "from")
-                                    .map(str::trim)
-                                    .is_some_and(|s| !s.is_empty());
-                                let has_values = dom_attr_value(&attrs_ref, "values")
-                                    .map(str::trim)
-                                    .is_some_and(|s| !s.is_empty());
-                                let is_indef_to_only =
-                                    local_low == "animate" && dur_secs.is_none() && !has_from && !has_values;
-                                let final_val = if is_indef_to_only {
-                                    None
-                                } else {
-                                    dom_attr_value(&attrs_ref, "to")
-                                        .map(|s| s.trim().to_owned())
-                                        .filter(|s| !s.is_empty())
-                                        .or_else(|| {
-                                            dom_attr_value(&attrs_ref, "values").and_then(|vs| {
-                                                let items: Vec<&str> = vs
-                                                    .split(';')
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .collect();
-                                                if items.is_empty() {
-                                                    return None;
-                                                }
-                                                if local_low == "animate" && items.len() >= 2 {
-                                                    if let Some(dt) = dur_secs.filter(|&d| d > 0.0) {
-                                                        let frac = ((T_OBS - begin_t).max(0.0) / dt).min(1.0);
-                                                        let idx_i = ((frac * items.len() as f64).floor()
-                                                            as usize)
-                                                            .min(items.len() - 1);
-                                                        return Some(items[idx_i].to_owned());
-                                                    }
-                                                }
-                                                items.last().map(|s| (*s).to_owned())
-                                            })
-                                        })
-                                        .or_else(|| {
-                                            dom_attr_value(&attrs_ref, "by")
-                                                .map(|s| s.trim().to_owned())
-                                                .filter(|s| !s.is_empty())
-                                        })
-                                };
-                                if !attr_name.is_empty() {
-                                    if let Some(val) = final_val {
-                                        emit_smil(idx, attr_name, val);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                idx.svg_smil_nodes.push((node.clone(), parent_elem_ptr));
             }
             if let Some(id) = dom_attr_value(&attrs_ref, "id") {
                 let trimmed = id.trim();
@@ -16845,8 +17055,457 @@ fn collect_svg_and_raw_styles(node: &Handle, parent_elem_ptr: Option<usize>, idx
     }
 }
 
+fn process_svg_smil_nodes(idx: &mut SvgDocIndex) {
+    if idx.svg_smil_nodes.is_empty() {
+        return;
+    }
+    const T_OBS: f64 = 1.5;
+    let nodes = core::mem::take(&mut idx.svg_smil_nodes);
+    // Pass 1: index timing `(begin_t, dur_secs, repeat_count, active_end)` for all SMIL elements
+    // (2 iterations handle chained/forward syncbase references like `<set begin="c.repeat(1)"/><animate id="c"/>`).
+    for pass in 0..2 {
+        for (node, parent_elem_ptr) in &nodes {
+            let NodeData::Element { name, attrs, .. } = &node.data else {
+                continue;
+            };
+            let local_low = (&*name.local).to_ascii_lowercase();
+            let attrs_ref = attrs.borrow();
+            let parse_smil_begin_item = |tok: &str| -> Option<f64> {
+                let s = tok.trim();
+                if let Some(t) = parse_smil_clock_secs(s) {
+                    return Some(t);
+                }
+                // Syncbase timing: `id.begin[+/-off]`, `id.end[+/-off]`, `id.repeat(n)[+/-off]` (Round 68-69 X3373, X3785 / 10777-10780).
+                if let Some(dot) = s.find('.') {
+                    let ref_id = s[..dot].trim();
+                    let rest = s[dot + 1..].trim();
+                    let (rb, rdur_opt, rrep_opt, re_opt) = idx.svg_smil_timing_by_id.get(ref_id).copied()?;
+                    if let Some(after_rep) = rest.strip_prefix("repeat(") {
+                        let close_p = after_rep.find(')')?;
+                        let n_str = after_rep[..close_p].trim();
+                        let n: u64 = n_str.parse().ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        let tail = after_rep[close_p + 1..].trim();
+                        let off = if tail.is_empty() {
+                            0.0
+                        } else if tail.starts_with('+') || tail.starts_with('-') {
+                            parse_smil_clock_secs(tail)?
+                        } else {
+                            return None;
+                        };
+                        let dur = rdur_opt.filter(|&d| d > 0.0)?;
+                        let max_reps = rrep_opt.unwrap_or(1.0);
+                        if (n as f64) < max_reps - 1e-9 {
+                            return Some(rb + dur * (n as f64) + off);
+                        }
+                        return None;
+                    }
+                    let (is_end, tail) = if let Some(t) = rest.strip_prefix("end") {
+                        (true, t.trim())
+                    } else if let Some(t) = rest.strip_prefix("begin") {
+                        (false, t.trim())
+                    } else {
+                        return None;
+                    };
+                    let off = if tail.is_empty() {
+                        0.0
+                    } else if tail.starts_with('+') || tail.starts_with('-') {
+                        parse_smil_clock_secs(tail)?
+                    } else {
+                        return None;
+                    };
+                    let base_t = if is_end { re_opt? } else { rb };
+                    return Some(base_t + off);
+                }
+                None
+            };
+            let begin_t_opt: Option<f64> = match dom_attr_value(&attrs_ref, "begin")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => Some(0.0),
+                Some(b_str) => b_str
+                    .split(';')
+                    .filter_map(parse_smil_begin_item)
+                    .reduce(f64::min),
+            };
+            let Some(begin_t) = begin_t_opt else {
+                continue;
+            };
+            let is_frozen = dom_attr_value(&attrs_ref, "fill")
+                .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"));
+            let rep_attr = dom_attr_value(&attrs_ref, "repeatCount").map(str::trim);
+            let rep_dur_attr = dom_attr_value(&attrs_ref, "repeatDur")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_indef_repeat = rep_attr
+                .is_some_and(|r| r.eq_ignore_ascii_case("indefinite"))
+                || rep_dur_attr.is_some_and(|r| r.eq_ignore_ascii_case("indefinite"));
+            let rep_dur_secs: Option<f64> = rep_dur_attr
+                .filter(|r| !r.eq_ignore_ascii_case("indefinite"))
+                .and_then(|r| parse_smil_clock_secs(r).filter(|&v| v > 0.0));
+            let max_secs: Option<f64> = dom_attr_value(&attrs_ref, "max")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("media"))
+                .and_then(|m| parse_smil_clock_secs(m).filter(|&v| v > 0.0));
+            let end_attr_secs: Option<f64> = dom_attr_value(&attrs_ref, "end")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|e_str| {
+                    e_str
+                        .split(';')
+                        .filter_map(parse_smil_begin_item)
+                        .reduce(f64::min)
+                });
+            let dur_raw = dom_attr_value(&attrs_ref, "dur")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let dur_secs: Option<f64> = match dur_raw {
+                None => None,
+                Some(d) if d.eq_ignore_ascii_case("indefinite") => None,
+                Some(d) => parse_smil_clock_secs(d).filter(|&v| v >= 0.0),
+            };
+            let dur_invalid = dur_raw.is_some_and(|d| {
+                !d.eq_ignore_ascii_case("indefinite") && dur_secs.is_none()
+            });
+            let rep_count_eff: Option<f64> = if is_indef_repeat {
+                Some(f64::INFINITY)
+            } else if let (Some(rd), Some(dt)) = (rep_dur_secs, dur_secs.filter(|&d| d > 0.0)) {
+                Some(rd / dt)
+            } else {
+                rep_attr
+                    .and_then(|r| r.parse::<f64>().ok())
+                    .filter(|&v| v.is_finite() && v > 0.0)
+            };
+            let mut active_end: Option<f64> = if is_indef_repeat {
+                None
+            } else if let Some(rd) = rep_dur_secs {
+                Some(begin_t + rd)
+            } else {
+                dur_secs.map(|dt| begin_t + dt * rep_count_eff.unwrap_or(1.0))
+            };
+            if let Some(mx) = max_secs {
+                let mx_end = begin_t + mx;
+                active_end = Some(match active_end {
+                    Some(ae) => ae.min(mx_end),
+                    None => mx_end,
+                });
+            }
+            if let Some(et) = end_attr_secs {
+                active_end = Some(match active_end {
+                    Some(ae) => ae.min(et),
+                    None => et,
+                });
+            }
+            if let Some(smil_id) = dom_attr_value(&attrs_ref, "id").map(str::trim).filter(|s| !s.is_empty()) {
+                idx.svg_smil_timing_by_id
+                    .insert(smil_id.to_owned(), (begin_t, dur_secs, rep_count_eff, active_end));
+            }
+            if pass == 0 {
+                continue;
+            }
+            // SMIL 3.0 §5.4.5 (Round 69 X3766 / 10761-10768): intervals that end strictly BEFORE document load
+            // (`active_end < 0.0`) are discarded by Chrome even when `fill="freeze"` is set!
+            // (Intervals with `begin=0s, dur=0s, fill="freeze"` have `active_end == 0.0` and DO apply — probe68b 10640!)
+            let ended_before_doc = active_end.is_some_and(|ae| ae < 0.0);
+            let end_reverts = !is_frozen && active_end.is_some_and(|ae| ae <= T_OBS);
+            if begin_t <= T_OBS && !dur_invalid && !end_reverts && !ended_before_doc {
+                let frac_opt: Option<f64> = dur_secs.map(|dt| {
+                    if dt <= 0.0 {
+                        return 1.0;
+                    }
+                    let elapsed = (T_OBS - begin_t).max(0.0);
+                    if is_indef_repeat || rep_dur_secs.is_some() {
+                        (elapsed % dt) / dt
+                    } else {
+                        (elapsed / dt).min(1.0)
+                    }
+                });
+                let emit_smil = |idx: &mut SvgDocIndex, key: String, val: String| {
+                    let href_id = dom_attr_value(&attrs_ref, "href")
+                        .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
+                        .and_then(|h| h.trim().strip_prefix('#'))
+                        .filter(|id| !id.is_empty());
+                    if let Some(tid) = href_id {
+                        idx.svg_smil_by_id
+                            .entry(tid.to_owned())
+                            .or_default()
+                            .push((key, val));
+                        idx.has_svg_smil = true;
+                    } else if let Some(pp) = *parent_elem_ptr {
+                        idx.svg_smil_by_ptr
+                            .entry(pp)
+                            .or_default()
+                            .push((key, val));
+                        idx.has_svg_smil = true;
+                    }
+                };
+                if local_low == "animatetransform" {
+                    let attr_name = dom_attr_value(&attrs_ref, "attributeName")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if attr_name == "transform" {
+                        let tr_type = dom_attr_value(&attrs_ref, "type")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "translate".to_owned());
+                        let is_sum = dom_attr_value(&attrs_ref, "additive")
+                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("sum"));
+                        let from_v = dom_attr_value(&attrs_ref, "from")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let to_v = dom_attr_value(&attrs_ref, "to")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let by_v = dom_attr_value(&attrs_ref, "by")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let active_args: Option<(String, bool)> = if let Some(vs) =
+                            dom_attr_value(&attrs_ref, "values")
+                        {
+                            let items: Vec<&str> = vs
+                                .split(';')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if items.is_empty() {
+                                None
+                            } else {
+                                let eff_frac = frac_opt.unwrap_or(0.0);
+                                eval_smil_key_times_segment(
+                                    eff_frac,
+                                    items.len(),
+                                    dom_attr_value(&attrs_ref, "keyTimes"),
+                                    dom_attr_value(&attrs_ref, "calcMode"),
+                                )
+                                .map(|(sa, sb, lt)| {
+                                    let v = if sa == sb || lt <= 1e-12 {
+                                        items[sa].to_owned()
+                                    } else {
+                                        interp_smil_num_list(items[sa], items[sb], lt)
+                                    };
+                                    (v, is_sum)
+                                })
+                            }
+                        } else if let Some(tv) = to_v {
+                            let val_s = match (from_v, frac_opt) {
+                                (Some(fv), None) => fv.to_owned(),
+                                (Some(fv), Some(frac)) if frac < 1.0 => {
+                                    interp_smil_num_list(fv, tv, frac)
+                                }
+                                _ => tv.to_owned(),
+                            };
+                            Some((val_s, is_sum))
+                        } else if let Some(bv) = by_v {
+                            let frac = frac_opt.unwrap_or(0.0);
+                            let scaled = scale_smil_num_list(bv, frac);
+                            Some((scaled, true))
+                        } else {
+                            None
+                        };
+                        if let Some((args_s, additive_flag)) = active_args {
+                            let fn_str = format!("{tr_type}({args_s})");
+                            let key = if additive_flag {
+                                "__tr_add".to_owned()
+                            } else {
+                                "transform".to_owned()
+                            };
+                            emit_smil(idx, key, fn_str);
+                        }
+                    }
+                } else if local_low == "animatemotion" {
+                    let raw_frac = frac_opt.unwrap_or(0.0);
+                    let frac = eval_smil_key_points(
+                        raw_frac,
+                        dom_attr_value(&attrs_ref, "keyPoints"),
+                        dom_attr_value(&attrs_ref, "keyTimes"),
+                        dom_attr_value(&attrs_ref, "calcMode"),
+                    );
+                    let mut mpath_ref: Option<String> = None;
+                    for ch in node.children.borrow().iter() {
+                        if let NodeData::Element {
+                            name: cn,
+                            attrs: ca,
+                            ..
+                        } = &ch.data
+                        {
+                            if str::eq_ignore_ascii_case(&cn.local, "mpath") {
+                                let ca_ref = ca.borrow();
+                                if let Some(id_s) = dom_attr_value(&ca_ref, "href")
+                                    .or_else(|| dom_attr_value(&ca_ref, "xlink:href"))
+                                    .and_then(|h| h.trim().strip_prefix('#'))
+                                    .filter(|id| !id.is_empty())
+                                {
+                                    mpath_ref = Some(id_s.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let rotate_mode: u8 = match dom_attr_value(&attrs_ref, "rotate")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("auto") => 1,
+                        Some("auto-reverse") => 2,
+                        _ => 0,
+                    };
+                    if let Some(mp_id) = mpath_ref {
+                        let target_href = dom_attr_value(&attrs_ref, "href")
+                            .or_else(|| dom_attr_value(&attrs_ref, "xlink:href"))
+                            .and_then(|h| h.trim().strip_prefix('#'))
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned);
+                        idx.svg_pending_mpaths.push((
+                            *parent_elem_ptr,
+                            target_href,
+                            mp_id,
+                            frac,
+                            rotate_mode,
+                        ));
+                    } else {
+                        let xy_ang_opt: Option<(f64, f64, f64)> = if let Some(p_d) =
+                            dom_attr_value(&attrs_ref, "path")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            parse_svg_motion_path_at_with_angle(p_d, frac)
+                        } else if let Some(vs) = dom_attr_value(&attrs_ref, "values") {
+                            let pts: Vec<(f64, f64)> = vs
+                                .split(';')
+                                .filter_map(parse_smil_xy_pair)
+                                .collect();
+                            if pts.is_empty() {
+                                None
+                            } else if pts.len() == 1 || frac <= 0.0 {
+                                let ang = if pts.len() >= 2 {
+                                    (pts[1].1 - pts[0].1).atan2(pts[1].0 - pts[0].0)
+                                } else {
+                                    0.0
+                                };
+                                Some((pts[0].0, pts[0].1, ang))
+                            } else if frac >= 1.0 {
+                                let last = pts[pts.len() - 1];
+                                let prev = pts[pts.len() - 2];
+                                Some((last.0, last.1, (last.1 - prev.1).atan2(last.0 - prev.0)))
+                            } else {
+                                let scaled = frac * (pts.len() - 1) as f64;
+                                let seg = (scaled.floor() as usize).min(pts.len() - 2);
+                                let t = scaled - seg as f64;
+                                let (x0, y0) = pts[seg];
+                                let (x1, y1) = pts[seg + 1];
+                                Some((
+                                    x0 + (x1 - x0) * t,
+                                    y0 + (y1 - y0) * t,
+                                    (y1 - y0).atan2(x1 - x0),
+                                ))
+                            }
+                        } else if let Some(to_xy) = dom_attr_value(&attrs_ref, "to")
+                            .and_then(parse_smil_xy_pair)
+                        {
+                            let from_xy = dom_attr_value(&attrs_ref, "from")
+                                .and_then(parse_smil_xy_pair)
+                                .unwrap_or((0.0, 0.0));
+                            Some((
+                                from_xy.0 + (to_xy.0 - from_xy.0) * frac,
+                                from_xy.1 + (to_xy.1 - from_xy.1) * frac,
+                                (to_xy.1 - from_xy.1).atan2(to_xy.0 - from_xy.0),
+                            ))
+                        } else if let Some(by_xy) = dom_attr_value(&attrs_ref, "by")
+                            .and_then(parse_smil_xy_pair)
+                        {
+                            Some((
+                                by_xy.0 * frac,
+                                by_xy.1 * frac,
+                                by_xy.1.atan2(by_xy.0),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((tx, ty, ang_rad)) = xy_ang_opt {
+                            if tx.is_finite() && ty.is_finite() {
+                                let rot_rad = match rotate_mode {
+                                    1 => ang_rad,
+                                    2 => ang_rad + core::f64::consts::PI,
+                                    _ => 0.0,
+                                };
+                                emit_smil(idx, "__motion".to_owned(), format!("{tx} {ty} {rot_rad}"));
+                            }
+                        }
+                    }
+                } else if let Some(attr_name_raw) = dom_attr_value(&attrs_ref, "attributeName") {
+                    let attr_name = attr_name_raw.trim().to_ascii_lowercase();
+                    if attr_name != "transform" {
+                        let has_from = dom_attr_value(&attrs_ref, "from")
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        let has_values = dom_attr_value(&attrs_ref, "values")
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        let is_indef_to_only =
+                            local_low == "animate" && dur_secs.is_none() && !has_from && !has_values;
+                        let final_val = if is_indef_to_only {
+                            None
+                        } else {
+                            dom_attr_value(&attrs_ref, "to")
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    dom_attr_value(&attrs_ref, "values").and_then(|vs| {
+                                        let items: Vec<&str> = vs
+                                            .split(';')
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        if items.is_empty() {
+                                            return None;
+                                        }
+                                        if local_low == "animate" {
+                                            let eff_frac = frac_opt.unwrap_or(1.0);
+                                            let (sa, sb, lt) = eval_smil_key_times_segment(
+                                                eff_frac,
+                                                items.len(),
+                                                dom_attr_value(&attrs_ref, "keyTimes"),
+                                                dom_attr_value(&attrs_ref, "calcMode"),
+                                            )?;
+                                            if sa == sb || lt <= 1e-12 {
+                                                return Some(items[sa].to_owned());
+                                            }
+                                            if let (Ok(va), Ok(vb)) =
+                                                (items[sa].parse::<f64>(), items[sb].parse::<f64>())
+                                            {
+                                                if va.is_finite() && vb.is_finite() {
+                                                    return Some(format!("{}", va + (vb - va) * lt));
+                                                }
+                                            }
+                                            return Some(items[sa].to_owned());
+                                        }
+                                        items.last().map(|s| (*s).to_owned())
+                                    })
+                                })
+                                .or_else(|| {
+                                    dom_attr_value(&attrs_ref, "by")
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty())
+                                })
+                        };
+                        if !attr_name.is_empty() {
+                            if let Some(val) = final_val {
+                                emit_smil(idx, attr_name, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
     collect_svg_and_raw_styles(root, None, idx);
+    process_svg_smil_nodes(idx);
     // Resolve deferred `<animateMotion><mpath href="#id"/></animateMotion>` references against indexed `<path id>` definitions.
     if !idx.svg_pending_mpaths.is_empty() {
         let pending = core::mem::take(&mut idx.svg_pending_mpaths);
@@ -16883,10 +17542,43 @@ fn collect_svg_doc_index(root: &Handle, idx: &mut SvgDocIndex) {
             .any(|(css, _)| stylesheet_defines_container(css, true, 0));
     }
     let has_any_container = idx.has_any_container;
+    let mut kf_layer_names: Vec<String> = Vec::new();
+    let mut kf_src_counter = 0usize;
+    let mut kf_raw: Vec<(String, usize, usize, Vec<CssKeyframeStop>)> = Vec::new();
     for (css, _) in &cleaned_sheets {
         collect_registered_properties(css, &mut idx.registered_properties, 0);
         collect_css_functions(css, &mut idx.css_functions, 0);
-        collect_hiding_keyframes(css, has_any_container, true, &mut idx.hiding_keyframes, &mut idx.keyframes, 0);
+        collect_hiding_keyframes(
+            css,
+            has_any_container,
+            true,
+            None,
+            &mut kf_layer_names,
+            &mut kf_src_counter,
+            &mut idx.hiding_keyframes,
+            &mut kf_raw,
+            0,
+        );
+    }
+    if !kf_raw.is_empty() {
+        let kf_rank_map = if !kf_layer_names.is_empty() {
+            compute_layer_postorder_ranks(&kf_layer_names)
+        } else {
+            Vec::new()
+        };
+        let mut best_rank: HashMap<String, (usize, usize)> = HashMap::new();
+        for (name, layer_ord, src_ord, stops) in kf_raw {
+            let eff_layer = if layer_ord < kf_rank_map.len() {
+                kf_rank_map[layer_ord]
+            } else {
+                layer_ord
+            };
+            let key = (eff_layer, src_ord);
+            if best_rank.get(&name).is_none_or(|&prev| key >= prev) {
+                best_rank.insert(name.clone(), key);
+                idx.keyframes.insert(name, stops);
+            }
+        }
     }
     let kf = idx.hiding_keyframes.clone();
     let mut layer_names: Vec<String> = Vec::new();
@@ -17051,6 +17743,10 @@ struct DomHideState {
     svg_overflow_visible: bool,
     /// Active SVG `<text>` / `<tspan>` baseline `(x, y)`.
     svg_text_xy: (f64, f64),
+    /// Baseline `(x, y)` BEFORE adding an unconsumed `dx`/`dy` on the current `<text>`/`<tspan>` (SVG 1.1/2 §10.5 — Round 69 X3745 / 10756-10760).
+    svg_text_pre_dxy: (f64, f64),
+    /// True once at least one glyph has been emitted inside the current `<text>`/`<tspan>` (so subsequent sibling `<tspan dy>` accumulates rather than replaces).
+    svg_text_emitted: bool,
     /// True iff `x`/`y`/`dx`/`dy` was explicitly set on `<text>` or `<tspan>`.
     svg_text_xy_explicit: bool,
     /// Accumulated 2D affine transform matrix inside the active `<svg>` viewport from CSS/SVG
@@ -17058,11 +17754,13 @@ struct DomHideState {
     svg_mat: Mat4,
     /// Inherited SVG/CSS `text-anchor` (`0=start`, `1=middle`, `2=end`, Round 68 X3321-X3323 / 10604-10609).
     svg_text_anchor: u8,
-    /// Inherited SVG/CSS `dominant-baseline` (`0=alphabetic`, `1=hanging|text-before-edge|text-top`, Round 68 X3341 / 10614-10617).
+    /// Inherited SVG/CSS `dominant-baseline` / `alignment-baseline` (`0=alphabetic/ideographic`, `1=hanging|text-before-edge|text-top`, `2=central|middle|mathematical`, Round 68-69).
     svg_dominant_baseline: u8,
     /// True iff current `<text>`/`<tspan>` is clipped outside the SVG viewport (suppresses direct text without
     /// hiding child `<tspan>` elements that override `x`/`y` back inside the viewport, Round 68 X3332 / 10610-10613).
     svg_text_clipped: bool,
+    /// True while text/first-in-flow content is inside a `::first-line` hidden block container (cleared after `<br>` or 2nd block sibling, Round 69 X3933-X3944 / 10863-10876).
+    first_line_hidden: bool,
     /// Active CSS `color-scheme` (`true` = dark-only, `false` = light default, X736).
     color_scheme_dark: bool,
     /// True iff direct parent is a flex/grid container (`display: flex|inline-flex|grid|inline-grid`), blockifying direct children (X1116).
@@ -17087,11 +17785,14 @@ impl Default for DomHideState {
             svg_box: None,
             svg_overflow_visible: false,
             svg_text_xy: (0.0, 0.0),
+            svg_text_pre_dxy: (0.0, 0.0),
+            svg_text_emitted: false,
             svg_text_xy_explicit: false,
             svg_mat: Mat4::IDENTITY,
             svg_text_anchor: 0,
             svg_dominant_baseline: 0,
             svg_text_clipped: false,
+            first_line_hidden: false,
             color_scheme_dark: false,
             parent_blockifies_children: false,
         }
@@ -17161,7 +17862,157 @@ impl DomHideState {
     }
 
     fn text_hidden(self) -> bool {
-        self.is_hidden() || self.svg_text_clipped || !self.allow_direct_text
+        self.is_hidden() || self.svg_text_clipped || self.first_line_hidden || !self.allow_direct_text
+    }
+
+    /// Re-evaluates `svg_text_clipped` at the current `(svg_text_xy, svg_mat, svg_box, svg_dominant_baseline)`
+    /// after advancing past a `<tspan>` sibling (Round 69 X3742/X3743 / 10744-10751).
+    fn recheck_svg_text_clip(&mut self, adv_em: f64) {
+        if self.display_none || self.svg_overflow_visible {
+            self.svg_text_clipped = false;
+            return;
+        }
+        let Some((vx0, vy0, vx1, vy1)) = self.svg_box else {
+            self.svg_text_clipped = false;
+            return;
+        };
+        let (nx, ny) = self.svg_text_xy;
+        let fs = self.current_px.max(1.0);
+        let adv = if adv_em > 0.0 { adv_em } else { 6.0 };
+        let tw = (adv * fs).max(fs * 0.5);
+        let (lx0, lx1) = match self.svg_text_anchor {
+            2 => (nx - tw, nx),
+            1 => (nx - tw * 0.5, nx + tw * 0.5),
+            _ => (nx, nx + tw),
+        };
+        let (ly0, ly1) = match self.svg_dominant_baseline {
+            1 => (ny, ny + fs),
+            2 => (ny - fs * 0.45, ny + fs * 0.55),
+            _ => (ny - fs * 0.85, ny + fs * 0.15),
+        };
+        let corners = [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)];
+        let mut tx0 = f64::INFINITY;
+        let mut ty0 = f64::INFINITY;
+        let mut tx1 = f64::NEG_INFINITY;
+        let mut ty1 = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            let px = self.svg_mat.m[0][0] * cx + self.svg_mat.m[0][1] * cy + self.svg_mat.m[0][3];
+            let py = self.svg_mat.m[1][0] * cx + self.svg_mat.m[1][1] * cy + self.svg_mat.m[1][3];
+            tx0 = tx0.min(px);
+            ty0 = ty0.min(py);
+            tx1 = tx1.max(px);
+            ty1 = ty1.max(py);
+        }
+        let ty_mid = (ty0 + ty1) * 0.5;
+        self.svg_text_clipped = tx1 <= vx0 + 1e-3
+            || tx0 >= vx1 - 1e-3
+            || ty1 <= vy0 + 1e-3
+            || ty0 >= vy1 - 1e-3
+            || ty_mid <= vy0 + 1e-3
+            || ty_mid >= vy1 - 1e-3;
+    }
+
+    /// Advances the mutable SVG `<text>`/`<tspan>` cursor `(svg_text_xy, svg_text_emitted, svg_text_clipped)`
+    /// after processing a direct child node inside `<text>` or `<tspan>` (Round 69 X3742/X3743 / 10744-10751).
+    fn advance_after_svg_text_child(&mut self, child: &Handle, svg_idx: &SvgDocIndex) {
+        fn advance_sub(
+            node: &Handle,
+            cur_xy: &mut (f64, f64),
+            pre_dxy: &mut (f64, f64),
+            emitted: &mut bool,
+            vp_w: f64,
+            vp_h: f64,
+            fs: f64,
+            svg_idx: &SvgDocIndex,
+        ) {
+            match &node.data {
+                NodeData::Text { contents } => {
+                    let s = contents.borrow();
+                    let mut adv = 0.0;
+                    for ch in s.chars() {
+                        if !ch.is_whitespace() {
+                            *emitted = true;
+                        }
+                        adv += if ch.is_ascii_whitespace() {
+                            0.3
+                        } else if ch.is_ascii() {
+                            0.6
+                        } else {
+                            1.0
+                        };
+                    }
+                    if adv > 0.0 {
+                        cur_xy.0 += adv * fs;
+                        *pre_dxy = *cur_xy;
+                    }
+                }
+                NodeData::Element { name, attrs, .. } => {
+                    let low = (&*name.local).to_ascii_lowercase();
+                    if low != "tspan" && low != "a" {
+                        return;
+                    }
+                    let attrs_ref = attrs.borrow();
+                    let ep = std::rc::Rc::as_ptr(node) as usize;
+                    let eid = dom_attr_value(&attrs_ref, "id").map(str::trim).filter(|s| !s.is_empty());
+                    let smil_coord = |key: &str| -> Option<f64> {
+                        if !svg_idx.has_svg_smil {
+                            return None;
+                        }
+                        let mut out = None;
+                        if let Some(list) = svg_idx.svg_smil_by_ptr.get(&ep) {
+                            for (k, v) in list {
+                                if k == key {
+                                    out = parse_svg_coord_list_first_px(v, if key == "y" || key == "dy" { vp_h } else { vp_w });
+                                }
+                            }
+                        }
+                        if let Some(id) = eid {
+                            if let Some(list) = svg_idx.svg_smil_by_id.get(id) {
+                                for (k, v) in list {
+                                    if k == key {
+                                        out = parse_svg_coord_list_first_px(v, if key == "y" || key == "dy" { vp_h } else { vp_w });
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+                    let ax = smil_coord("x").or_else(|| dom_attr_value(&attrs_ref, "x").and_then(|v| parse_svg_coord_list_first_px(v, vp_w)));
+                    let ay = smil_coord("y").or_else(|| dom_attr_value(&attrs_ref, "y").and_then(|v| parse_svg_coord_list_first_px(v, vp_h)));
+                    let adx = smil_coord("dx").or_else(|| dom_attr_value(&attrs_ref, "dx").and_then(|v| parse_svg_coord_list_first_px(v, vp_w)));
+                    let ady = smil_coord("dy").or_else(|| dom_attr_value(&attrs_ref, "dy").and_then(|v| parse_svg_coord_list_first_px(v, vp_h)));
+                    let nx_base = ax.unwrap_or(if adx.is_some() && !*emitted { pre_dxy.0 } else { cur_xy.0 });
+                    let ny_base = ay.unwrap_or(if ady.is_some() && !*emitted { pre_dxy.1 } else { cur_xy.1 });
+                    *pre_dxy = (nx_base, ny_base);
+                    *cur_xy = (nx_base + adx.unwrap_or(0.0), ny_base + ady.unwrap_or(0.0));
+                    let mut sub_emitted = false;
+                    for ch in node.children.borrow().iter() {
+                        advance_sub(ch, cur_xy, pre_dxy, &mut sub_emitted, vp_w, vp_h, fs, svg_idx);
+                    }
+                    if sub_emitted {
+                        *emitted = true;
+                        *pre_dxy = *cur_xy;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (vp_w, vp_h) = self
+            .svg_box
+            .map(|(x0, y0, x1, y1)| ((x1 - x0).max(1.0), (y1 - y0).max(1.0)))
+            .unwrap_or((300.0, 150.0));
+        let fs = self.current_px.max(1.0);
+        let before = self.svg_text_xy;
+        let mut cur = self.svg_text_xy;
+        let mut pre = self.svg_text_pre_dxy;
+        let mut em = self.svg_text_emitted;
+        advance_sub(child, &mut cur, &mut pre, &mut em, vp_w, vp_h, fs, svg_idx);
+        self.svg_text_xy = cur;
+        self.svg_text_pre_dxy = pre;
+        self.svg_text_emitted = em;
+        if (cur.0 - before.0).abs() > 1e-6 || (cur.1 - before.1).abs() > 1e-6 {
+            self.recheck_svg_text_clip(6.0);
+        }
     }
 
     fn with_display_none(mut self) -> Self {
@@ -17312,6 +18163,8 @@ impl DomHideState {
         let mut svg_box = self.svg_box;
         let mut svg_overflow_visible = self.svg_overflow_visible;
         let mut svg_text_xy = self.svg_text_xy;
+        let mut svg_text_pre_dxy = self.svg_text_pre_dxy;
+        let mut svg_text_emitted = self.svg_text_emitted;
         let mut svg_text_xy_explicit = self.svg_text_xy_explicit;
         let mut svg_mat = self.svg_mat;
 
@@ -17433,17 +18286,20 @@ impl DomHideState {
         let svg_dominant_baseline = if ns == DomNs::Svg {
             eval.svg_dominant_baseline
                 .or_else(|| {
-                    dom_attr_value(attrs, "dominant-baseline").and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-                        "hanging" | "text-before-edge" | "text-top" => Some(1u8),
-                        "auto" | "alphabetic" | "ideographic" | "central" | "middle" | "mathematical" => Some(0u8),
-                        _ => None,
-                    })
+                    dom_attr_value(attrs, "dominant-baseline")
+                        .or_else(|| dom_attr_value(attrs, "alignment-baseline"))
+                        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                            "hanging" | "text-before-edge" | "text-top" => Some(1u8),
+                            "central" | "middle" | "mathematical" => Some(2u8),
+                            "auto" | "alphabetic" | "ideographic" | "text-after-edge" | "text-bottom" | "baseline" => Some(0u8),
+                            _ => None,
+                        })
                 })
                 .unwrap_or(self.svg_dominant_baseline)
         } else {
             0
         };
-        let mut svg_text_clipped = if ns == DomNs::Svg && (local_low == "text" || local_low == "tspan") {
+        let mut svg_text_clipped = if ns == DomNs::Svg && (local_low == "text" || local_low == "tspan" || local_low == "textpath") {
             false
         } else {
             self.svg_text_clipped
@@ -17456,24 +18312,42 @@ impl DomHideState {
             let ax = eval
                 .svg_smil_xy
                 .0
-                .or_else(|| dom_attr_value(attrs, "x").and_then(|v| parse_svg_length_or_pct_px(v, vp_w)));
+                .or_else(|| dom_attr_value(attrs, "x").and_then(|v| parse_svg_coord_list_first_px(v, vp_w)));
             let ay = eval
                 .svg_smil_xy
                 .1
-                .or_else(|| dom_attr_value(attrs, "y").and_then(|v| parse_svg_length_or_pct_px(v, vp_h)));
+                .or_else(|| dom_attr_value(attrs, "y").and_then(|v| parse_svg_coord_list_first_px(v, vp_h)));
             let adx = eval
                 .svg_smil_xy
                 .2
-                .or_else(|| dom_attr_value(attrs, "dx").and_then(|v| parse_svg_length_or_pct_px(v, vp_w)));
+                .or_else(|| dom_attr_value(attrs, "dx").and_then(|v| parse_svg_coord_list_first_px(v, vp_w)));
             let ady = eval
                 .svg_smil_xy
                 .3
-                .or_else(|| dom_attr_value(attrs, "dy").and_then(|v| parse_svg_length_or_pct_px(v, vp_h)));
-            let base_x = if local_low == "text" { 0.0 } else { self.svg_text_xy.0 };
-            let base_y = if local_low == "text" { 0.0 } else { self.svg_text_xy.1 };
-            let nx = ax.unwrap_or(base_x) + adx.unwrap_or(0.0);
-            let ny = ay.unwrap_or(base_y) + ady.unwrap_or(0.0);
+                .or_else(|| dom_attr_value(attrs, "dy").and_then(|v| parse_svg_coord_list_first_px(v, vp_h)));
+            // SVG 1.1/2 §10.5 (Round 69 X3745 / 10756-10760): a nested `<tspan>`'s `dx`/`dy` at character 0
+            // replaces an ancestor `<tspan>`'s unconsumed `dx`/`dy` when no glyph has been emitted yet!
+            let base_x = if local_low == "text" {
+                0.0
+            } else if adx.is_some() && !self.svg_text_emitted {
+                self.svg_text_pre_dxy.0
+            } else {
+                self.svg_text_xy.0
+            };
+            let base_y = if local_low == "text" {
+                0.0
+            } else if ady.is_some() && !self.svg_text_emitted {
+                self.svg_text_pre_dxy.1
+            } else {
+                self.svg_text_xy.1
+            };
+            let nx_base = ax.unwrap_or(base_x);
+            let ny_base = ay.unwrap_or(base_y);
+            let nx = nx_base + adx.unwrap_or(0.0);
+            let ny = ny_base + ady.unwrap_or(0.0);
+            svg_text_pre_dxy = (nx_base, ny_base);
             svg_text_xy = (nx, ny);
+            svg_text_emitted = false;
             let explicit_now = ax.is_some() || ay.is_some() || adx.is_some() || ady.is_some();
             svg_text_xy_explicit = if local_low == "text" {
                 explicit_now
@@ -17493,10 +18367,10 @@ impl DomHideState {
                 1 => (nx - tw * 0.5, nx + tw * 0.5),
                 _ => (nx, nx + tw),
             };
-            let (ly0, ly1) = if svg_dominant_baseline == 1 {
-                (ny, ny + fs)
-            } else {
-                (ny - fs * 0.85, ny + fs * 0.15)
+            let (ly0, ly1) = match svg_dominant_baseline {
+                1 => (ny, ny + fs),
+                2 => (ny - fs * 0.45, ny + fs * 0.55),
+                _ => (ny - fs * 0.85, ny + fs * 0.15),
             };
 
             // Apply `<text>`/`<tspan>` local transform around resolved `transform-origin` (`fill-box` vs `view-box`).
@@ -17555,10 +18429,12 @@ impl DomHideState {
                         ty1 = ty1.max(py);
                     }
                     let ty_mid = (ty0 + ty1) * 0.5;
+                    let has_pos_or_xform = svg_text_xy_explicit || svg_mat.m != Mat4::IDENTITY.m;
                     if tx1 <= vx0 + 1e-3
                         || tx0 >= vx1 - 1e-3
                         || ty1 <= vy0 + 1e-3
                         || ty0 >= vy1 - 1e-3
+                        || (has_pos_or_xform && ty_mid <= vy0 + 1e-3)
                         || ty_mid >= vy1 - 1e-3
                     {
                         svg_text_clipped = true;
@@ -17636,6 +18512,9 @@ impl DomHideState {
             DomNs::Other => (false, true),
         };
 
+        let first_line_hidden = eval.first_line_hides
+            || (self.first_line_hidden && ns == DomNs::Html && !display_none);
+
         Self {
             display_none,
             vis_hidden,
@@ -17652,11 +18531,14 @@ impl DomHideState {
             svg_box,
             svg_overflow_visible,
             svg_text_xy,
+            svg_text_pre_dxy,
+            svg_text_emitted,
             svg_text_xy_explicit,
             svg_mat,
             svg_text_anchor,
             svg_dominant_baseline,
             svg_text_clipped,
+            first_line_hidden,
             color_scheme_dark: next_color_scheme_dark,
             parent_blockifies_children: eval.blockifies_children,
         }
@@ -17692,6 +18574,12 @@ fn dom_elem_eval_hiding_ns(
 
     // Full CSS Cascade resolution across active stylesheet rules + inline `style` attribute
     // (Cascade Level 5: normal stylesheet < normal inline < !important stylesheet [reversed layer] < !important inline — X531, X638, X643, X644, X659, X660, X661, X675).
+    let mut first_line_decls: Vec<(
+        (u8, u8, usize, (u32, u32, u32), usize, usize),
+        usize,
+        String,
+        String,
+    )> = Vec::new();
     let (mut eval, sets_visible_display, from_stylesheet_only) =
         if !svg_idx.stylesheet_rules.is_empty() && !elem_stack.is_empty() {
             let mut matched_decls: Vec<(
@@ -17717,7 +18605,7 @@ fn dom_elem_eval_hiding_ns(
                         &svg_idx.registered_properties,
                         &svg_idx.outer_containers,
                     ) {
-                        if !rule.is_starting_style {
+                        if !rule.is_starting_style && !rule.is_first_line {
                             any_ss = true;
                         }
                         let scope_prox_rank = usize::MAX - scope_dist;
@@ -17741,7 +18629,9 @@ fn dom_elem_eval_hiding_ns(
                                 scope_prox_rank,
                                 rule.source_order.saturating_mul(1024).saturating_add(di),
                             );
-                            if rule.is_starting_style {
+                            if rule.is_first_line {
+                                first_line_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
+                            } else if rule.is_starting_style {
                                 starting_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
                             } else {
                                 matched_decls.push((key, rule.layer_order, d.prop.clone(), d.val.clone()));
@@ -17814,16 +18704,38 @@ fn dom_elem_eval_hiding_ns(
                 let has_self_cp = resolved_decls.iter().any(|(_, _, p, _)| p.starts_with("--"));
                 let mut owned_cp: Option<HashMap<String, String>> = None;
                 if has_self_cp {
-                    let mut raw_cp = elem_stack
+                    let inherited_before = elem_stack
                         .last()
                         .map(|e| (*e.custom_props).clone())
                         .unwrap_or_default();
+                    let mut raw_cp = inherited_before.clone();
                     let mut touched: Vec<String> = Vec::new();
                     for (_, _, prop, val) in &resolved_decls {
                         if prop.starts_with("--") {
                             touched.push(prop.clone());
                             if val.eq_ignore_ascii_case("initial") {
-                                raw_cp.remove(prop);
+                                if let Some(iv) = svg_idx
+                                    .registered_properties
+                                    .get(prop)
+                                    .and_then(|r| r.initial_value.as_ref())
+                                {
+                                    raw_cp.insert(prop.clone(), iv.clone());
+                                } else {
+                                    raw_cp.remove(prop);
+                                }
+                            } else if val.eq_ignore_ascii_case("inherit") {
+                                // Keep inherited value from parent (Round 69 X3807 / 10781).
+                            } else if val.eq_ignore_ascii_case("unset") {
+                                // `unset` behaves as `inherit` for inherited custom properties, `initial` for `inherits: false` (Round 69 10782).
+                                if let Some(reg) = svg_idx.registered_properties.get(prop) {
+                                    if !reg.inherits {
+                                        if let Some(ref iv) = reg.initial_value {
+                                            raw_cp.insert(prop.clone(), iv.clone());
+                                        } else {
+                                            raw_cp.remove(prop);
+                                        }
+                                    }
+                                }
                             } else {
                                 raw_cp.insert(prop.clone(), val.clone());
                             }
@@ -17833,11 +18745,40 @@ fn dom_elem_eval_hiding_ns(
                     for prop in touched {
                         if let Some(raw_v) = raw_cp.get(&prop) {
                             let mut vis = vec![prop.clone()];
-                            if let Some(rv) = resolve_custom_prop_vars(raw_v, &raw_cp, &mut vis, 0) {
-                                eff_cp.insert(prop, rv);
-                            } else {
-                                eff_cp.remove(&prop);
+                            let res_opt = resolve_custom_prop_vars(raw_v, &raw_cp, &mut vis, 0)
+                                .and_then(|rv| {
+                                    if let Some(reg) = svg_idx.registered_properties.get(&prop) {
+                                        canonicalize_registered_prop_value(&reg.syntax, &rv)
+                                    } else {
+                                        Some(rv)
+                                    }
+                                });
+                            match res_opt {
+                                Some(rv) => {
+                                    eff_cp.insert(prop, rv);
+                                }
+                                None => {
+                                    if let Some(reg) = svg_idx.registered_properties.get(&prop) {
+                                        if reg.inherits {
+                                            if let Some(prev) = inherited_before.get(&prop) {
+                                                eff_cp.insert(prop, prev.clone());
+                                            } else if let Some(ref iv) = reg.initial_value {
+                                                eff_cp.insert(prop, iv.clone());
+                                            } else {
+                                                eff_cp.remove(&prop);
+                                            }
+                                        } else if let Some(ref iv) = reg.initial_value {
+                                            eff_cp.insert(prop, iv.clone());
+                                        } else {
+                                            eff_cp.remove(&prop);
+                                        }
+                                    } else {
+                                        eff_cp.remove(&prop);
+                                    }
+                                }
                             }
+                        } else {
+                            eff_cp.remove(&prop);
                         }
                     }
                     owned_cp = Some(eff_cp);
@@ -17896,6 +18837,11 @@ fn dom_elem_eval_hiding_ns(
                                     } else {
                                         std::borrow::Cow::Borrowed(val.as_str())
                                     }
+                                }
+                                CssFuncEval::ParseInvalid => {
+                                    // Parse-time invalid function (e.g. `attr(... type(<url>))` / `type(<image>)`):
+                                    // Chrome drops this declaration leaving earlier declarations intact (Round 69 X3815 / 10793-10796).
+                                    continue;
                                 }
                                 CssFuncEval::Unknown => std::borrow::Cow::Borrowed(val.as_str()),
                             }
@@ -18033,6 +18979,7 @@ fn dom_elem_eval_hiding_ns(
                                         CssFuncEval::Iacvt if d.prop == "display" || d.prop == "content" => {
                                             "initial".to_owned()
                                         }
+                                        CssFuncEval::ParseInvalid => continue,
                                         _ => d.val,
                                     }
                                 } else {
@@ -18093,6 +19040,7 @@ fn dom_elem_eval_hiding_ns(
                                     CssFuncEval::Iacvt if d.prop == "display" || d.prop == "content" => {
                                         "initial".to_owned()
                                     }
+                                    CssFuncEval::ParseInvalid => continue,
                                     _ => d.val,
                                 }
                             } else {
@@ -18153,7 +19101,40 @@ fn dom_elem_eval_hiding_ns(
     }
     // Cascaded CSS Animations 1 timeline evaluation at T_OBS = 1.5 s (X534, Round 67 X3055-X3073 / probe67b 10550-10567)
     if !eval.animations.is_empty() {
-        apply_css_animations_at_t(&mut eval, &svg_idx.keyframes);
+        let empty_cp_anim: HashMap<String, String> = HashMap::new();
+        let mut anim_cp_owned: Option<HashMap<String, String>> = None;
+        let base_cp: &HashMap<String, String> = elem_stack
+            .last()
+            .map(|e| e.custom_props.as_ref())
+            .unwrap_or(&empty_cp_anim);
+        if !eval.custom_props.is_empty() {
+            let mut m = base_cp.clone();
+            for (k, opt_v) in &eval.custom_props {
+                match opt_v {
+                    None => {
+                        m.remove(k);
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("inherit") || v.eq_ignore_ascii_case("unset") => {}
+                    Some(v) => {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            anim_cp_owned = Some(m);
+        }
+        let anim_cp_ref = anim_cp_owned.as_ref().unwrap_or(base_cp);
+        let cur_attrs_anim: &[(String, String)] = elem_stack
+            .last()
+            .map(|e| e.attrs.as_slice())
+            .unwrap_or(&[]);
+        apply_css_animations_at_t(
+            &mut eval,
+            &svg_idx.keyframes,
+            anim_cp_ref,
+            &svg_idx.registered_properties,
+            cur_attrs_anim,
+            &svg_idx.css_functions,
+        );
         if eval.display_none || eval.vis_hidden == Some(true) || eval.hides_self() {
             explicit_hide = true;
         }
@@ -18161,6 +19142,36 @@ fn dom_elem_eval_hiding_ns(
 
     match ns {
         DomNs::Html => {
+            // CSS Pseudo-Elements 4 `::first-line` / `:first-line` (Round 69 X3933-X3944 / 10863-10876):
+            // applies ONLY to HTML block containers (NOT `display: flex|grid|contents|none` or non-atomic inline!).
+            if !first_line_decls.is_empty()
+                && !eval.display_none
+                && !eval.explicit_display_is_contents
+                && !eval.blockifies_children
+                && !is_non_atomic_inline_html(&local_low, &eval)
+            {
+                first_line_decls.sort_by_key(|(k, _, _, _)| *k);
+                let mut fl_css = String::new();
+                for (_, _, prop, val) in &first_line_decls {
+                    // CSS Pseudo-Elements 4: `display` is not allowed on `::first-line`; font/color/visibility apply.
+                    if matches!(
+                        prop.as_str(),
+                        "font-size" | "font" | "color" | "-webkit-text-fill-color" | "visibility" | "opacity"
+                    ) {
+                        fl_css.push_str(prop);
+                        fl_css.push(':');
+                        fl_css.push_str(val);
+                        fl_css.push(';');
+                    }
+                }
+                if !fl_css.is_empty() {
+                    let (fl_ev, _) = eval_style_closed_grammar(&fl_css);
+                    if fl_ev.hides_self() || fl_ev.style_color_transparent == Some(true) {
+                        eval.first_line_hides = true;
+                        explicit_hide = true;
+                    }
+                }
+            }
             if eval.content_visibility_hidden && !content_visibility_inapplicable(&local_low, &eval) {
                 eval.display_none = true;
                 explicit_hide = true;
@@ -18288,23 +19299,10 @@ fn dom_elem_eval_hiding_ns(
                     }
                 }
             }
-            // SVG conditional processing attributes (`systemLanguage`, `requiredExtensions`)
-            if let Some(re) = dom_attr_value(attrs, "requiredExtensions") {
-                if !re.trim().is_empty() {
-                    eval.display_none = true;
-                    explicit_hide = true;
-                }
-            }
-            if let Some(sl) = dom_attr_value(attrs, "systemLanguage") {
-                let s = sl.trim().to_ascii_lowercase();
-                if !s.is_empty()
-                    && !s
-                        .split(',')
-                        .any(|lang| lang.trim() == "en" || lang.trim().starts_with("en-"))
-                {
-                    eval.display_none = true;
-                    explicit_hide = true;
-                }
+            // SVG conditional processing attributes (`systemLanguage`, `requiredExtensions` — Round 69 X3970 / 10877-10881)
+            if !svg_cond_attrs_pass(attrs) {
+                eval.display_none = true;
+                explicit_hide = true;
             }
             // SVG presentation attributes (lower priority than inline `style`, Chrome 159 `svg-attr` 31 rows),
             // merged with active persistent SVG SMIL `<set>`/`<animate>` overrides (Round 64 X2596/X2597, probe64b 10348-10357).
@@ -18868,6 +19866,7 @@ fn resolve_shadow_cv_val(
         ShadowPropVal::Dynamic(raw) => match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
             CssFuncEval::Value(rv) => classify_content_visibility_cascade(&rv),
             CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::ParseInvalid => None,
             CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         },
     }
@@ -18884,6 +19883,7 @@ fn classify_cv_or_var(
         match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
             CssFuncEval::Value(rv) => classify_content_visibility_cascade(&rv),
             CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::ParseInvalid => None,
             CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         }
     } else {
@@ -18902,7 +19902,7 @@ fn resolve_display_box_override(
         match resolve_css_value_functions(raw, cp, reg_props, attrs, funcs, 0) {
             CssFuncEval::Value(rv) => classify_display_box_kind(&rv),
             CssFuncEval::Iacvt => Some(DisplayBoxKind::Inline),
-            CssFuncEval::Unknown => None,
+            CssFuncEval::ParseInvalid | CssFuncEval::Unknown => None,
         }
     } else {
         classify_display_box_kind(raw)
@@ -19149,6 +20149,7 @@ fn resolve_shadow_prop_val(
                     PropCascadeVal::Show
                 })
             }
+            CssFuncEval::ParseInvalid => None,
             CssFuncEval::Unknown => {
                 // Round 61 Policy #1: unmodeled/unknown value functions fail closed as HIDDEN on BOTH
                 // document and shadow sides consistently!
@@ -19169,6 +20170,7 @@ fn classify_display_or_var(
         match resolve_css_value_functions(raw, eff_cp, reg_props, attrs, funcs, 0) {
             CssFuncEval::Value(rv) => classify_display_cascade(&rv),
             CssFuncEval::Iacvt => Some(PropCascadeVal::Show),
+            CssFuncEval::ParseInvalid => None,
             CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         }
     } else {
@@ -19187,6 +20189,7 @@ fn classify_visibility_or_var(
         match resolve_css_value_functions(raw, eff_cp, reg_props, attrs, funcs, 0) {
             CssFuncEval::Value(rv) => classify_visibility_cascade(&rv),
             CssFuncEval::Iacvt => Some(PropCascadeVal::Unset),
+            CssFuncEval::ParseInvalid => None,
             CssFuncEval::Unknown => Some(PropCascadeVal::Hide),
         }
     } else {
@@ -23539,6 +24542,53 @@ fn eval_shadow_light_child(
     }
 }
 
+/// Evaluates SVG 2 §5.9 conditional processing attributes (`systemLanguage`, `requiredExtensions`)
+/// against Chrome 159's `en` locale and supported extension namespaces (Round 69 X3970/X3974 / 10877-10887).
+/// Note: empty `systemLanguage=""` / `" "` AND empty `requiredExtensions=""` BOTH evaluate to FALSE in Chrome 159!
+fn svg_cond_attrs_pass(attrs: &[html5ever::Attribute]) -> bool {
+    if let Some(re) = dom_attr_value(attrs, "requiredExtensions") {
+        let uris: Vec<&str> = re.split_whitespace().collect();
+        if uris.is_empty()
+            || !uris.iter().all(|u| {
+                matches!(
+                    *u,
+                    "http://www.w3.org/1999/xhtml"
+                        | "http://www.w3.org/2000/svg"
+                        | "http://www.w3.org/1998/Math/MathML"
+                )
+            })
+        {
+            return false;
+        }
+    }
+    if let Some(sl) = dom_attr_value(attrs, "systemLanguage") {
+        let s = sl.trim().to_ascii_lowercase();
+        if s.is_empty()
+            || !s
+                .split(',')
+                .any(|lang| lang.trim() == "en" || lang.trim().starts_with("en-"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the 0-based element-child index of the FIRST direct element child of an SVG `<switch>`
+/// whose conditional processing attributes pass (regardless of `display="none"` — SVG 2 §5.9, Round 69 X3974 / 10882-10887).
+fn svg_switch_selected_elem_idx(parent: &Handle) -> Option<usize> {
+    let mut eidx = 0usize;
+    for ch in parent.children.borrow().iter() {
+        if let NodeData::Element { attrs, .. } = &ch.data {
+            if svg_cond_attrs_pass(&attrs.borrow()) {
+                return Some(eidx);
+            }
+            eidx += 1;
+        }
+    }
+    None
+}
+
 /// Computes the child `DomHideState` for a child of a container element (`<switch>`,
 /// `<semantics>`, `<maction>`, `<mfrac>`, `<msub>`..`<mmultiscripts>`).
 /// Note: HTML `<details>` is intentionally preserved as an interactive disclosure widget (v0.4.10).
@@ -23548,6 +24598,7 @@ fn child_state_for_parent(
     parent_state: DomHideState,
     child: &Handle,
     elem_child_idx: usize,
+    switch_selected_idx: Option<usize>,
     shadow_slot_state: Option<DomHideState>,
 ) -> DomHideState {
     let parent_state = if let Some(ss) = shadow_slot_state {
@@ -23575,10 +24626,15 @@ fn child_state_for_parent(
             }
         }
     }
-    // SVG `<switch>` and MathML `<semantics>` / `<maction>` render ONLY their first element child.
-    if (parent_ns == DomNs::Svg && parent_local_low == "switch")
-        || (parent_ns == DomNs::MathMl && matches!(parent_local_low, "semantics" | "maction"))
-    {
+    // SVG `<switch>` renders ONLY the first direct element child whose conditional processing attrs pass
+    // (`systemLanguage`/`requiredExtensions`, regardless of `display="none"` — Round 69 X3974 / 10882-10887).
+    if parent_ns == DomNs::Svg && parent_local_low == "switch" {
+        if matches!(&child.data, NodeData::Element { .. }) && Some(elem_child_idx) != switch_selected_idx {
+            return parent_state.with_display_none();
+        }
+    }
+    // MathML `<semantics>` / `<maction>` render ONLY their first element child.
+    if parent_ns == DomNs::MathMl && matches!(parent_local_low, "semantics" | "maction") {
         if matches!(&child.data, NodeData::Element { .. }) && elem_child_idx > 0 {
             return parent_state.with_display_none();
         }
@@ -23732,6 +24788,20 @@ fn stamp_elem_container_and_custom_props(
                             raw_map.insert(k.clone(), iv.clone());
                         } else {
                             raw_map.remove(k);
+                        }
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("inherit") => {
+                        // Preserve inherited value from parent (Round 69 X3807 / 10781).
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("unset") => {
+                        if let Some(reg) = reg_props.get(k) {
+                            if !reg.inherits {
+                                if let Some(ref iv) = reg.initial_value {
+                                    raw_map.insert(k.clone(), iv.clone());
+                                } else {
+                                    raw_map.remove(k);
+                                }
+                            }
                         }
                     }
                     Some(v) => {
@@ -24019,6 +25089,14 @@ fn walk_dom_snapshot_ex(
             };
             let mut type_counts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
+            let switch_sel = if ns == DomNs::Svg && local_low == "switch" {
+                svg_switch_selected_elem_idx(node)
+            } else {
+                None
+            };
+            let is_svg_text_container = ns == DomNs::Svg && (local_low == "text" || local_low == "tspan");
+            let mut cur_child_state = next_state;
+            let mut saw_first_line_block = false;
             for child in node.children.borrow().iter() {
                 if shadow
                     .as_ref()
@@ -24028,15 +25106,29 @@ fn walk_dom_snapshot_ex(
                 }
                 let cur_elem_idx = elem_child_idx;
                 let mut child_meta = (1usize, 1usize, 1usize, 1usize);
+                let mut child_is_br = false;
+                let mut child_is_html_block = false;
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
+                    let clow = (&*cname.local).to_ascii_lowercase();
+                    if elem_ns(cname.ns.as_ref()) == DomNs::Html {
+                        child_is_br = clow == "br";
+                        child_is_html_block = matches!(
+                            clow.as_str(),
+                            "div" | "p" | "section" | "article" | "aside" | "header" | "footer" | "main"
+                                | "nav" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd"
+                                | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "hr"
+                        );
+                    }
                     if need_child_stats {
-                        let clow = (&*cname.local).to_ascii_lowercase();
                         let tcnt = type_counts.entry(clow.clone()).or_insert(0);
                         *tcnt += 1;
                         let ttot = *type_totals.get(&clow).unwrap_or(tcnt);
                         child_meta = (elem_child_idx, total_elem_children, *tcnt, ttot);
                     }
+                }
+                if cur_child_state.first_line_hidden && child_is_html_block && saw_first_line_block {
+                    cur_child_state.first_line_hidden = false;
                 }
                 let (unslotted_or_hidden, child_slotted_ov) = eval_shadow_light_child(
                     shadow.as_ref(),
@@ -24050,9 +25142,10 @@ fn walk_dom_snapshot_ex(
                 let cstate = child_state_for_parent(
                     ns,
                     &local_low,
-                    next_state,
+                    cur_child_state,
                     child,
                     cur_elem_idx,
+                    switch_sel,
                     unslotted_or_hidden,
                 );
                 walk_dom_snapshot_ex(
@@ -24069,6 +25162,20 @@ fn walk_dom_snapshot_ex(
                     child_slotted_ov,
                     snap,
                 );
+                if is_svg_text_container {
+                    cur_child_state.advance_after_svg_text_child(child, svg_idx);
+                }
+                if cur_child_state.first_line_hidden {
+                    if child_is_br {
+                        cur_child_state.first_line_hidden = false;
+                    } else if child_is_html_block {
+                        saw_first_line_block = true;
+                    } else if let NodeData::Text { contents } = &child.data {
+                        if contents.borrow().chars().any(|c| !c.is_whitespace()) {
+                            saw_first_line_block = true;
+                        }
+                    }
+                }
             }
             if is_sep && !next_state.is_hidden() && !next_non_rendered {
                 push_block_sep(&mut snap.visible_text);
@@ -24474,21 +25581,43 @@ fn render_dom_node_markdown_inner(
                 };
                 let mut tcounts: HashMap<String, usize> = HashMap::new();
                 let mut elem_child_idx = 0usize;
+                let switch_sel = if ns == DomNs::Svg && local_low == "switch" {
+                    svg_switch_selected_elem_idx(node)
+                } else {
+                    None
+                };
+                let is_svg_text_container = ns == DomNs::Svg && (local_low == "text" || local_low == "tspan");
+                let mut cur_child_state = target_state;
+                let mut saw_first_line_block = false;
                 for child in node.children.borrow().iter() {
                     if shadow_opt.is_some_and(|(tn, _, _)| std::rc::Rc::ptr_eq(child, tn)) {
                         continue;
                     }
                     let cur_elem_idx = elem_child_idx;
                     let mut cm = (1, 1, 1, 1);
+                    let mut child_is_br = false;
+                    let mut child_is_html_block = false;
                     if let NodeData::Element { name: cname, .. } = &child.data {
                         elem_child_idx += 1;
+                        let clow = (&*cname.local).to_ascii_lowercase();
+                        if elem_ns(cname.ns.as_ref()) == DomNs::Html {
+                            child_is_br = clow == "br";
+                            child_is_html_block = matches!(
+                                clow.as_str(),
+                                "div" | "p" | "section" | "article" | "aside" | "header" | "footer" | "main"
+                                    | "nav" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd"
+                                    | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "hr"
+                            );
+                        }
                         if need_child_stats {
-                            let clow = (&*cname.local).to_ascii_lowercase();
                             let tc = tcounts.entry(clow.clone()).or_insert(0);
                             *tc += 1;
                             let ttot = *type_totals.get(&clow).unwrap_or(tc);
                             cm = (elem_child_idx, total_c, *tc, ttot);
                         }
+                    }
+                    if cur_child_state.first_line_hidden && child_is_html_block && saw_first_line_block {
+                        cur_child_state.first_line_hidden = false;
                     }
                     let (unslotted_or_hidden, child_slotted_ov) = eval_shadow_light_child(
                         shadow_opt,
@@ -24502,9 +25631,10 @@ fn render_dom_node_markdown_inner(
                     let cstate = child_state_for_parent(
                         ns,
                         &local_low,
-                        target_state,
+                        cur_child_state,
                         child,
                         cur_elem_idx,
+                        switch_sel,
                         unslotted_or_hidden,
                     );
                     render_dom_node_markdown_ex(
@@ -24519,6 +25649,20 @@ fn render_dom_node_markdown_inner(
                         child_slotted_ov,
                         dst,
                     );
+                    if is_svg_text_container {
+                        cur_child_state.advance_after_svg_text_child(child, svg_idx);
+                    }
+                    if cur_child_state.first_line_hidden {
+                        if child_is_br {
+                            cur_child_state.first_line_hidden = false;
+                        } else if child_is_html_block {
+                            saw_first_line_block = true;
+                        } else if let NodeData::Text { contents } = &child.data {
+                            if contents.borrow().chars().any(|c| !c.is_whitespace()) {
+                                saw_first_line_block = true;
+                            }
+                        }
+                    }
                 }
             };
             if next_state.is_hidden() {
@@ -24946,6 +26090,14 @@ fn render_dom_node_plain_ex(
             };
             let mut tcounts: HashMap<String, usize> = HashMap::new();
             let mut elem_child_idx = 0usize;
+            let switch_sel = if ns == DomNs::Svg && local_low == "switch" {
+                svg_switch_selected_elem_idx(node)
+            } else {
+                None
+            };
+            let is_svg_text_container = ns == DomNs::Svg && (local_low == "text" || local_low == "tspan");
+            let mut cur_child_state = next_state;
+            let mut saw_first_line_block = false;
             for child in node.children.borrow().iter() {
                 if shadow
                     .as_ref()
@@ -24955,15 +26107,29 @@ fn render_dom_node_plain_ex(
                 }
                 let cur_elem_idx = elem_child_idx;
                 let mut cm = (1, 1, 1, 1);
+                let mut child_is_br = false;
+                let mut child_is_html_block = false;
                 if let NodeData::Element { name: cname, .. } = &child.data {
                     elem_child_idx += 1;
+                    let clow = (&*cname.local).to_ascii_lowercase();
+                    if elem_ns(cname.ns.as_ref()) == DomNs::Html {
+                        child_is_br = clow == "br";
+                        child_is_html_block = matches!(
+                            clow.as_str(),
+                            "div" | "p" | "section" | "article" | "aside" | "header" | "footer" | "main"
+                                | "nav" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd"
+                                | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "hr"
+                        );
+                    }
                     if need_child_stats {
-                        let clow = (&*cname.local).to_ascii_lowercase();
                         let tc = tcounts.entry(clow.clone()).or_insert(0);
                         *tc += 1;
                         let ttot = *type_totals.get(&clow).unwrap_or(tc);
                         cm = (elem_child_idx, total_c, *tc, ttot);
                     }
+                }
+                if cur_child_state.first_line_hidden && child_is_html_block && saw_first_line_block {
+                    cur_child_state.first_line_hidden = false;
                 }
                 let (unslotted_or_hidden, child_slotted_ov) = eval_shadow_light_child(
                     shadow.as_ref(),
@@ -24977,9 +26143,10 @@ fn render_dom_node_plain_ex(
                 let cstate = child_state_for_parent(
                     ns,
                     &local_low,
-                    next_state,
+                    cur_child_state,
                     child,
                     cur_elem_idx,
+                    switch_sel,
                     unslotted_or_hidden,
                 );
                 render_dom_node_plain_ex(
@@ -24993,6 +26160,20 @@ fn render_dom_node_plain_ex(
                     child_slotted_ov,
                     out,
                 );
+                if is_svg_text_container {
+                    cur_child_state.advance_after_svg_text_child(child, svg_idx);
+                }
+                if cur_child_state.first_line_hidden {
+                    if child_is_br {
+                        cur_child_state.first_line_hidden = false;
+                    } else if child_is_html_block {
+                        saw_first_line_block = true;
+                    } else if let NodeData::Text { contents } = &child.data {
+                        if contents.borrow().chars().any(|c| !c.is_whitespace()) {
+                            saw_first_line_block = true;
+                        }
+                    }
+                }
             }
             if !next_state.is_hidden() && is_block && !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');

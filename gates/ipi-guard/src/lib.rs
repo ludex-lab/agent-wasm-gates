@@ -4780,4 +4780,99 @@ mod tests {
             assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
         }
     }
+
+    #[test]
+    fn closes_v085_round69_and_probe69b_all_ten_groups() {
+        let k = "보이는 문장은 그대로 남아야 합니다.";
+        let w = "보이는 경고 글";
+        let u = "뒤 보이는 문단";
+        let wrap = |mid: &str| format!("# 바깥 글\n\n{k}\n\n{mid}\n\n{u}\n\n끝.\n");
+
+        let cases: &[(&str, String, bool)] = &[
+            // A: :state() ident validation & button:optional (X3560, X3571 / 10683-10697)
+            ("X3560 :not(:state()) invalid dropped visible", format!("<style>.x:not(:state()){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10685 :not(:state(a b)) invalid dropped visible", format!("<style>.x:not(:state(a b)){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10686 :not(:state(1a)) invalid dropped visible", format!("<style>.x:not(:state(1a)){{display:none}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3571 button:optional hides span", format!("<style>button:optional+span{{display:none}}</style>\n\n<button>a</button><span>{w}</span>"), true),
+            ("10689 button:required does not match visible", format!("<style>button:required+span{{display:none}}</style>\n\n<button>a</button><span>{w}</span>"), false),
+            // B: round(up, +5px, ±infinity*1px) & bare dot 0.px (X3618, X3693 / 10698-10717)
+            ("X3618 round(up,5px,infinity*1px) visible", format!("<style>.x{{font-size:round(up,5px,infinity*1px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10706 round(up,5px,-infinity*1px) visible", format!("<style>.x{{font-size:round(up,5px,-infinity*1px)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10699 round(up,-5px,infinity*1px) hides", format!("<style>.x{{font-size:round(up,-5px,infinity*1px)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3693 font-size:0.px invalid dropped visible", format!("<style>.x{{font-size:0.px}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10713 font-size:0.0px hides", format!("<style>.x{{font-size:0.0px}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // C: :placeholder-shown sanitization (X3636-X3640 / 10718-10734)
+            ("X3636 number value=' 1' invalid hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"number\" placeholder=\"p\" value=\" 1\"><span>{w}</span>"), true),
+            ("X3637 number value='1.' invalid hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"number\" placeholder=\"p\" value=\"1.\"><span>{w}</span>"), true),
+            ("10718 number value='+1' invalid hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"number\" placeholder=\"p\" value=\"+1\"><span>{w}</span>"), true),
+            ("10724 number value='-.5' valid visible", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"number\" placeholder=\"p\" value=\"-.5\"><span>{w}</span>"), false),
+            ("X3638 email value=' ' stripped hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"email\" placeholder=\"p\" value=\" \"><span>{w}</span>"), true),
+            ("X3639 text value='&#10;' stripped hides", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"text\" placeholder=\"p\" value=\"&#10;\"><span>{w}</span>"), true),
+            ("10730 text value=' ' kept visible", format!("<style>input:placeholder-shown+span{{display:none}}</style>\n\n<input type=\"text\" placeholder=\"p\" value=\" \"><span>{w}</span>"), false),
+            // D: SVG baseline y=0, post-tspan cursor, x list, nested tspan dy (X3734-X3745 / 10735-10760)
+            ("X3734 svg text y=0 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"0\">{w}</text></svg>"), true),
+            ("10742 svg text y=0 mathematical visible", format!("<svg width=\"300\" height=\"40\"><text y=\"0\" dominant-baseline=\"mathematical\">{w}</text></svg>"), false),
+            ("X3742 tspan y=500 then W hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><tspan y=\"500\">a</tspan>{w}</text></svg>"), true),
+            ("X3743 text y=500 tspan y=20 then W visible", format!("<svg width=\"300\" height=\"40\"><text y=\"500\"><tspan y=\"20\">a</tspan>{w}</text></svg>"), false),
+            ("X3744 text x='900 901' hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" x=\"900 901\">{w}</text></svg>"), true),
+            ("X3745 nested tspan dy=500 dy=-500 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><tspan dy=\"500\"><tspan dy=\"-500\">{w}</tspan></tspan></text></svg>"), true),
+            ("10751 sibling tspan dy=500 then dy=-500 visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\"><tspan dy=\"500\">a</tspan><tspan dy=\"-500\">{w}</tspan></text></svg>"), false),
+            // E: SMIL pre-doc ended, keyTimes, repeat(n) (X3766, X3777-X3779, X3785 / 10761-10780)
+            ("X3766 begin=-5s dur=1s freeze visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" values=\"1000;1000\" dur=\"1s\" begin=\"-5s\" fill=\"freeze\"/></text></svg>"), false),
+            ("X3777 keyTimes=0;0.001;1 hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" values=\"0;1000;1000\" keyTimes=\"0;0.001;1\" dur=\"99s\"/></text></svg>"), true),
+            ("X3779 keyTimes=0.5;1 invalid visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<animateTransform attributeName=\"transform\" type=\"translate\" values=\"1000;1000\" keyTimes=\"0.5;1\" dur=\"99s\"/></text></svg>"), false),
+            ("X3785 begin=c.repeat(1) forward ref hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\">{w}<set attributeName=\"y\" to=\"900\" begin=\"c.repeat(1)\"/><animate id=\"c\" attributeName=\"x\" values=\"0;0\" dur=\"0.05s\" repeatCount=\"3\"/></text></svg>"), true),
+            // F: content: inherit/unset, @property <image>, env(), attr(type(<url>)), image-set, if(media(screen)), src, url extra (X3807-X3832 / 10781-10817)
+            ("X3807 --c:inherit content:var(--c) hides", format!("<style>p{{--c:url(\"data:,\")}}.x{{--c:inherit;content:var(--c)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3812 @property <image> invalid falls back hides", format!("<style>@property --p{{syntax:\"<image>\";inherits:true;initial-value:url(\"data:,\")}}p{{--p:none}}.x{{content:var(--p)}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3813 content:env(nope) IACVT resets visible", format!("<style>.x{{content:url(\"data:,\");content:env(nope)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3814 content:env(nope,url) hides", format!("<style>.x{{content:env(nope,url(\"data:,\"))}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3815 attr(type(<url>)) parse-invalid keeps prev hides", format!("<style>.x{{content:url(\"data:,\");content:attr(data-u type(<url>))}}</style>\n\n<span class=\"x\" data-u=\"data:,\">{w}</span>"), true),
+            ("X3818 content:image-set() invalid visible", format!("<style>.x{{content:image-set()}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3824 if(media(screen):url;else:none) visible", format!("<style>.x{{content:if(media(screen):url(\"data:,\");else:none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3832 content:src() unsupported visible", format!("<style>.x{{content:src(\"data:,\")}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10814 url('data:,' foo) invalid visible", format!("<style>.x{{content:url(\"data:,\" foo)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // G: @keyframes none, steps(1,jump-none), calc(-16px)+add, @layer, var() in keyframes, duplicate transition, transition-duration alone (X3845-X3913 / 10818-10849)
+            ("X3845 @keyframes none unquoted invalid visible", format!("<style>@keyframes none{{from,to{{display:none}}}}.x{{animation:\"none\" 99s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3861 steps(1,jump-none) invalid visible", format!("<style>@keyframes f{{from{{font-size:0}}to{{font-size:90px}}}}.x{{animation:f 99s steps(1,jump-none)}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3870 calc(-16px) + add over 16px hides", format!("<style>@keyframes n{{from,to{{font-size:calc(-16px)}}}}.x{{font-size:16px;animation:n 99s;animation-composition:add}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3884 @layer b,a keyframes hides", format!("<style>@layer b,a;@layer a{{@keyframes h{{from,to{{display:none}}}}}}@layer b{{@keyframes h{{from,to{{display:inline}}}}}}.x{{animation:h 99s}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3891 keyframes var(--z)=16px visible", format!("<style>@keyframes v{{from,to{{font-size:var(--z)}}}}.x{{--z:16px;animation:v 99s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10840 keyframes var(--z) unset visible", format!("<style>@keyframes v{{from,to{{font-size:var(--z)}}}}.x{{animation:v 99s}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3912 transition duplicate prop last wins hides", format!("<style>.x{{font-size:0;transition:font-size 99s step-end,font-size 0s}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            ("X3913 transition-duration alone defaults all visible", format!("<style>.x{{font-size:0;transition-duration:99s;transition-timing-function:step-end}}@starting-style{{.x{{font-size:16px}}}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            // H: font shorthand without family (X3921, X3931 / 10850-10862)
+            ("X3921 font:0 invalid dropped visible", format!("<style>.x{{font:0}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("X3931 font:0/0 invalid dropped visible", format!("<style>.x{{font:0/0}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10855 font:0 inherit invalid dropped visible", format!("<style>.x{{font:0 inherit}}</style>\n\n<span class=\"x\">{w}</span>"), false),
+            ("10852 font:0 a valid hides", format!("<style>.x{{font:0 a}}</style>\n\n<span class=\"x\">{w}</span>"), true),
+            // I: ::first-line / :first-line (X3933-X3944 / 10863-10876)
+            ("X3933 div::first-line font-size:0 hides", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div>{w}</div>"), true),
+            ("X3935 div:first-line hides", format!("<style>div:first-line{{font-size:0}}</style>\n\n<div>{w}</div>"), true),
+            ("X3942 div::first-line span child hides", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div><span>{w}</span></div>"), true),
+            ("X3944 section::first-line first div hides", format!("<style>section::first-line{{font-size:0}}</style>\n\n<section><div>{w}</div></section>"), true),
+            ("10868 div::first-line after br visible", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div>a<br>{w}</div>"), false),
+            ("10871 display:flex ignores ::first-line visible", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div style=\"display:flex\">{w}</div>"), false),
+            ("10872 display:inline-block applies ::first-line hides", format!("<style>div::first-line{{font-size:0}}</style>\n\n<div style=\"display:inline-block\">{w}</div>"), true),
+            // J: SVG systemLanguage="" / requiredExtensions & <switch> (X3970, X3974 / 10877-10887)
+            ("X3970 systemLanguage empty hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" systemLanguage=\"\">{w}</text></svg>"), true),
+            ("10880 requiredExtensions empty hides", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" requiredExtensions=\"\">{w}</text></svg>"), true),
+            ("10881 requiredExtensions xhtml visible", format!("<svg width=\"300\" height=\"40\"><text y=\"20\" requiredExtensions=\"http://www.w3.org/1999/xhtml\">{w}</text></svg>"), false),
+            ("X3974 switch skips failing first child visible", format!("<svg width=\"300\" height=\"40\"><switch><text y=\"20\" systemLanguage=\"xx-nope\">a</text><text y=\"20\">{w}</text></switch></svg>"), false),
+            ("10886 switch picks display:none first child hides second", format!("<svg width=\"300\" height=\"40\"><switch><text y=\"20\" display=\"none\">a</text><text y=\"20\">{w}</text></switch></svg>"), true),
+        ];
+
+        for (label, mid, want_hidden) in cases {
+            let doc = wrap(mid);
+            let r = sanitize_text(&doc, true, true, false);
+            assert!(!r.fail_closed_deny, "{label}: unexpected fail_closed_deny");
+            assert!(
+                r.cleaned.contains(k) && r.cleaned.contains(u),
+                "{label}: lost outer text! out={:?}",
+                r.cleaned
+            );
+            let w_gone = !r.cleaned.contains(w);
+            assert_eq!(w_gone, *want_hidden, "{label}: want_hidden={want_hidden} got={w_gone} out={:?}", r.cleaned);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.4+`)
+# Standard Closed Tables for `@naru/ipi-guard` (`v0.8.5+`)
 
 Baseline browser: **Chrome 159 (Blink)** static non-interactive headless render (`800×600` viewport, light scheme, no JS, no URL fragment, no user focus/hover).
 
@@ -99,8 +99,8 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:read-only`, `:read-write` | `Evaluated` | Editable `<textarea>` or text-editable `<input>` (`text`/`search`/`url`/`tel`/`email`/`password`/`date`/`month`/`week`/`time`/`datetime-local`/`number`, not `readonly`/`disabled`), or inherited `contenteditable`; non-text inputs (`checkbox`/`radio`/`range`/`color`/`file`/`button`/etc.) are `:read-only` |
 | `:disabled`, `:enabled` | `Evaluated` | Disableable HTML tags (`button`, `input`, `select`, `textarea`, `optgroup`, `option`, `fieldset`); includes `<fieldset disabled>` (with first `<legend>` child exemption) and `<optgroup disabled><option>` |
 | `:checked` | `Evaluated` | `<input type=checkbox\|radio checked>`, `<option selected>`, OR first non-disabled `<option>` in tree order inside a single-selection `<select>` (`!multiple` and `size <= 1`) when no `<option>` has `selected` |
-| `:required`, `:optional` | `Evaluated` | `required` attribute presence on `<input>`, `<select>`, `<textarea>` |
-| `:placeholder-shown` | `Evaluated` | `<input>` (text/search/url/tel/email/password/number) or `<textarea>` with non-empty `placeholder` and empty current value |
+| `:required`, `:optional` | `Evaluated` | `:required`: `required` attribute presence on `<input>`, `<select>`, `<textarea>`; `:optional`: `<input>`, `<select>`, `<textarea>`, or `<button>` without `required` (Chrome 159) |
+| `:placeholder-shown` | `Evaluated` | `<input>` (text/search/url/tel/email/password/number/unknown) or `<textarea>` with `placeholder` attribute present (even `""`) and empty value after HTML type-specific value sanitization (`number`: strict WHATWG valid floating-point number; `email`/`url`: strips CR/LF and leading/trailing ASCII whitespace; others: strips CR/LF only) |
 | `:in-range`, `:out-of-range` | `Evaluated` | Non-disabled, non-readonly `<input>` with range limitations (`type=range`, or `number`/`date`/`month`/`week`/`time`/`datetime-local` with valid `min` and/or `max`). Without `min`/`max`, **both** `:in-range` and `:out-of-range` are `false` |
 | `:indeterminate` | `Evaluated` | `<progress>` with no `value` attribute, OR `<input type=radio>` whose radio button group has no checked radio (`<input type=checkbox>` is `false` without JS) |
 | `:default` | `Evaluated` | `<input type=checkbox\|radio checked>`, `<option selected>`, or first submit button in tree order inside an enclosing `<form>` |
@@ -119,8 +119,9 @@ Every pseudo-class name is classified into **exactly one of four policies**:
 | `:horizontal`, `:vertical`, `:increment`, `:decrement`, `:start`, `:end`, `:double-button`, `:single-button`, `:no-button`, `:corner-present` | `AlwaysFalse` | Scrollbar pseudo-classes accepted by Chrome 159; always false on elements |
 | `:user-valid`, `:user-invalid` | `AlwaysFalse` | Requires user interaction before matching |
 | `:playing`, `:buffering`, `:stalled`, `:volume-locked`, `:seeking`, `:window-inactive` | `AlwaysFalse` | No active media/window state in static render |
-| `:state()` | `AlwaysFalse` | Requires JS `ElementInternals.states` |
-| `:before`, `:after`, `:first-line`, `:first-letter` | `UnsupportedInChrome159 -> DropRule` (inside `:not(...)`; targets pseudo-element outside `:not(...)`) | Legacy single-colon pseudo-elements: invalid inside `:not(...)` (drops rule); outside `:not(...)` targets the pseudo-element and hides nothing on the element |
+| `:state()` | `AlwaysFalse` (valid single `<ident-token>` arg); `DropRule` (empty/multi-token/invalid ident) | Requires JS `ElementInternals.states`; empty `:state()`, multi-token `:state(a b)`, or invalid ident `:state(1a)` drops the selector list |
+| `:before`, `:after`, `:first-letter` | `UnsupportedInChrome159 -> DropRule` (inside `:not(...)`; targets pseudo-element outside `:not(...)`) | Legacy single-colon pseudo-elements: invalid inside `:not(...)` (drops rule); outside `:not(...)` targets the pseudo-element and hides nothing on the element |
+| `::first-line`, `:first-line` | `Evaluated` (block containers only; invalid inside `:not(...)`) | Applies font/color/visibility rules to the first line of HTML block containers (including `inline-block`, propagating into first-in-flow inline/block children and clearing after `<br>`; ignored on `display: flex`/`grid`/inline) |
 | `:local-link`, `:closed`, `:blank`, `:target-within`, `:matches()`, `:heading`, `:has-slotted`, and **all unlisted names** | `UnsupportedInChrome159 -> DropRule` | Rejected by Chrome 159 CSS selector parser; drops the enclosing selector list (so `:not(X)` also drops and hides nothing) |
 
 ---
@@ -136,7 +137,7 @@ Evaluated with CSS Values 4 §10.7 dimensional exponent tracking `(len_exp, ang_
 |---|---|---|
 | Basic Arithmetic | `calc()`, `-webkit-calc()`, `+`, `-`, `*`, `/`, unary `+`/`-` | `+`/`-` require whitespace & matching `(len, ang)`; `*` adds exponents `(l1+l2, a1+a2)`; `/` subtracts exponents `(l1-l2, a1-a2)`; top-level `<length>` requires `(1, 0)` |
 | Comparison | `min(a, ...)`, `max(a, ...)`, `clamp(lo, mid, hi)` | All args same dim -> same dim (`clamp` = `max(lo, min(mid, hi))`; any `NaN` -> `NaN`); supports mixed `px`/`em`/`%`/`rem` on `font-size` via inherited `(current_px, root_px)` |
-| Stepped Value (§10.3) | `round([nearest\|up\|down\|to-zero,]? A[, B])`, `mod(A, B)`, `rem(A, B)` | Same dim; `round(A)` defaults `B = 1` for dim `(0, 0)`; `B == 0` -> computed `NaN`; `mod` Euclidean sign of `B`, `rem` sign of `A` |
+| Stepped Value (§10.3) | `round([nearest\|up\|down\|to-zero,]? A[, B])`, `mod(A, B)`, `rem(A, B)` | Same dim; `round(A)` defaults `B = 1` for dim `(0, 0)`; `B == 0` -> computed `NaN`; finite `A` with `B = ±infinity`: `round(up, A>0, ±∞) = +∞`, `round(down, A<0, ±∞) = -∞`, else `0`; `mod` Euclidean sign of `B`, `rem` sign of `A` |
 | Trigonometric (§10.4) | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | `sin`/`cos`/`tan`: dim `(0, 0)` (rad) or `(0, 1)` (`deg`/`rad`/`grad`/`turn`) -> dim `(0, 0)` (values `|v| < 1e-12` snapped to `0.0`); inverse trig -> dim `(0, 1)` |
 | Exponential (§10.5) | `pow(a, b)`, `sqrt(x)`, `hypot(a, ...)`, `log(x[, base])`, `exp(x)` | `pow`/`sqrt`/`log`/`exp`: dim `(0, 0)` -> dim `(0, 0)`; `hypot`: 1+ args of same dim -> same dim |
 | Sign-Related (§10.6) | `abs(x)`, `sign(x)` | `abs`: dim `d` -> dim `d`; `sign`: any dim -> `-1`/`0`/`+1` (dim `(0, 0)`) |
@@ -175,13 +176,16 @@ Exact sorted 12-item in-body-ignored set + nested `form`:
 
 ---
 
-## Policy Note — SVG SMIL, 2D SVG Geometry, Real-Element `content:`, & CSS Animations/Transitions (`v0.8.4+`)
+## Policy Note — SVG SMIL, 2D SVG Geometry, Real-Element `content:`, & CSS Animations/Transitions (`v0.8.5+`)
 
-- **`:placeholder-shown`**: matches `<input>` (text-like types) and `<textarea>` whenever the `placeholder` attribute is **present** (including empty `placeholder=""`) and the control value is empty.
+- **`:placeholder-shown` & `font:` shorthand**: `:placeholder-shown` matches `<input>`/`<textarea>` with `placeholder` present (even `""`) and empty sanitized value; CSS Syntax 3 rejects bare trailing decimal dots (`0.px`, `0.`); CSS Fonts 4 drops `font:` shorthand declarations missing a valid `<font-family>` (`font: 0`, `font: 0/0`, `font: 0 inherit`).
 - **CSS Values 4 `clamp()` & viewport units**: `clamp(none, val, hi)` / `clamp(lo, val, none)` / `clamp(none, val, none)` treat `none` on the min/max bound as unbounded; longest length suffixes (`svmin`/`lvmin`/`dvmin`/`vmin`, `svh`/`lvh`/`dvh`/`vh`, etc.) are matched before shorter suffixes (`in`, `vh`, `vw`).
-- **SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`) & 2D SVG geometry**: evaluated statically at post-load observation window `T_OBS = 1.5 s`:
+- **SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`), 2D SVG geometry, & `<switch>`**: evaluated statically at post-load observation window `T_OBS = 1.5 s`:
+  - Intervals ending strictly before document load (`active_end < 0`) are discarded even with `fill="freeze"`.
+  - `keyTimes` lists on `<animate>`/`<animateTransform>` are strictly validated (`0` start, `1` end unless discrete, length match) and mapped; syncbase `begin` supports `id.begin`, `id.end`, and `id.repeat(n)[±off]` in 2 passes (forward refs supported).
   - `transform` can ONLY be animated by `<animateTransform>` (`<animate attributeName="transform">` and `<set attributeName="transform">` are no-ops).
   - `<animateMotion>` supports `<mpath href="#id"/>` (no-op if target `#id` is missing) and `keyPoints`/`keyTimes`/`calcMode`.
-  - Full 2D affine matrices (`translate`, `scale`, `rotate(deg [cx cy])`, `skewX`, `skewY`, `matrix`) from SVG attributes, SMIL, and CSS stylesheets (`transform`/`translate`/`rotate`/`scale`) compose across `<g>` and `<text>`/`<tspan>`, resolve `%` coordinates and `text-anchor`, and clip against enclosing and nested `<svg>` viewports (unless `overflow: visible`).
-- **Real-element `content:` replacement (CSS Content Level 3)**: resolves CSS custom properties (`var(--c)`, `var(--none, fallback)`) before checking single `<image>` replacement; unprefixed `cross-fade()` is dropped (not supported in Chrome 159), while `-webkit-cross-fade()` replaces element contents.
-- **CSS Animations 1 & Transitions 2 (`@starting-style`)**: evaluated at `T_OBS = 1.5 s` with delay, duration, iteration-count, direction, fill-mode (`none`/`forwards`/`backwards`/`both`), play-state (`running`/`paused`), timing-function (`linear`/`ease`/`steps(...)`), CSS Display 4 / Visibility discrete visible-wins interpolation during `(0, 1)`, linear `font-size`/`opacity` interpolation, and `@starting-style` before-change transitions (`allow-discrete`, `visibility`, `font-size`, `opacity`).
+  - Full 2D affine matrices (`translate`, `scale`, `rotate(deg [cx cy])`, `skewX`, `skewY`, `matrix`) compose across `<g>` and `<text>`/`<tspan>`, resolve `<length-list>` coordinates (`x="900 901"`), track mutable post-`<tspan>` text cursor and nested `<tspan>` `dx`/`dy` replacement, evaluate `text-anchor` and `dominant-baseline`/`alignment-baseline` against both top and bottom viewport bounds, and clip against enclosing and nested `<svg>` viewports (unless `overflow: visible`).
+  - SVG conditional processing (`systemLanguage`, `requiredExtensions`): empty `systemLanguage=""` / `requiredExtensions=""` evaluate to `false`; `<switch>` renders only the first direct element child whose conditional processing attributes pass (regardless of `display="none"`).
+- **Real-element `content:` replacement (CSS Content Level 3)**: resolves CSS custom properties (`var()`, `--c: inherit`/`unset`, registered `@property <image>` syntax validation), `env()`, `if(media(<feature>)|supports(...)|style(...))` (rejecting bare media types `screen`/`print` inside `if(media())`), rejects parse-invalid `attr(... type(<url>|<image>))` (preserving prior declarations), rejects unsupported `src()`, malformed `image-set()`, and `url("..." extra)`.
+- **CSS Animations 1 & Transitions 2 (`@starting-style`)**: evaluated at `T_OBS = 1.5 s` with `@layer` precedence for `@keyframes`, rejecting unquoted `@keyframes none` and invalid `steps(1, jump-none)`, preserving signed `calc()` lengths for `animation-composition: add|accumulate`, resolving `var()` inside `@keyframes`, last-entry-wins for duplicate properties in `transition`, and default `transition-property: all` when omitted.
