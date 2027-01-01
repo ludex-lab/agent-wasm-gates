@@ -1,8 +1,9 @@
 {
   "name": "@ludex/agent-wasm-gates-naia-bridge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
-  "description": "Zero-dependency NAIA (naia-bridge / naia-mcp / naia-adk) WASI middleware adapter for agent-wasm-gates",
+  "description": "Independent third-party zero-dependency NAIA (naia-agent / naia-bridge / naia-mcp / naia-adk) WASI security middleware for agent-wasm-gates",
+  "keywords": ["naia", "third-party", "wasm", "wasi", "agent-security", "ipi-guard", "mcp"],
   "type": "module",
   "license": "Apache-2.0",
   "engines": {

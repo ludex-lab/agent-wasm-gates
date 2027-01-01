@@ -4,16 +4,16 @@ Air-gapped **WASI Preview 2 (`wasm32-wasip2`)** & **import-0 Core WASM (`wasm32-
 
 > **Immune-System Security Model:** Treat deterministic WASM gates as **Stage 1 innate immunity** (`< 2 ms` warm `.cwasm`, `$0` API cost, zero host privileges) positioned outside the probabilistic LLM loop — blocking concealed prompt injections, encoded supply-chain skill payloads, tool-schema widening, and privacy leaks before any model sees untrusted text, while optionally handing ambiguous natural-language payloads to a **Stage 2** local SLM/human review queue.
 
-## Gate Catalog (`v0.7.0` Public Beta)
+## Gate Catalog (`v0.7.1`)
 
 | Priority | Gate | Version | Hooks | Target & Size | Role |
 |---:|---|---|---|---|---|
 | `300` | `@naru/tool-schema-pin` | `v0.2.2` | `model.before_call`, `tool.before_execute` | `wasm32-wasip2` (`159 KiB`) | Pins tool schemas & blocks mid-session argument widening |
-| `275` | `@naru/skill-intake-guard` | **`v0.1.4`** | `tool.after_execute` | `wasm32-wasip2` (`169 KiB`) | Blocks external `SKILL.md` covert payloads (Base64, Hex, ROT13, single & double URL-`%xx`, ASCII decimal, reversed strings — conservative 1-axis on encoded payloads; 2-axis secrecy+action on plaintext) with dual-action `deny` + `[QUARANTINED]` rewrite & zero payload echo |
+| `275` | `@naru/skill-intake-guard` | `v0.1.4` | `tool.after_execute` | `wasm32-wasip2` (`168 KiB`) | Blocks external `SKILL.md` covert payloads (Base64, Hex, ROT13, single & double URL-`%xx`, ASCII decimal, reversed strings — conservative 1-axis on encoded payloads; 2-axis secrecy+action on plaintext) with dual-action `deny` + `[QUARANTINED]` rewrite & zero payload echo |
 | `250` | `@yeoul/boundary-guard` | `v0.2.1` | `tool.before_execute`, `model.after_response` | `wasm32-wasip2` (`153 KiB`) | Blocks private POSIX/Windows path reads & redacts outward host-path / identity leaks |
 | `225` | `@yeoul/output-hygiene-guard` | `v0.1.0` | `model.after_response` | `wasm32-wasip2` (`144 KiB`) | Deterministic outbound hygiene (empty replies, leaked control/reasoning tokens, script corruption, CRLF-safe) |
-| `200` | `@naru/ipi-guard` | **`v0.7.0`** | `tool.after_execute` | `wasm32-wasip2` (`1.4 MiB`) | 3-pass IPI sanitizer (Unicode tags/bidi, CommonMark 0.31 / HTML5 DOM, Declarative Shadow DOM + `:host`/`::slotted`/`::part`/`exportparts`/shadow `var()`/CSS Nesting/`@container`/`@scope`, **Closed-Grammar CSS Allowlist** & Kleene 3-valued logic; continuously audited across 2,000+ Chrome 159 oracle cases) |
-| — | `naru_ipi_guard_core` | **`v0.7.0`** | Direct ABI v1 (`inspect`) | `wasm32-unknown-unknown` (**0 imports**, `1.3 MiB`) | Exact same `@naru/ipi-guard` engine compiled for `wasmi` / `no_std` embedded, Tauri Rust, & AI OS kernels |
+| `200` | `@naru/ipi-guard` | **`v0.8.7`** | `tool.after_execute` | `wasm32-wasip2` (`1.8 MiB`) | 3-pass IPI sanitizer (Unicode tags/bidi, CommonMark 0.31 / HTML5 DOM, Declarative Shadow DOM + `:host`/`::slotted`/`::part`/`exportparts`/shadow `var()`/CSS Nesting/`@container`/`@scope`/`@function`/CSS `if()`/SVG SMIL, **Closed-Grammar CSS Allowlist** & Kleene 3-valued logic; audited across **71 blind Chrome 159 rounds / 4,995 sealed cases**, Round 70 `855/855` & Round 71 `195/195`) |
+| — | `naru_ipi_guard_core` | **`v0.8.7`** | Direct ABI v1 (`inspect`) | `wasm32-unknown-unknown` (**0 imports**, `1.6 MiB`) | Exact same `@naru/ipi-guard` engine compiled for `wasmi` / `no_std` embedded, Tauri Rust, & AI OS kernels |
 
 ## Design Principles
 
@@ -61,14 +61,16 @@ python3 -B -m unittest discover -s adapters/python
 bash scripts/audit-public-release.sh
 ```
 
-### Host Integrations & Docs
+### Use It Your Way — Host Integrations & Docs
+
+Pick a single gate or the full 5-gate stack with zero framework lock-in — see **[docs/ADOPTION-GUIDE.md](docs/ADOPTION-GUIDE.md)** for a pick-a-gate matrix and 6 drop-in integration patterns:
 
 - **Claude Code hooks:** Copy [adapters/claude-code/settings.snippet.json](adapters/claude-code/settings.snippet.json) into `.claude/settings.json` and point it to [adapters/claude-code/hook.sh](adapters/claude-code/hook.sh).
 - **Codex CLI / Shell wrappers:** Invoke [adapters/codex-cli/hook.sh](adapters/codex-cli/hook.sh) on `tool.before_execute`, `tool.after_execute`, or `model.after_response`.
 - **Python 3 SDK & 2-Stage Immune Intake (stdlib-only):** See [adapters/python/README.md](adapters/python/README.md) — `WasmGateClient` ([wasm_gate_client.py](adapters/python/wasm_gate_client.py), `--sha256` / `--precompile` / `--cache-readonly --cwasm-sha256`) and `TwoStageIntakeGuard` ([two_stage_intake.py](adapters/python/two_stage_intake.py), Stage 1 WASM → loopback local SLM → fail-closed `HUMAN_REVIEW_PENDING`, incl. 2-carrier `inspect_pair`).
-- **Node.js / TypeScript SDK (zero-dep ESM + `.d.ts`):** See [adapters/node/README.md](adapters/node/README.md) — async & sync `WasmGateClient` ([wasm-gate-client.mjs](adapters/node/wasm-gate-client.mjs)) with mandatory SHA-256 pinning and hardened `.cwasm` AOT cache; tested via `node --test adapters/node/wasm-gate-client.test.mjs`.
-- **NAIA Ecosystem Middleware (`naia-bridge` / `naia-mcp` / `naia-adk`):** Ready-to-use zero-dep adapter in [adapters/naia-bridge/](adapters/naia-bridge/README.md) ([naia-wasm-gate.mjs](adapters/naia-bridge/naia-wasm-gate.mjs), tested via `node --test adapters/naia-bridge/naia-wasm-gate.test.mjs`) + architecture & Tauri/Rust guide in [docs/integrations/naia.md](docs/integrations/naia.md).
-- **Deep dives:** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/ipi-guard-css-allowlist.md](docs/ipi-guard-css-allowlist.md), [SECURITY.md](SECURITY.md), and [docs/PUBLIC-RELEASE-CHECKLIST.md](docs/PUBLIC-RELEASE-CHECKLIST.md).
+- **Node.js / TypeScript & MCP SDK (zero-dep ESM + `.d.ts`):** See [adapters/node/README.md](adapters/node/README.md) — async & sync `WasmGateClient` ([wasm-gate-client.mjs](adapters/node/wasm-gate-client.mjs)) with mandatory SHA-256 pinning and hardened `.cwasm` AOT cache; tested via `node --test adapters/node/wasm-gate-client.test.mjs`.
+- **Third-Party NAIA Middleware (`naia-agent` / `naia-adk` / `naia-bridge` / `naia-mcp`):** Independent Apache-2.0 drop-in adapter in [adapters/naia-bridge/](adapters/naia-bridge/README.md) — 1-line `makeWasmGuardedToolExecutor` decorator ([naia-tool-executor-guard.mjs](adapters/naia-bridge/naia-tool-executor-guard.mjs)), `validate-skill-body-wasm.sh` CI scanner, and [naia-wasm-gate.mjs](adapters/naia-bridge/naia-wasm-gate.mjs) (`7/7` E2E PASS) + architecture & Tauri/Rust guide in [docs/integrations/naia.md](docs/integrations/naia.md).
+- **Deep dives:** Read [docs/ADOPTION-GUIDE.md](docs/ADOPTION-GUIDE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/ipi-guard-css-allowlist.md](docs/ipi-guard-css-allowlist.md), [docs/STANDARD_CLOSED_TABLES.md](docs/STANDARD_CLOSED_TABLES.md), [SECURITY.md](SECURITY.md), and [docs/PUBLIC-RELEASE-CHECKLIST.md](docs/PUBLIC-RELEASE-CHECKLIST.md).
 
 ## Contributing (Branch & PR Convention)
 
@@ -76,7 +78,7 @@ bash scripts/audit-public-release.sh
 - Keep all fixtures UTF-8 + `LF` (`.gitattributes` enforces this automatically).
 - Every gate PR must include `Cargo.toml`, `Cargo.lock`, generic `manifest.toml`, `src/lib.rs`, and deterministic fixture assertions.
 
-## Contract Scope & Known Limitations (`@naru/ipi-guard` v0.7.0)
+## Contract Scope & Known Limitations (`@naru/ipi-guard` v0.8.7 / Suite `v0.7.1`)
 
 - **Output format notice (HTML vs sanitized text):** When `@naru/ipi-guard` returns `allow`, callers receive the original input untouched (HTML or Markdown). When hidden HTML/CSS markup is stripped (`rewrite`) and DOM recovery runs: (a) non-HTML text/code outputs with only HTML comments recover surgically via CommonMark HTML-event byte offsets (preserving 100% of 4/6/8/12-space indentation and blank lines with no wrapper tag), (b) other non-HTML outputs recover via Markdown/plain/`<pre>` (note `<pre>` fallback from CommonMark-parsed DOM does not preserve original 4-space code-block indentation), and (c) standalone HTML5 web pages recover as sanitized `<p>...</p>` paragraph blocks (whitespace-normalized). Downstream readers should accept either HTML or sanitized text/paragraph blocks.
 - **Closed-Grammar CSS Allowlist (v0.6.5):** See [docs/ipi-guard-css-allowlist.md](docs/ipi-guard-css-allowlist.md) for the exact published allowlist of at-rules, `@media`/`@container` features, math functions/constants (`calc`/`min`/`max`/`clamp`/`abs`/`sign`/`sqrt`/`infinity`/`pi`/`e`, including responsive `font-size: clamp/calc`), `@property` syntaxes (including `<length>`/`<number>` `calc()` and 148-color RGBA canonicalization), selectors, and box-containment/collapse (`height:0`/`max-height:0` + `overflow:hidden|clip`) rules, plus Kleene 3-valued fail-closed semantics (`not(Unknown) = Unknown → True` on hiding rules) for constructs outside the allowlist.
@@ -107,7 +109,7 @@ bash scripts/audit-public-release.sh
 
 For `wasmi` / `no_std` kernel hosts (`wasm32-unknown-unknown`, **0 imports**, reproducible via `scripts/build-gates.sh`), `gates/ipi-guard-core/naru_ipi_guard_core.wasm` exports the exact same sanitizer engine (`gates/ipi-guard/src/engine.rs`) with a fixed 32-byte little-endian ABI:
 
-- **Exports:** `memory` (initial `22` pages = `1,408 KiB`; typical peak `23–25` pages per fresh instance), `abi_version() -> u32` (`1`), `gate_version() -> u32` (`0x0000_0700` = `(major<<16)|(minor<<8)|patch`), `alloc(len: u32) -> u32`, `dealloc(ptr: u32, len: u32)`, `inspect(ptr: u32, len: u32, flags: u32) -> u32`.
+- **Exports:** `memory` (initial `22` pages = `1,408 KiB`; typical peak `23–25` pages per fresh instance), `abi_version() -> u32` (`1`), `gate_version() -> u32` (`0x0000_0807` = `(major<<16)|(minor<<8)|patch`), `alloc(len: u32) -> u32`, `dealloc(ptr: u32, len: u32)`, `inspect(ptr: u32, len: u32, flags: u32) -> u32`.
 - **Shadow verification vectors:** Releases ship `fixtures/core-vectors.tsv` (pinned in `SHA256SUMS.txt`: `id`, `expected_verdict`, `forbidden_substring`, `required_substring`, `input_utf8`) for pre-cutover shadow validation.
 - **Call flow (fresh `Store`/`Instance` recommended per message):**
   1. Call `in_ptr = alloc(input.len())` and write UTF-8 input bytes to `memory[in_ptr .. in_ptr + len]`.

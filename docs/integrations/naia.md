@@ -1,6 +1,29 @@
-# Integrating `agent-wasm-gates` with NAIA (`naia-shell` · `naia-agent` · `naia-adk`)
+# Third-Party NAIA Integration: `agent-wasm-gates` (`v0.7.1`)
 
-`agent-wasm-gates` is a host-agnostic, capability-zero (`imports=0` / WASI Preview 2) deterministic security boundary licensed under Apache-2.0. Because NAIA separates **Brain (`naia-agent`) · Body (`naia-shell`) · Environment (`naia-bridge`, `naia-mcp`, sidecars) · Workspace (`naia-adk`)** over TypeScript/Node 22 and Tauri Rust, `agent-wasm-gates` drops cleanly into four concrete NAIA trust boundaries without modifying LLM prompts or adding network calls.
+`agent-wasm-gates` is an **independent third-party**, host-agnostic, capability-zero (`imports=0` / WASI Preview 2) deterministic security boundary licensed under Apache-2.0. Because NAIA separates **Brain (`naia-agent`) · Body (`naia-shell`) · Environment (`naia-bridge`, `naia-mcp`, sidecars) · Workspace (`naia-adk`)** over TypeScript/Node 22 and Tauri Rust, `agent-wasm-gates` drops in cleanly as an optional third-party middleware layer **without modifying NAIA core, LLM prompts, or adding network calls**.
+
+### Quickest Third-Party Entrypoints (`adapters/naia-bridge`)
+
+1. **1-Line `naia-agent` `ToolExecutorPort` Decorator (`makeWasmGuardedToolExecutor`):**
+   ```ts
+   import { createNaiaWasmGate } from "./adapters/naia-bridge/naia-wasm-gate.mjs";
+   import { makeWasmGuardedToolExecutor } from "./adapters/naia-bridge/naia-tool-executor-guard.mjs";
+
+   const wasmGate = await createNaiaWasmGate({
+     repoRoot: "/path/to/agent-wasm-gates",
+     cacheDir: "/tmp/naia-wasm-cache",
+   });
+   const guardedTools = makeWasmGuardedToolExecutor(
+     makeCompositeToolExecutor([builtinExec, adkSkillExec, mcpExec, appExec]),
+     wasmGate,
+   );
+   ```
+   Preserves `ToolExecutorPort`'s `no-throw` / `AbortSignal` contract while guarding pre-execution paths, `SKILL.md` covert payloads, and external tool HTML/CSS/Shadow DOM outputs (`7/7` E2E verified).
+2. **Companion `naia-adk` `SKILL.md` Body Scanner (`validate-skill-body-wasm.sh`):**
+   Pairs with `validate-skill-frontmatter.sh` to deterministically scan `skills/*/SKILL.md` bodies in CI or registration (`exit 2` fail-closed on hidden IPI or Base64/Hex/ROT13/URL/ASCII payloads):
+   ```bash
+   bash adapters/naia-bridge/validate-skill-body-wasm.sh /path/to/naia-adk/skills
+   ```
 
 ---
 
