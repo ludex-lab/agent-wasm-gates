@@ -30,7 +30,7 @@
           <span class="badge primary">v0.7.1 Released</span>
           <span class="badge">Apache-2.0</span>
           <span class="badge">0 Network · 0 FS · 0 Env</span>
-          <span class="badge">macOS · Windows · Linux</span>
+          <span class="badge">macOS · Win11 · Linux (hash/core)</span>
         </div>
         <h1>Capability-zero WASM barriers outside the prompt.</h1>
         <p class="lead">
@@ -54,7 +54,7 @@
           </div>
           <div class="stat">
             <div class="stat-val">18 / 18 SHA-256</div>
-            <div class="stat-label">Verified across macOS arm64 (6/6 bit-identical), Windows 11 (0 rebuild), and Linux</div>
+            <div class="stat-label">macOS (6/6 bit-identical), Win11 (0 rebuild), Linux (hash + core 12/12; WASI gates not run on Linux)</div>
           </div>
           <div class="stat">
             <div class="stat-val">4,995 cases</div>
@@ -262,7 +262,8 @@ const guardedTools = makeWasmGuardedToolExecutor(
         <h2>Reproducible verification &amp; pinned hashes (<code>v0.7.1</code>)</h2>
         <p class="sec-sub">
           All six <code>.wasm</code> binaries are built reproducibly with <code>--remap-path-prefix</code> and <code>--locked</code>,
-          verified across macOS arm64, Windows 11 x86_64 (0 <code>rustc</code>, 0 WSL2), and Linux.
+          verified on macOS arm64 (full rebuild &amp; suite), Windows 11 x86_64 (0 <code>rustc</code>, 0 WSL2, full <code>.cwasm</code> &amp; 5-WASI),
+          and Linux (<code>SHA256SUMS.txt</code> 18/18, core vectors 12/12, 0 imports; WASI P2 gates not executed on Linux).
         </p>
 
         <div class="table-wrap" style="margin-bottom: 20px;">
@@ -334,8 +335,8 @@ const guardedTools = makeWasmGuardedToolExecutor(
                 <td><code>SHA256SUMS.txt</code> 18/18 OK (0 CRLF, 0 rebuild) · core <code>.cwasm</code> load <strong>0.20 ms</strong> (1,513.7x vs cold) / call 0.515–0.624 ms · WASI <code>.cwasm</code> load <strong>0.34 ms</strong> (1,011.3x) / call 0.539–0.702 ms · core vectors 12/12 · 5-WASI canonical 11/11</td>
               </tr>
               <tr>
-                <td><strong>Linux</strong> (independent download check)</td>
-                <td><code>SHA256SUMS.txt</code> 18/18 OK · core vectors 12/12 · verified 0 imports on <code>naru_ipi_guard_core.wasm</code></td>
+                <td><strong>Linux</strong> (hash &amp; core binary check only)</td>
+                <td><code>SHA256SUMS.txt</code> 18/18 OK · core vectors 12/12 · verified 0 imports on <code>naru_ipi_guard_core.wasm</code> <em>(the 5 WASI P2 gates were not run on Linux)</em></td>
               </tr>
               <tr>
                 <td><strong>Chrome 159 blind audit</strong> (separated-workspace internal auditor)</td>
