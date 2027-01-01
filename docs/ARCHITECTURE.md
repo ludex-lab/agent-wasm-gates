@@ -39,7 +39,7 @@
 
 ## 1.5 Two-Stage Immune Architecture (Innate WASM + Optional Adaptive Local SLM)
 
-Deterministic WASM gates excel at **known and structural concealment** (`< 2 ms` warm `.cwasm`, `$0` API cost, 0% false positives on benign documentation), whereas completely novel natural-language phrasing or multi-file split-carrier instructions (e.g., a benign parameterized `SKILL.md` paired with an external variable map) benefit from semantic inspection:
+Deterministic WASM gates excel at **known and structural concealment** (`< 1 ms` in-process `.cwasm` load/call; `~39–55 ms` warm CLI hook subprocess median; `$0` API cost), whereas completely novel natural-language phrasing or multi-file split-carrier instructions (e.g., a benign parameterized `SKILL.md` paired with an external variable map) benefit from semantic inspection:
 
 - **Stage 1 (Innate Immunity — `agent-wasm-gates`):** Blocks structural concealment, encoded directives (Base64/Hex/ROT13/URL-`%xx`/ASCII-decimal/reversed), hidden HTML/CSS/SVG/MathML, schema drift, and boundary leaks deterministically before any LLM sees the payload.
 - **Stage 2 (Adaptive Immunity — Optional Local 4B–8B SLM or Human Queue):** Inspects surviving external skill/brief payloads and routes suspicious natural-language or cross-carrier combinations to `HUMAN_REVIEW_PENDING` rather than silent auto-approval. Cross-OS benchmarks (Windows 11 x86_64 + RTX 4070 Ti `qwen3.5:4b`, `ledger/batang-windows-x86_64-proof.md`) measured `1.54 ms` median Stage 1 + `~248 ms` Stage 2 with `0/20` false positives on benign/hard-negative skills and `20/20` attack isolation on synthetic evaluation sets.
