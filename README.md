@@ -1,5 +1,7 @@
 # `agent-wasm-gates`
 
+> **Docs & Interactive Gate Picker:** https://ludex-lab.github.io/agent-wasm-gates/ · **Latest Release:** [`v0.7.1`](https://github.com/ludex-lab/agent-wasm-gates/releases/tag/v0.7.1)
+
 Air-gapped **WASI Preview 2 (`wasm32-wasip2`)** & **import-0 Core WASM (`wasm32-unknown-unknown`)** security gates implementing the `sakanacode:middleware@0.1.0` (`middleware.wit`) interface — built as the **Organum** deterministic runtime boundary and ready for **any** AI coding agent, MCP server, or CLI hook (**Claude Code**, **Codex CLI**, **NAIA** [`naia-bridge` / `naia-mcp` / `naia-adk`], Antigravity, Cursor, `sakanacode-core`, `wasmi` kernels, or custom Python/Node/Rust adapters).
 
 > **Immune-System Security Model:** Treat deterministic WASM gates as **Stage 1 innate barrier** (`< 1 ms` in-process `.cwasm` load/call; `~39–55 ms` warm CLI hook subprocess median; `$0` API cost; zero host privileges) positioned outside the probabilistic LLM loop — blocking concealed prompt injections, encoded supply-chain skill payloads, tool-schema widening, and privacy leaks before any model sees untrusted text, while optionally handing ambiguous natural-language payloads to a **Stage 2** local SLM/human review queue.

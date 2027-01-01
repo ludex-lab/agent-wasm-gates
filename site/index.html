@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-wasm-gates — Capability-Zero WebAssembly Security Gates for AI Agents</title>
+  <meta name="description" content="Pick-what-you-need, capability-zero WebAssembly (WASI Preview 2 + import-0 Core WASM) security gates for Claude Code, Codex CLI, Python, Node/MCP, NAIA, and Rust/Tauri agents. Apache-2.0." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#top"><span class="brand-dot"></span>agent-wasm-gates</a>
+      <nav class="nav">
+        <a href="#pick" class="hide-sm">Pick Gates</a>
+        <a href="#integrate">Integrate</a>
+        <a href="#verification" class="hide-sm">Verification</a>
+        <a href="#limits" class="hide-sm">Scope &amp; Limits</a>
+        <a href="https://github.com/ludex-lab/agent-wasm-gates/releases/tag/v0.7.1">v0.7.1</a>
+        <a href="https://github.com/ludex-lab/agent-wasm-gates">GitHub</a>
+        <button id="theme-toggle" class="theme-btn" type="button" aria-label="Toggle color theme">dark</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="badge-row">
+          <span class="badge primary">v0.7.1 Released</span>
+          <span class="badge">Apache-2.0</span>
+          <span class="badge">0 Network · 0 FS · 0 Env</span>
+          <span class="badge">macOS · Windows · Linux</span>
+        </div>
+        <h1>Capability-zero WASM barriers outside the prompt.</h1>
+        <p class="lead">
+          Six deterministic, hash-pinned WebAssembly security gates for AI coding agents, MCP servers, and skill loaders.
+          Pick one gate or chain all five—zero host privileges, zero API cost, and zero framework lock-in.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="#integrate">Drop into your stack</a>
+          <a class="btn" href="https://github.com/ludex-lab/agent-wasm-gates/releases/tag/v0.7.1">Download v0.7.1 binaries</a>
+          <a class="btn" href="https://github.com/ludex-lab/agent-wasm-gates/blob/main/docs/ADOPTION-GUIDE.md">Adoption Guide</a>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-val">0 imports</div>
+            <div class="stat-label">Core WASM binary (<code>naru_ipi_guard_core.wasm</code>) &amp; capability-zero WASI P2 gates</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">0.20 ms / 39–55 ms</div>
+            <div class="stat-label">In-process <code>.cwasm</code> load (Win11) vs. warm CLI hook subprocess median</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">18 / 18 SHA-256</div>
+            <div class="stat-label">Verified across macOS arm64 (6/6 bit-identical), Windows 11 (0 rebuild), and Linux</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">4,995 cases</div>
+            <div class="stat-label">71 Chrome 159 blind rounds (first-try &amp; post-fix scores published below)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pick">
+      <div class="wrap">
+        <h2>Pick only the gate(s) you need</h2>
+        <p class="sec-sub">
+          Every gate is an independent <code>.wasm</code> binary verified fail-closed via <code>--sha256</code> and read-only <code>.cwasm</code> AOT pinning.
+          Toggle any subset below to generate your exact command.
+        </p>
+        <div class="picker-grid">
+          <div id="gate-picker-list" class="gate-list"></div>
+          <div class="picker-out">
+            <h3>Active priority chain</h3>
+            <div id="picker-chain" class="chain-bar"></div>
+            <div class="code-box">
+              <div class="code-head">
+                <span>bash — pinned execution</span>
+                <button class="copy-btn" type="button" data-copy-target="picker-cmd">Copy</button>
+              </div>
+              <pre><code id="picker-cmd"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="integrate">
+      <div class="wrap">
+        <h2>Drop into any host runtime</h2>
+        <p class="sec-sub">
+          Use the native <code>agent-wasm-gate</code> CLI runner, zero-dependency Python or Node/TypeScript clients, CI skill scanners,
+          third-party NAIA middleware, or embed the <code>imports=0</code> core binary directly in Rust.
+        </p>
+
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" type="button" data-tab="quickstart">60s Verify</button>
+          <button class="tab-btn" type="button" data-tab="claude">Claude Code / Codex</button>
+          <button class="tab-btn" type="button" data-tab="node">Node / TS / MCP</button>
+          <button class="tab-btn" type="button" data-tab="python">Python 3</button>
+          <button class="tab-btn" type="button" data-tab="ci">CI SKILL.md Scanner</button>
+          <button class="tab-btn" type="button" data-tab="naia">NAIA 3rd-Party</button>
+          <button class="tab-btn" type="button" data-tab="rust">Rust / Tauri (imports=0)</button>
+        </div>
+
+        <div id="tab-quickstart" class="tab-panel active">
+          <div class="panel-card">
+            <p>Clone <code>v0.7.1</code>, build the air-gapped runner, verify all 18 pinned SHA-256 hashes, and run the offline 3-scenario demo.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>bash — quick start</span>
+                <button class="copy-btn" type="button" data-copy-target="code-quickstart">Copy</button>
+              </div>
+              <pre><code id="code-quickstart">git clone https://github.com/ludex-lab/agent-wasm-gates.git &amp;&amp; cd agent-wasm-gates
+git checkout v0.7.1
+cargo build --release --manifest-path runner/Cargo.toml --locked
+# Download the 6 release .wasm binaries from GitHub Release v0.7.1 (or run bash scripts/build-gates.sh)
+shasum -a 256 -c SHA256SUMS.txt
+bash scripts/demo-skill-intake.sh</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-claude" class="tab-panel">
+          <div class="panel-card">
+            <p>Wire deterministic hooks directly into Claude Code (<code>.claude/settings.json</code>) or Codex CLI without writing SDK code.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Claude Code &amp; Codex CLI</span>
+                <button class="copy-btn" type="button" data-copy-target="code-claude">Copy</button>
+              </div>
+              <pre><code id="code-claude"># Claude Code: copy snippet into .claude/settings.json and point to adapters/claude-code/hook.sh
+cat adapters/claude-code/settings.snippet.json
+
+# Codex CLI / shell wrapper
+bash adapters/codex-cli/hook.sh tool.after_execute &lt; tool_event.json</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-node" class="tab-panel">
+          <div class="panel-card">
+            <p>Zero-dependency Node.js (<code>&gt;= 20</code>) ESM + TypeScript client with mandatory SHA-256 and read-only <code>.cwasm</code> AOT pinning (<code>7/7</code> E2E PASS).</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>TypeScript / ESM — adapters/node/wasm-gate-client.mjs</span>
+                <button class="copy-btn" type="button" data-copy-target="code-node">Copy</button>
+              </div>
+              <pre><code id="code-node">import { WasmGateClient } from "./adapters/node/wasm-gate-client.mjs";
+
+const bootstrap = new WasmGateClient({
+  repoRoot: "/path/to/agent-wasm-gates",
+  gateNames: ["@naru/skill-intake-guard", "@naru/ipi-guard"],
+});
+const pins = await bootstrap.precompile("/tmp/awg-cache");
+
+const gate = new WasmGateClient({
+  repoRoot: "/path/to/agent-wasm-gates",
+  gateNames: ["@naru/skill-intake-guard", "@naru/ipi-guard"],
+  cacheDir: "/tmp/awg-cache",
+  cacheReadonly: true,
+  cwasmSha256Pins: Object.fromEntries(
+    Object.entries(pins).map(([k, v]) =&gt; [k, v.cwasmSha256]),
+  ),
+});
+
+const res = await gate.inspectToolAfter("mcp_web_fetch", rawHtml);
+const safeText = res.denied ? (res.rewrittenText ?? "[QUARANTINED]") : (res.rewrittenText ?? rawHtml);</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-python" class="tab-panel">
+          <div class="panel-card">
+            <p>Standard-library-only Python 3 client (<code>12/12</code> E2E PASS) plus optional Stage 2 loopback local-SLM escalation to <code>HUMAN_REVIEW_PENDING</code>.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Python 3 — adapters/python/wasm_gate_client.py</span>
+                <button class="copy-btn" type="button" data-copy-target="code-python">Copy</button>
+              </div>
+              <pre><code id="code-python">from adapters.python.wasm_gate_client import WasmGateClient
+
+client = WasmGateClient(repo_root="/path/to/agent-wasm-gates")
+client.precompile_cache("/tmp/awg-cache")
+
+res = client.inspect_tool_after(
+    tool_name="web_fetch",
+    text=raw_html,
+    gate_names=["@naru/ipi-guard"],
+)
+safe_text = res.rewritten_text if res.rewritten_text is not None else raw_html</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-ci" class="tab-panel">
+          <div class="panel-card">
+            <p>Deterministically scan every <code>skills/*/SKILL.md</code> body in CI or before admitting third-party skill packages. Exits <code>2</code> fail-closed on covert directives or hidden IPI.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>bash — CI / pre-install skill body scanner</span>
+                <button class="copy-btn" type="button" data-copy-target="code-ci">Copy</button>
+              </div>
+              <pre><code id="code-ci">bash adapters/naia-bridge/validate-skill-body-wasm.sh /path/to/skills-dir</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-naia" class="tab-panel">
+          <div class="panel-card">
+            <p>Independent third-party Apache-2.0 middleware for <strong>NAIA</strong> (<code>naia-agent</code>, <code>naia-adk</code>, <code>naia-bridge</code>, <code>naia-mcp</code>) — zero changes to NAIA core, <code>7/7</code> E2E PASS.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>TypeScript — 1-line ToolExecutorPort decorator (adapters/naia-bridge)</span>
+                <button class="copy-btn" type="button" data-copy-target="code-naia">Copy</button>
+              </div>
+              <pre><code id="code-naia">import { createNaiaWasmGate } from "./adapters/naia-bridge/naia-wasm-gate.mjs";
+import { makeWasmGuardedToolExecutor } from "./adapters/naia-bridge/naia-tool-executor-guard.mjs";
+
+const wasmGate = await createNaiaWasmGate({
+  repoRoot: "/path/to/agent-wasm-gates",
+  cacheDir: "/tmp/naia-wasm-cache",
+});
+
+// Preserves naia-agent ToolExecutorPort (no-throw, AbortSignal-only rejection)
+const guardedTools = makeWasmGuardedToolExecutor(
+  makeCompositeToolExecutor([builtinExec, adkSkillExec, mcpExec, appExec]),
+  wasmGate,
+);</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-rust" class="tab-panel">
+          <div class="panel-card">
+            <p>Embed <code>naru_ipi_guard_core.wasm</code> (<code>wasm32-unknown-unknown</code>, <strong>0 imports</strong>, <code>1,711,425 B</code>) directly in <code>wasmi</code> or <code>wasmtime</code> via the fixed 32-byte little-endian ABI v1 for sub-millisecond in-process execution.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>ABI v1 — naru_ipi_guard_core.wasm (0 imports)</span>
+                <button class="copy-btn" type="button" data-copy-target="code-rust">Copy</button>
+              </div>
+              <pre><code id="code-rust">// Exports: memory, abi_version() -&gt; 1, gate_version() -&gt; 0x0000_0807,
+//          alloc(len) -&gt; ptr, dealloc(ptr, len), inspect(ptr, len, flags) -&gt; hdr_ptr
+//
+// 32-byte header at memory[hdr_ptr .. hdr_ptr + 32] (8 x little-endian u32):
+//   [0] verdict     : 0 = Allow, 1 = Rewrite, 2 = Hold/Deny
+//   [1] reason_mask : 0x01 invis, 0x02 comments, 0x04 hidden, 0x08 css_oog, 0x10 fail_closed
+//   [2] out_ptr     : sanitized UTF-8 body pointer (when verdict == 1)
+//   [3] out_len     : sanitized UTF-8 body length in bytes
+//   [4..8] counters : invis, comments, hidden_tags, css_out_of_grammar</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="verification">
+      <div class="wrap">
+        <h2>Reproducible verification &amp; pinned hashes (<code>v0.7.1</code>)</h2>
+        <p class="sec-sub">
+          All six <code>.wasm</code> binaries are built reproducibly with <code>--remap-path-prefix</code> and <code>--locked</code>,
+          verified across macOS arm64, Windows 11 x86_64 (0 <code>rustc</code>, 0 WSL2), and Linux.
+        </p>
+
+        <div class="table-wrap" style="margin-bottom: 20px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Binary (<code>v0.7.1</code>)</th>
+                <th>Version</th>
+                <th>Target &amp; Size</th>
+                <th>SHA-256 (<code>SHA256SUMS.txt</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">naru_tool_schema_pin.wasm</td>
+                <td class="mono">v0.2.2</td>
+                <td class="mono">wasm32-wasip2 · 162,952 B</td>
+                <td class="mono">c863089915942e7fb6d8a5f5bc20d78bc806ddbefd28ceff067209f0078aa2bf</td>
+              </tr>
+              <tr>
+                <td class="mono">naru_skill_intake_guard.wasm</td>
+                <td class="mono">v0.1.4</td>
+                <td class="mono">wasm32-wasip2 · 172,224 B</td>
+                <td class="mono">090ac078c990d5f5e4ab3e53dbf4c8ff9ca5937d1fd822c87120bcf052d21898</td>
+              </tr>
+              <tr>
+                <td class="mono">yeoul_boundary_guard.wasm</td>
+                <td class="mono">v0.2.1</td>
+                <td class="mono">wasm32-wasip2 · 156,518 B</td>
+                <td class="mono">505ed141d5ca5d2b83560a8bd1eaec6319b25001911c827562d299932e5addbb</td>
+              </tr>
+              <tr>
+                <td class="mono">yeoul_output_hygiene_guard.wasm</td>
+                <td class="mono">v0.1.0</td>
+                <td class="mono">wasm32-wasip2 · 147,234 B</td>
+                <td class="mono">2e6898232ce3af9300ff51369614082f74a266e7f29b1ea6ac6d16075262804f</td>
+              </tr>
+              <tr>
+                <td class="mono">naru_ipi_guard.wasm</td>
+                <td class="mono">v0.8.7</td>
+                <td class="mono">wasm32-wasip2 · 1,863,679 B</td>
+                <td class="mono">81876c71213df2ed580736793d33740bc2c6adba481cf58a45eb63666eb26bfd</td>
+              </tr>
+              <tr>
+                <td class="mono">naru_ipi_guard_core.wasm</td>
+                <td class="mono">v0.8.7</td>
+                <td class="mono">wasm32-unknown-unknown (0 imports) · 1,711,425 B</td>
+                <td class="mono">70b2c172827d980bc4050b4d5d1f504db720770782a6143f8f4fa1a2f3a5f266</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Platform / Check (<code>v0.7.1</code>)</th>
+                <th>Verified Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>macOS arm64</strong> (Apple M3 Ultra, <code>rustc 1.100.1</code>)</td>
+                <td><code>SHA256SUMS.txt</code> 18/18 OK · <code>verify-reproducible.sh</code> <strong>6/6 bit-identical</strong> matching public hashes · audit 7/7 · Node/NAIA 14/14 (1.39 s) · Python 12/12 (0.91 s)</td>
+              </tr>
+              <tr>
+                <td><strong>Windows 11 x86_64</strong> (0 <code>rustc</code>, 0 WSL2, <code>wasmtime-py 51.0.0</code>)</td>
+                <td><code>SHA256SUMS.txt</code> 18/18 OK (0 CRLF, 0 rebuild) · core <code>.cwasm</code> load <strong>0.20 ms</strong> (1,513.7x vs cold) / call 0.515–0.624 ms · WASI <code>.cwasm</code> load <strong>0.34 ms</strong> (1,011.3x) / call 0.539–0.702 ms · core vectors 12/12 · 5-WASI canonical 11/11</td>
+              </tr>
+              <tr>
+                <td><strong>Linux</strong> (independent download check)</td>
+                <td><code>SHA256SUMS.txt</code> 18/18 OK · core vectors 12/12 · verified 0 imports on <code>naru_ipi_guard_core.wasm</code></td>
+              </tr>
+              <tr>
+                <td><strong>Chrome 159 blind audit</strong> (separated-workspace internal auditor)</td>
+                <td>71 rounds / 4,995 cumulative sealed cases — post-fix Round 70 <strong>855/855</strong> (first-try 763/855), Round 71 <strong>195/195</strong> (first-try 163/195), 4,984/4,995 across 2x runs (11 legacy misses remain); Rounds 62–72 first-try aggregate: 88.8% (2,572/2,897)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="limits">
+      <div class="wrap">
+        <h2>Honest scope &amp; known boundaries</h2>
+        <p class="sec-sub">
+          Deterministic WebAssembly barriers are a fast structural first line—not a silver bullet for semantic manipulation.
+        </p>
+        <div class="two-col">
+          <div class="box">
+            <h3>What these gates enforce</h3>
+            <ul>
+              <li><strong>Structural concealment:</strong> Hidden HTML/CSS/Declarative Shadow DOM/SVG/MathML and invisible/bidi/tag Unicode characters.</li>
+              <li><strong>Encoded skill payloads:</strong> Base64, Hex, ROT13, bounded 2-pass URL <code>%xx</code>, ASCII decimal, and reversed directives with 0-byte decoded payload echo.</li>
+              <li><strong>Runtime boundary hygiene:</strong> Mid-session MCP tool-schema widening, private POSIX/Windows path reads, and leaked control tokens.</li>
+              <li><strong>Structural non-injection:</strong> <code>0/82</code> strict byte-subsequence violations on 3,987 historical agent tool outputs (no arbitrary text inserted).</li>
+            </ul>
+          </div>
+          <div class="box warn">
+            <h3>What these gates do NOT claim</h3>
+            <ul>
+              <li><strong>Pure natural-language persuasion:</strong> Plain visible social engineering or multi-file semantic split payloads require Stage 2 SLM or human review.</li>
+              <li><strong>Semantic non-inversion:</strong> Deleting hidden bytes proves zero byte injection, not semantic safety—maliciously placing negations inside hidden wrappers is an active research boundary.</li>
+              <li><strong>Living browser CSS tail:</strong> Novel browser features continuously emerge (e.g., post-<code>v0.7.1</code> Round 72 scored 230/273 on fresh Chrome 159 shapes, tracked on <code>local/v0.7.2</code>).</li>
+              <li><strong>CLI subprocess floor:</strong> In-process <code>.cwasm</code> loads in &lt; 1 ms, while spawning a fresh CLI subprocess per hook costs ~39–55 ms median (~166–215 ms for fresh <code>python.exe</code> on Windows).</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <div>
+        <strong>agent-wasm-gates</strong> · Apache-2.0 Open Source ·
+        <a href="https://github.com/ludex-lab/agent-wasm-gates">Repository</a> ·
+        <a href="https://github.com/ludex-lab/agent-wasm-gates/blob/main/SECURITY.md">Security</a> ·
+        <a href="https://github.com/ludex-lab/agent-wasm-gates/blob/main/docs/ADOPTION-GUIDE.md">Adoption Guide</a>
+      </div>
+      <div>
+        Originated at <a href="https://github.com/ludex-lab">Ludex Lab</a> (Model Medicine Barrier Research)
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
